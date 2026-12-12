@@ -9,7 +9,8 @@ import {
   type Start,
 } from '@forgecrade/contracts'
 
-export class Conflict extends Error {}
+import { Conflict } from './conflict.js'
+export { Conflict } from './conflict.js'
 export type Observation =
   | { kind: 'uncertain' }
   | { kind: 'observed'; binding: Binding; status: 'running' | 'completed' | 'cancelled' | 'failed' }
@@ -85,3 +86,5 @@ export function decide(run: Run, command: Decision, now: number): Change {
     ? next(run, 'approved', { approval: null, status: 'completed' })
     : next(run, 'rejected', { approval: null, status: 'cancelled' })
 }
+
+export { checkDecision, type Transition } from './task.js'

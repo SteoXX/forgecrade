@@ -18,7 +18,11 @@ export class FixturePeer implements Reader {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
   }
   probe() {
-    return { version: 't3 v0.1.16', listHelp: '--project --json', showHelp: '--json' }
+    return {
+      version: 't3 v0.1.16',
+      listHelp: 'FLAGS\n  --project string\n  --json',
+      showHelp: 'FLAGS\n  --json',
+    }
   }
   #path(run: Run) {
     const { projectId, runId } = Run.parse(run)

@@ -263,6 +263,9 @@ export default function Workspace() {
                 : 'Proiezione non disponibile. Riapri la console locale o riprova.'}
           </p>
         )}
+        <a className="mt-6 inline-flex items-center gap-2 text-sm" href="/task">
+          Apri il task sintetico <ArrowUpRight />
+        </a>
       </main>
     </div>
   )

@@ -1,6 +1,10 @@
 # Forgecrade · Stato delle milestone
 
-## M1 · Candidato in revisione
+## M2 · Candidato locale
+
+La [guida M2](M2.md) distingue il flusso browser con peer deterministico dalla prova isolata con T3 e provider sintetico. La decisione riguarda il solo registro locale.
+
+## M1 · Integrata
 
 La [guida M1](M1.md) descrive i pacchetti, la CLI locale e la console di sola lettura. La fixture usa SQLite e un peer sintetico. Il lettore è stato verificato separatamente sulle risposte pubbliche di T3 v0.1.16 prima e dopo un riavvio controllato. La suite locale comprende 23 test Node M1, 5 controlli del banco di prova M0 e 24 test Playwright. Le prove del candidato locale sono distinte dai controlli CI della PR. Nessuna autorizzazione a inferenza reale o uso di repository esterni.
 

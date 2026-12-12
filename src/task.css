@@ -1,0 +1,135 @@
+.task .fixture-body {
+  grid-template-columns: minmax(265px, 30%) minmax(0, 1fr);
+}
+.task aside {
+  padding: 36px 26px;
+  border-right: 1px solid var(--stroke);
+}
+.task aside p {
+  font-size: 13px;
+  margin: 9px 0 24px;
+}
+.task aside li {
+  display: flex;
+  gap: 15px;
+  border-top: 1px solid var(--stroke);
+  padding: 15px 0;
+  font-size: 14px;
+}
+.task aside time {
+  display: block;
+  margin-top: 4px;
+}
+.task aside li:last-child,
+.task-status {
+  color: var(--active);
+  font-weight: 550;
+}
+.task .fixture-detail {
+  padding: clamp(24px, 3vw, 40px);
+}
+.task .fixture-line {
+  flex-wrap: wrap;
+}
+.task .fixture-state {
+  color: var(--positive);
+}
+.task-meta {
+  margin: 14px 0;
+  overflow-wrap: anywhere;
+}
+.task .task-meta p {
+  font-size: 13px;
+  margin-top: 6px;
+}
+.task code,
+.task pre {
+  font: 500 13px/1.65 var(--font-mono);
+}
+.task pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  background: color-mix(in srgb, var(--positive) 7%, var(--bg));
+  color: var(--positive);
+  border-left: 3px solid var(--positive);
+}
+.task h3 {
+  margin-bottom: 8px;
+}
+.task-actions,
+.task-alert {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.task-alert {
+  margin-bottom: 24px;
+}
+.task section > .btn {
+  margin-top: 22px;
+}
+@media (max-width: 840px) {
+  .task .fixture-body {
+    display: flex;
+    flex-direction: column-reverse;
+  }
+  .task aside {
+    padding: 22px 18px;
+    border: 0;
+    border-top: 1px solid var(--stroke);
+  }
+  .task .fixture-detail {
+    padding: 22px 18px;
+  }
+  .task aside li {
+    padding: 9px 0;
+  }
+  .task code,
+  .task pre {
+    font-size: 12px;
+  }
+}
+.task main {
+  padding-block: clamp(24px, 3vw, 44px);
+}
+.task .intro {
+  margin-bottom: 24px;
+}
+.task .fixture-detail h2 {
+  margin-top: 16px;
+}
+.task-actions {
+  margin-top: 14px;
+}
+@media (min-width: 841px) {
+  .task .fixture-detail {
+    padding-block: 28px;
+  }
+  .task .fixture-detail h2 {
+    font-size: 30px;
+  }
+}
+@media (max-width: 480px) {
+  .task h1 {
+    font-size: 30px;
+    margin: 12px 0 8px;
+  }
+  .task .intro {
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .task .fixture-detail {
+    padding-block: 16px;
+  }
+  .task pre {
+    padding: 10px;
+  }
+  .task-meta {
+    margin: 10px 0;
+  }
+  .task .fixture-detail .expiry {
+    margin-top: 6px;
+  }
+}

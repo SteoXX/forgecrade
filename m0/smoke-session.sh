@@ -52,7 +52,8 @@ version=$(/runtime/t3 --version)
 test "$version" = 't3 v0.1.16'
 printf '%s\n' "$version"
 t3 thread start --help | grep -q -- '--worktree'
-t3 thread show --help | grep -q -- '--json'
+t3 thread show --help >/fixture/show-help
+grep -q -- '--json' /fixture/show-help
 t3 workflow start --help | grep -q -- '--key'
 echo 'Public help exposes thread start/show and workflow start --key'
 
@@ -63,6 +64,16 @@ if [ "${1:-}" = '--extended' ]; then
   t3 workflow list >/fixture/workflow-result 2>&1 || true
   grep -q 'Workflows are off' /fixture/workflow-result
   /bin/sh /m0/smoke-extended.sh
+  exit 0
+fi
+
+if [ "${1:-}" = '--task' ]; then
+  start_server
+  node /m0/smoke-task.js register
+  t3 project add /fixture/repo --title 'forgecrade synthetic M2' >/dev/null
+  node /m0/smoke-task.js dispatch
+  restart_server
+  node /m0/smoke-task.js recover
   exit 0
 fi
 
@@ -98,7 +109,6 @@ capture_contract() {
 if [ "${1:-}" = '--contract' ]; then
   printf '%s' "$version" >/fixture/version
   t3 thread list --help >/fixture/list-help
-  t3 thread show --help >/fixture/show-help
   capture_contract before
 fi
 

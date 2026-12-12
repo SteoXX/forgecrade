@@ -28,16 +28,17 @@ function verify(directory: string) {
     binding: null,
     approval: null,
   })
+  const profile = {
+    version: read('version'),
+    listHelp: read('list-help'),
+    showHelp: read('show-help'),
+  }
   for (const phase of ['before', 'after']) {
     // M0 verified this checkout's Git HEAD and identity inside the namespace.
     const reference = baseline.parse(json(phase + '.json'))
     assert.deepEqual(reference, before)
     const reader = new ThreadReader({
-      probe: () => ({
-        version: read('version'),
-        listHelp: read('list-help'),
-        showHelp: read('show-help'),
-      }),
+      probe: () => profile,
       list: () => json(phase + '-list.json'),
       show: (id) => (id === before.threadId ? json(phase + '-show.json') : null),
       worktreeHead: (path) => (path === reference.worktree ? reference.base : null),
