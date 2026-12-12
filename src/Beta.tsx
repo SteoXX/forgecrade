@@ -109,13 +109,14 @@ function ActivityLog({ events }: { events: (Entry | BrowserTask['events'][number
 }
 
 function Modules({ plan }: { plan: BrowserPlan }) {
+  const reserved = plan.status === 'reserved'
   const latest = new Map(plan.reviews.map((review) => [review.task, review]))
   return (
     <>
       <div className="module-grid">
         {plan.seed.graph.nodes.map(({ id, needs }, i) => {
           const review = latest.get(id)
-          const pending = plan.pending.find((job) => job.task === id)
+          const pending = reserved && plan.pending.find((job) => job.task === id)
           const pass = review?.arithmetic.pass && review.scope.pass
           return (
             <div key={id}>
@@ -130,9 +131,11 @@ function Modules({ plan }: { plan: BrowserPlan }) {
                   ? 'Verificato'
                   : pending
                     ? 'Prenotato'
-                    : review
-                      ? 'Non superato'
-                      : 'In attesa'}
+                    : plan.status === 'cancelled'
+                      ? 'Annullato'
+                      : review
+                        ? 'Non superato'
+                        : 'In attesa'}
               </span>
               <span className="mono muted">
                 {pending ? 'T' + pending.attempt : review ? 'T' + review.attempt : '—'}
@@ -153,15 +156,16 @@ function Modules({ plan }: { plan: BrowserPlan }) {
             ' ms'
           : 'non registrati'}
       </p>
-      {(plan.hold || plan.status === 'approved' || plan.status === 'reserved') && (
+      {(reserved || plan.status === 'approved') && (
         <p>
           Verifica la prenotazione prima di proseguire. Per riconciliare usa il comando{' '}
           <code>plan</code> sullo stesso host.
         </p>
       )}
-      {plan.paused && plan.status !== 'cancelled' && (
-        <p>Usa la CLI per riprendere il piano. Le decisioni sono sospese.</p>
-      )}
+      {plan.paused &&
+        (reserved || plan.status === 'running' || plan.status === 'awaiting_approval') && (
+          <p>Usa la CLI per riprendere il piano. Le decisioni sono sospese.</p>
+        )}
       {plan.integratedSha && (
         <p>
           SHA integrato <code>{plan.integratedSha}</code>

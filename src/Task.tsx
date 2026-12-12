@@ -97,15 +97,22 @@ export default function Task() {
   const events = view?.events ?? []
   const last = events.at(-1)
   const confirmation = useRef<HTMLDivElement>(null)
-  const decisionSent = useRef(false)
+  const focusResult = useRef(false)
+  const trackActions = useCallback((controls: HTMLDivElement | null) => {
+    if (!controls) return
+    // An SSE update can remove the focused action without a local submission.
+    return () => {
+      if (controls.contains(document.activeElement)) focusResult.current = true
+    }
+  }, [])
   useEffect(() => {
-    if (!decisionSent.current || busy) return
-    if (!error && last?.status !== 'approved' && last?.status !== 'rejected') return
-    decisionSent.current = false
+    if (!focusResult.current || busy) return
+    if (!error && (!view || !taskEnded(view))) return
+    focusResult.current = false
     if (document.activeElement !== document.body) return
     confirmation.current?.focus({ preventScroll: true })
     confirmation.current?.scrollIntoView({ block: 'center' })
-  }, [busy, error, last?.status])
+  }, [busy, error, view])
   const registration = events.find((e) => e.status === 'registered')
   const review = events.find((e) => e.status === 'awaiting_approval')
   const [now, setNow] = useState(Date.now)
@@ -254,14 +261,14 @@ export default function Task() {
                         {expired ? 'Scaduta il' : 'Scade il'}{' '}
                         {new Date(last.gate.expiresAt).toLocaleString('it-IT')}
                       </p>
-                      <div className="task-actions">
+                      <div ref={trackActions} className="task-actions">
                         {(['approve', 'reject'] as const).map((choice) => (
                           <Button
                             key={choice}
                             disabled={!ready}
                             variant={choice === 'approve' ? 'accent' : 'outline'}
                             onClick={() => {
-                              decisionSent.current = true
+                              focusResult.current = true
                               void send({
                                 ...taskScope,
                                 op: 'decide',
