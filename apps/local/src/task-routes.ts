@@ -1,14 +1,11 @@
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { FastifyInstance } from 'fastify'
-import { TaskCommand, TaskView, type TaskEvent } from '@forgecrade/contracts'
+import { TaskCommand, TaskView, taskEnded, type TaskEvent } from '@forgecrade/contracts'
 import { Conflict } from '@forgecrade/domain'
 import type { TaskService } from './task.js'
 
 export const taskPath = '/api/tasks/atlas-toy/run-001'
-function terminal(event: TaskEvent | undefined) {
-  return event && ['approved', 'rejected', 'failed', 'invalidated'].includes(event.status)
-}
 function frame(event: TaskEvent) {
   return 'id: ' + event.sequence + '\ndata: ' + JSON.stringify(event) + '\n\n'
 }
@@ -63,7 +60,7 @@ export function taskRoutes(app: FastifyInstance, service: TaskService, cookie: s
           cursor = entry.sequence
           yield frame(entry)
         }
-        if (terminal(current.events.at(-1))) return
+        if (taskEnded(current)) return
         if (++ticks % 40 === 0) yield ': heartbeat\n\n'
         try {
           await delay(250, undefined, { signal })

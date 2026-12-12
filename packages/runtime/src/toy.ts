@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { evidenceText, FixtureDiff, TaskBinding, taskScope } from '@forgecrade/contracts'
 
 const seed = 'Synthetic project for Forgecrade.\n'
-const gitOptions = [
+export const gitOptions = [
   '-c',
   'core.hooksPath=/dev/null',
   '-c',
@@ -22,7 +22,7 @@ const gitOptions = [
   '-c',
   'core.autocrlf=false',
 ]
-const env = {
+export const env = {
   PATH: '/usr/bin:/bin',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
@@ -30,14 +30,14 @@ const env = {
   GIT_OPTIONAL_LOCKS: '0',
   LC_ALL: 'C',
 }
-function ensure(ok: boolean) {
+export function ensure(ok: boolean) {
   if (!ok) throw new Error('Unverified synthetic checkout')
 }
-function directory(path: string) {
+export function directory(path: string) {
   ensure(realpathSync(path) === path && lstatSync(path).isDirectory())
   return path
 }
-function regular(path: string, content: string) {
+export function regular(path: string, content: string) {
   const info = lstatSync(path)
   ensure(
     info.isFile() &&

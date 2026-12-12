@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { TaskEvent, TaskView, taskScope, type TaskCommand } from '@forgecrade/contracts'
+import { TaskEvent, TaskView, taskEnded, taskScope, type TaskCommand } from '@forgecrade/contracts'
 import { CircleCheck, FilePlus2, GitBranch, ShieldCheck } from 'lucide-react'
 import { Brand, ThemeSwitch } from './shared'
 import { Button } from './components/ui/button'
@@ -18,11 +18,6 @@ const labels: Record<TaskEvent['status'], string> = {
   invalidated: 'Evidenza non più valida',
   approved: 'Risultato approvato',
   rejected: 'Risultato rifiutato',
-}
-function ended(view: TaskView) {
-  return ['failed', 'invalidated', 'approved', 'rejected'].includes(
-    view.events.at(-1)?.status ?? '',
-  )
 }
 function useTask() {
   const [view, setView] = useState<TaskView>()
@@ -57,7 +52,7 @@ function useTask() {
       const data = TaskView.parse(await response.json())
       if (controller.signal.aborted) return
       merge(data)
-      if (ended(data)) {
+      if (taskEnded(data)) {
         setOnline(true)
         return
       }
@@ -71,12 +66,12 @@ function useTask() {
           if (!current || String(event.sequence) !== lastEventId) throw new Error()
           const prior = current.events[event.sequence - 1]
           if (prior && JSON.stringify(prior) === JSON.stringify(event)) {
-            if (ended(current)) source?.close()
+            if (taskEnded(current)) source?.close()
             return
           }
           const next = TaskView.parse({ ...current, events: [...current.events, event] })
           merge(next)
-          if (ended(next)) source?.close()
+          if (taskEnded(next)) source?.close()
         } catch {
           fail()
         }
@@ -105,7 +100,7 @@ function useTask() {
     }
   }
   // The POST can confirm a terminal state while the event stream is disconnected.
-  return { view, send, busy, online: online || (view !== undefined && ended(view)), error }
+  return { view, send, busy, online: online || (view !== undefined && taskEnded(view)), error }
 }
 
 export default function Task() {

@@ -85,6 +85,10 @@ const successors: Record<Status, readonly Status[]> = {
   rejected: [],
   invalidated: [],
 }
+export function taskEnded(view: TaskView) {
+  const last = view.events.at(-1)
+  return last !== undefined && successors[last.status].length === 0
+}
 export const TaskView = scope
   .extend({ schema: z.literal(1), events: z.array(TaskEvent).max(8) })
   .refine(({ events }) => {
