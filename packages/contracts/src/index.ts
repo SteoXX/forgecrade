@@ -1,11 +1,6 @@
-import { Binding, approvalLifetimeMs } from './shared.js'
+import { Binding, approvalLifetimeMs, z } from './shared.js'
 export { Binding, approvalLifetimeMs } from './shared.js'
 export * from './slice.js'
-import { z } from 'zod'
-
-// Keep browser validation compatible with the local gateway's script policy.
-z.config({ jitless: true })
-
 // Two synthetic scopes for isolation tests. The HTTP gateway serves a single scope.
 export const fixtureProject = 'atlas-demo'
 export const fixtureRun = 'run-048'

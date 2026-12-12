@@ -1,5 +1,4 @@
-import { z } from 'zod'
-import { approvalLifetimeMs, Binding } from './shared.js'
+import { approvalLifetimeMs, Binding, z } from './shared.js'
 
 // A single bounded fixture. No free-form paths, prompts, commands or diff contents cross HTTP.
 export const taskScope = {

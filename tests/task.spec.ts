@@ -7,6 +7,14 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
   const endpoint = base + '/api/tasks/atlas-toy/run-001'
   const errors: string[] = []
   page.on('pageerror', (error) => errors.push(error.message))
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      console.error('Policy violation: ' + event.violatedDirective)
+    })
+  })
+  page.on('console', (message) => {
+    if (message.text().startsWith('Policy violation:')) errors.push(message.text())
+  })
   const stream = page.waitForResponse((r) => r.url() === endpoint + '/events' && r.status() === 200)
   await page.goto(base + '/task')
   await stream
