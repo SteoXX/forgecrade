@@ -1,5 +1,9 @@
 # Forgecrade
 
+## Planner locale M3
+
+La [guida M3](docs/M3.md) mostra come eseguire il piano su quattro moduli sintetici, esaminare le revisioni e decidere sull’integrazione in un riferimento Git privato della fixture. La CLI usa worker thread Node e Git locale.
+
 ## Task locale M2 e console M1
 
 La [guida M1](docs/M1.md) descrive il workspace pnpm, le decisioni locali e le prove di recupero. Con Node.js 22.22.1 e pnpm 11.25.0 esegui
@@ -43,7 +47,7 @@ pnpm screenshots
 
 `pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173, 4174 e 4175. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
 
-Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). L’adapter e il provider sintetico sono in [m0/](m0/). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
+Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). Il banco di prova e il provider sintetico sono in [m0/](m0/). L’adapter CLI T3 del servizio M2 è in [packages/runtime](packages/runtime/src/task.ts). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
 
 ## Risorse visive
 

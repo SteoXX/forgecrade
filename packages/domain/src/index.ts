@@ -88,3 +88,4 @@ export function decide(run: Run, command: Decision, now: number): Change {
 }
 
 export { checkDecision, type Transition } from './task.js'
+export * from './plan.js'

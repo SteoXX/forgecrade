@@ -1,6 +1,10 @@
 # Forgecrade · Stato delle milestone
 
-## M2 · Candidato locale
+## M3 · Candidato locale
+
+La [guida M3](M3.md) descrive il piano a quattro moduli, i worker sintetici e la decisione sul riferimento Git privato della fixture. Il conflitto preserva entrambe le versioni. Il percorso M3 non avvia T3.
+
+## M2 · Integrata
 
 La [guida M2](M2.md) distingue il flusso browser con peer deterministico dalla prova isolata con T3 e provider sintetico. La decisione riguarda il solo registro locale.
 

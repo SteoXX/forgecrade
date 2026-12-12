@@ -62,7 +62,7 @@ function choice(run: Run) {
 }
 test('real migrations repeat without dropping data, future schema refuses writes', (t) => {
   const f = fixture(t)
-  assert.equal(f.store.version, 3)
+  assert.equal(f.store.version, 4)
   const requested = f.store.request(input)
   f.reopen()
   assert.deepEqual(f.store.request({ ...input }), requested)

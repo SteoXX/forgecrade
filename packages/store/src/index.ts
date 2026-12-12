@@ -1,3 +1,5 @@
+import { PlanJournal } from './plan.js'
+export { PlanJournal } from './plan.js'
 import { Journal } from './journal.js'
 export { Journal, digest } from './journal.js'
 import { createHash } from 'node:crypto'
@@ -23,6 +25,7 @@ export class Store {
   readonly #db: DatabaseSync
   readonly version: number
   readonly journal: Journal
+  readonly plans: PlanJournal
   constructor(
     path: string,
     private readonly clock: () => number = Date.now,
@@ -34,6 +37,7 @@ export class Store {
       schemaVersion(this.#db)
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL')
       this.version = migrate(this.#db)
+      this.plans = new PlanJournal(this.#db, clock)
       this.journal = new Journal(this.#db, clock)
     } catch (error) {
       this.#db.close()

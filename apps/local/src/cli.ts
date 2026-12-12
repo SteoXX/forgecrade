@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Decision } from '@forgecrade/contracts'
+import { Planner } from './plan.js'
 import { TaskService } from './task.js'
-import { FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
+import { InvoiceRepository, FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { createServer } from './server.js'
 import { FixtureService, project, seed } from './service.js'
@@ -13,9 +14,17 @@ async function main() {
   const command = process.argv[2]
   if (
     !command ||
-    !['migrate', 'seed', 'inspect', 'decision', 'serve', 'preview', 'preview-mobile'].includes(
-      command,
-    )
+    ![
+      'plan',
+      'plan-decision',
+      'migrate',
+      'seed',
+      'inspect',
+      'decision',
+      'serve',
+      'preview',
+      'preview-mobile',
+    ].includes(command)
   ) {
     throw new Error('Unsupported command')
   }
@@ -31,6 +40,17 @@ async function main() {
   }
   let listening = false
   try {
+    if (command === 'plan' || command === 'plan-decision') {
+      const root = join(directory, 'invoice')
+      mkdirSync(root, { recursive: true, mode: 0o700 })
+      const planner = new Planner(store.plans, new InvoiceRepository(root))
+      const plan =
+        command === 'plan'
+          ? await planner.run()
+          : planner.decide(JSON.parse(readFileSync(0, 'utf8')))
+      console.log(JSON.stringify(plan))
+      return
+    }
     if (command === 'migrate') {
       console.log('SQLite schema v' + store.version)
       return
