@@ -25,6 +25,7 @@ export const Review = job.extend({
   sha,
   scope: vote,
   arithmetic: vote,
+  unchanged: z.literal(true).optional(),
 })
 export type Review = z.infer<typeof Review>
 export const destination = 'refs/forgecrade/private/invoice'

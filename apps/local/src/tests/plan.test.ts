@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, statSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -265,12 +265,22 @@ test('lost confirmation after ref creation reconciles without writing twice', as
     return result
   }
   assert.throws(() => f.planner.decide(decision), /Lost result/)
-  assert.ok(f.git.target())
+  const published = f.git.target()
+  assert.ok(published)
+  const ref = join(f.git.toy.repo, '.git', destination)
+  const before = statSync(ref, { bigint: true })
+  const file = join(f.root, 'net-1', 'net.txt')
+  writeFileSync(file, 'edited after publication\n')
   assert.equal(f.journal.events().at(-1)?.kind, 'decided')
   f.expire()
   const result = await f.open().planner.run()
   assert.equal(result.status, 'integrated')
-  assert.equal(result.integratedSha, f.git.target())
+  assert.equal(result.integratedSha, published)
+  assert.equal(f.git.target(), published)
+  const after = statSync(ref, { bigint: true })
+  assert.deepEqual([after.ino, after.ctimeNs], [before.ino, before.ctimeNs])
+  assert.equal(readFileSync(file, 'utf8'), 'edited after publication\n')
+  assert.equal(f.journal.events().filter((e) => e.kind === 'integrated').length, 1)
   assert.deepEqual(f.planner.decide(decision), result)
   assert.equal(calls, 1)
 })
@@ -391,4 +401,144 @@ test('a correct value cannot override a scope veto on the same commit', async (t
   assert.equal(plan.reviews[0]?.scope.pass, false)
   assert.equal(plan.gate, undefined)
   assert.equal(f.git.target(), undefined)
+})
+
+test('a corrected total keeps its transitive inputs and integrates only the two DAG leaves', async (t) => {
+  const f = fixture(t)
+  const compute = f.git.compute.bind(f.git)
+  f.git.compute = async (plan, job) =>
+    job.task === 'total' && job.attempt === 1 ? '121\n' : compute(plan, job)
+  const plan = await f.planner.run()
+  const decision = approve(plan)
+  const [first, fix] = plan.reviews.filter((r) => r.task === 'total')
+  const summary = plan.reviews.find((r) => r.task === 'summary')
+  assert.ok(first && fix && summary)
+  assert.equal(first.arithmetic.pass, false)
+  assert.equal(f.cmd('show', first.sha + ':total.txt'), '121')
+  assert.deepEqual(fix.parents, [first.sha])
+  assert.equal(decision.gate.sources.find((s) => s.task === 'total')?.sha, fix.sha)
+  assert.equal(f.planner.decide(decision).status, 'integrated')
+  assert.equal(f.cmd('show', '-s', '--format=%P', destination), fix.sha + ' ' + summary.sha)
+  assert.equal(f.cmd('show', destination + ':total.txt'), '122')
+  for (const input of first.parents) f.cmd('merge-base', '--is-ancestor', input, destination)
+})
+
+test('an unchanged incorrect retry is reviewed exactly once and exhausts the plan', async (t) => {
+  const f = fixture(t)
+  const compute = f.git.compute.bind(f.git)
+  f.git.compute = async (plan, job) => (job.task === 'tax' ? '21\n' : compute(plan, job))
+  const plan = await f.planner.run()
+  assert.equal(plan.status, 'exhausted')
+  const attempts = plan.reviews.filter((r) => r.task === 'tax')
+  assert.equal(attempts.length, 2)
+  const [first, fix] = attempts
+  assert.ok(first && fix)
+  assert.deepEqual(fix.parents, [first.sha])
+  assert.notEqual(fix.sha, first.sha)
+  assert.equal(f.cmd('diff', first.sha, fix.sha), '')
+  assert.equal(fix.unchanged, true)
+  assert.throws(() => council({ ...fix, arithmetic: { sha: fix.sha, pass: true } }), Conflict)
+  assert.equal(fix.scope.pass, true)
+  assert.deepEqual(fix.arithmetic, { sha: fix.sha, pass: false })
+  assert.equal(plan.pending.length, 0)
+  assert.equal(
+    plan.reviews.some((r) => r.task === 'total'),
+    false,
+  )
+  assert.equal(
+    plan.reviews.some((r) => r.task === 'summary'),
+    true,
+  )
+  assert.equal(plan.gate, undefined)
+  f.git.verify(plan)
+  assert.deepEqual(await f.open().planner.run(), plan)
+})
+
+for (const change of ['renamed', 'executable']) {
+  test('a recognized ' + change + ' output records a scope veto', async (t) => {
+    const f = fixture(t)
+    const commit = f.git.commit.bind(f.git)
+    f.git.commit = (plan, job, value) => {
+      commit(plan, job, value)
+      if (job.task !== 'net') return
+      const tree = join(f.root, 'net-1')
+      if (change === 'renamed') f.cmd('-C', tree, 'mv', 'net.txt', 'other.txt')
+      else {
+        chmodSync(join(tree, 'net.txt'), 0o755)
+        f.cmd('-C', tree, 'add', '--chmod=+x', 'net.txt')
+      }
+      f.cmd(
+        '-C',
+        tree,
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '--amend',
+        '--no-edit',
+        '-q',
+      )
+    }
+    const plan = await f.planner.run()
+    assert.equal(plan.status, 'invalidated')
+    const vote = plan.reviews.find((r) => r.task === 'net')
+    assert.ok(vote)
+    assert.deepEqual(vote.scope, { sha: vote.sha, pass: false })
+    assert.equal(plan.gate, undefined)
+    assert.equal(f.git.target(), undefined)
+    assert.deepEqual(await f.open().planner.run(), plan)
+  })
+}
+
+test('drift after decision and before publication still blocks a new write', async (t) => {
+  const f = fixture(t)
+  const decision = approve(await f.planner.run())
+  const integrate = f.git.integrate.bind(f.git)
+  f.git.integrate = (...args) => {
+    writeFileSync(join(f.root, 'net-1', 'net.txt'), 'changed\n')
+    return integrate(...args)
+  }
+  assert.equal(f.planner.decide(decision).status, 'invalidated')
+  assert.equal(f.git.target(), undefined)
+})
+
+test('recovery cannot accept a substituted reference after a lost receipt', async (t) => {
+  const f = fixture(t)
+  const decision = approve(await f.planner.run())
+  const integrate = f.git.integrate.bind(f.git)
+  f.git.integrate = (...args) => {
+    integrate(...args)
+    throw new Error('Lost result')
+  }
+  assert.throws(() => f.planner.decide(decision), /Lost result/)
+  f.git.integrate = integrate
+  const published = f.git.target()
+  assert.ok(published)
+  f.cmd('update-ref', destination, decision.gate.baseSha, published)
+  assert.equal((await f.open().planner.run()).status, 'invalidated')
+  assert.equal(f.git.target(), decision.gate.baseSha)
+  assert.equal(
+    f.journal.events().some((e) => e.kind === 'integrated'),
+    false,
+  )
+})
+
+test('an incomplete wave cannot conceal a confirmed scope violation', async (t) => {
+  const f = fixture(t)
+  const compute = f.git.compute.bind(f.git)
+  f.git.compute = async (plan, job) => {
+    if (job.task === 'net') throw new Error('Interrupted')
+    return compute(plan, job)
+  }
+  const commit = f.git.commit.bind(f.git)
+  f.git.commit = (plan, job, value) => {
+    commit(plan, job, value)
+    writeFileSync(join(f.root, 'tax-1', 'unexpected.txt'), 'extra\n')
+  }
+  const plan = await f.planner.run()
+  assert.equal(plan.status, 'invalidated')
+  assert.equal(plan.gate, undefined)
+  assert.equal(f.git.target(), undefined)
+  assert.deepEqual(await f.open().planner.run(), plan)
 })

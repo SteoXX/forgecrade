@@ -97,11 +97,18 @@ export class Planner {
     const snapshot = this.journal.change((plan, now, version) => {
       if (!plan || version !== expected || plan.status !== 'reserved') return null
       if (!this.#valid(plan)) return { kind: 'invalidated', at: now() }
-      let reviews: Review[]
-      try {
-        reviews = plan.pending.map((job) => this.git.review(plan, job))
-      } catch {
-        return null
+      const reviews: Review[] = []
+      for (const job of plan.pending) {
+        try {
+          reviews.push(this.git.review(plan, job))
+        } catch {
+          // A missing result must not hide a conclusive veto from another worker.
+        }
+      }
+      if (reviews.length !== plan.pending.length) {
+        return reviews.some((review) => !review.scope.pass)
+          ? { kind: 'invalidated', at: now() }
+          : null
       }
       return { kind: 'reviewed', reviews, at: now() }
     })

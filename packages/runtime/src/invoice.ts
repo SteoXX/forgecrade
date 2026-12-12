@@ -98,6 +98,12 @@ export class InvoiceRepository {
   #path(job: Job) {
     return join(this.root, name(job))
   }
+  #clean(job: Job) {
+    return (
+      git(this.#path(job), ['status', '--porcelain', '--untracked-files=all', '--ignored']).out ===
+      ''
+    )
+  }
   #head(job: Job) {
     const path = directory(this.#path(job))
     const local = (...args: string[]) => git(path, args).out
@@ -108,8 +114,7 @@ export class InvoiceRepository {
         local('rev-parse', '--abbrev-ref', 'HEAD') === 'HEAD' &&
         this.#git('worktree', 'list', '--porcelain')
           .split('\n')
-          .includes('worktree ' + path) &&
-        local('status', '--porcelain', '--untracked-files=all', '--ignored') === '',
+          .includes('worktree ' + path),
     )
     return oid(local('rev-parse', 'HEAD'))
   }
@@ -119,7 +124,7 @@ export class InvoiceRepository {
     const input = this.#input(job)
     ensure(!existsSync(path))
     this.#git('worktree', 'add', '-q', '--detach', path, input)
-    ensure(this.#head(job) === input)
+    ensure(this.#head(job) === input && this.#clean(job))
   }
   async compute(plan: Plan, job: Job) {
     const path = this.#path(job)
@@ -144,27 +149,44 @@ export class InvoiceRepository {
   }
   commit(plan: Plan, job: Job, value: string) {
     this.signal?.throwIfAborted()
-    ensure(this.#head(job) === this.#input(job) && /^\d{1,3}\n$/.test(value))
+    const input = this.#input(job)
+    ensure(this.#head(job) === input && this.#clean(job) && /^\d{1,3}\n$/.test(value))
     const path = this.#path(job)
     const file = moduleFile(plan, job.task)
     const output = join(path, file)
-    if (job.attempt === 2) regular(output, this.#git('show', this.#input(job) + ':' + file) + '\n')
+    const previous = job.attempt === 2 ? this.#git('show', input + ':' + file) + '\n' : undefined
+    if (previous !== undefined) regular(output, previous)
+    const message = plan.seed.run + ' ' + name(job)
+    if (previous === value) {
+      // A receipt distinguishes a completed no-op from a checkout awaiting its worker.
+      git(path, ['commit', '--allow-empty', '-qm', message])
+      return
+    }
     writeFileSync(output, value, { flag: job.attempt === 1 ? 'wx' : 'w', mode: 0o644 })
     git(path, ['add', '--', file])
-    git(path, ['commit', '-qm', plan.seed.run + ' ' + name(job)])
+    git(path, ['commit', '-qm', message])
   }
-  #scopeVote(input: string, sha: string, file: string) {
-    const changed = this.#git('diff', '--no-ext-diff', '--name-only', input, sha, '--')
-    return {
-      sha,
-      pass: changed === file && this.#git('ls-tree', sha, '--', file).startsWith('100644 blob '),
+  #scopeVote(job: Job, sha: string, file: string, changed: string, mode: string) {
+    const allowed = changed === file || (job.attempt === 2 && changed === '')
+    if (!allowed || mode !== '100644' || !this.#clean(job)) return { sha, pass: false }
+    const content = this.#git('show', sha + ':' + file)
+    if (!/^\d{1,3}$/.test(content)) return { sha, pass: false }
+    const output = join(this.#path(job), file)
+    try {
+      regular(output, content + '\n')
+      return { sha, pass: (lstatSync(output).mode & 0o111) === 0 }
+    } catch {
+      return { sha, pass: false }
     }
   }
-  #arithmeticVote(sha: string, file: string, task: ModuleId) {
-    const content = this.#git('show', sha + ':' + file)
-    return { sha, pass: content === String(expected[task]) }
+  #arithmeticVote(sha: string, file: string, task: ModuleId, mode: string) {
+    const numericFile = mode === '100644' || mode === '100755'
+    return {
+      sha,
+      pass: numericFile && this.#git('show', sha + ':' + file) === String(expected[task]),
+    }
   }
-  // The two reviewers read the same immutable object independently.
+  // Authenticate the attempt before classifying a missing or misnamed output as a veto.
   review(plan: Plan, job: Job): Review {
     const sha = this.#head(job)
     const input = this.#input(job)
@@ -173,14 +195,12 @@ export class InvoiceRepository {
         this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job),
     )
     const file = moduleFile(plan, job.task)
-    const content = this.#git('show', sha + ':' + file)
-    ensure(/^\d{1,3}$/.test(content))
-    const output = join(this.#path(job), file)
-    regular(output, content + '\n')
-    ensure((lstatSync(output).mode & 0o111) === 0)
-    const scope = this.#scopeVote(input, sha, file)
-    const arithmetic = this.#arithmeticVote(sha, file, job.task)
-    return { ...job, sha, scope, arithmetic }
+    const mode = this.#git('ls-tree', sha, '--', file).slice(0, 6)
+    const changed = this.#git('diff', '--no-ext-diff', '--name-only', input, sha, '--')
+    const scope = this.#scopeVote(job, sha, file, changed, mode)
+    const arithmetic = this.#arithmeticVote(sha, file, job.task, mode)
+    const review = { ...job, sha, scope, arithmetic }
+    return job.attempt === 2 && changed === '' ? { ...review, unchanged: true } : review
   }
   verify(plan: Plan) {
     ensure(this.toy.original() === plan.seed.baseSha)
@@ -194,9 +214,9 @@ export class InvoiceRepository {
     if (plan.status !== 'approved' || decision?.choice !== 'approve')
       throw new Error('Approval required')
     const sources = decision.gate.sources
-    const tips = sources.filter(
-      (source) => !sources.some((other) => other.parents.includes(source.sha)),
-    )
+    // A fix points to the failed attempt. Its logical dependencies still come from the DAG.
+    const inputs = new Set(plan.seed.graph.nodes.flatMap((node) => node.needs))
+    const tips = sources.filter((source) => !inputs.has(source.task))
     const result = this.#merge(
       tips.map((tip) => tip.sha),
       decision.gate.id,
@@ -226,17 +246,20 @@ export class InvoiceRepository {
       !same(requestIntegration(plan, gate.id, gate.expiresAt - approvalLifetimeMs), gate)
     )
       throw new Error('Approval required')
+    const current = this.target()
+    // Reconcile a published effect from approved objects even if a checkout has since changed.
+    if (current) {
+      if (owner) return 'invalidated'
+      return current === this.#candidate(plan) ? current : 'invalidated'
+    }
     try {
       this.verify(plan)
     } catch {
       return 'invalidated'
     }
-    const current = this.target()
-    if (owner && current) return 'invalidated'
     const sha = this.#candidate(plan)
-    if (!sha) return current ? 'invalidated' : 'conflict'
-    // After an interrupted operation only reconcile, never replay the write.
-    if (!owner) return current === sha ? sha : current ? 'invalidated' : null
+    if (!sha) return 'conflict'
+    if (!owner) return null
     this.signal?.throwIfAborted()
     if (now() >= gate.expiresAt) return 'invalidated'
     git(

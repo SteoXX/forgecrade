@@ -50,6 +50,7 @@ export const invoiceGraph = validateGraph({
 
 export function council(review: Review) {
   requirePlan(review.scope.sha === review.sha && review.arithmetic.sha === review.sha)
+  if (review.unchanged) requirePlan(review.attempt === 2 && !review.arithmetic.pass)
   return review.scope.pass && review.arithmetic.pass
 }
 
