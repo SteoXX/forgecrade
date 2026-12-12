@@ -1,0 +1,18 @@
+{
+  "files": {
+    "includes": [
+      "**/*.ts",
+      "**/*.tsx",
+      "**/*.mts",
+      "!**/dist/**",
+      "!**/node_modules/**",
+      "!**/test-results/**"
+    ]
+  },
+  "linter": {
+    "rules": {
+      "preset": "recommended",
+      "style": { "useTemplate": "off" }
+    }
+  }
+}

@@ -88,7 +88,22 @@ if [ ! -s /fixture/before.json ]; then
   exit 1
 fi
 
+# Read-only public responses for the M1 contract check. These files stay inside the
+# disposable fixture and contain no server discovery or pairing information.
+capture_contract() {
+  thread=$(jq -er '.threadId' /fixture/before.json)
+  t3 thread list --project /fixture/repo --json >"/fixture/$1-list.json"
+  t3 thread show "$thread" --json >"/fixture/$1-show.json"
+}
+if [ "${1:-}" = '--contract' ]; then
+  printf '%s' "$version" >/fixture/version
+  t3 thread list --help >/fixture/list-help
+  t3 thread show --help >/fixture/show-help
+  capture_contract before
+fi
+
 restart_server
+if [ "${1:-}" = '--contract' ]; then capture_contract after; fi
 node /m0/check.mjs verify >/fixture/after.json
 cmp /fixture/before.json /fixture/after.json
 if node /m0/check.mjs start >/fixture/duplicate-result 2>&1; then

@@ -79,7 +79,23 @@ export default function Landing() {
   const [menu, setMenu] = useState(false)
   const step = steps[index] ?? steps[0]
   useEffect(() => {
-    if (menu) document.querySelector<HTMLElement>('#site-links a')?.focus()
+    if (!menu) return
+    document.querySelector<HTMLElement>('#site-links a')?.focus()
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setMenu(false)
+        document.getElementById('nav-toggle')?.focus()
+      }
+    }
+    function leave(event: FocusEvent) {
+      if (event.target instanceof Element && !event.target.closest('.site-nav')) setMenu(false)
+    }
+    document.addEventListener('keydown', closeOnEscape)
+    document.addEventListener('focusin', leave)
+    return () => {
+      document.removeEventListener('keydown', closeOnEscape)
+      document.removeEventListener('focusin', leave)
+    }
   }, [menu])
   useEffect(() => {
     if (!playing) return
@@ -108,22 +124,10 @@ export default function Landing() {
     })
   }
   return (
-    <div
-      className="landing"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape' && menu) {
-          setMenu(false)
-          document.getElementById('nav-toggle')?.focus()
-        }
-      }}
-    >
-      <header
-        className="site-nav frame"
-        onBlur={(e) => {
-          if (menu && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setMenu(false)
-        }}
-      >
+    <div className="landing">
+      <header className="site-nav frame">
         <Brand />
+        {/* biome-ignore lint/a11y/useKeyWithClickEvents: delegated activation from native links includes Enter. */}
         <nav id="site-links" data-open={menu} onClick={() => setMenu(false)}>
           <a href="#linea">La factory</a>
           <a href="#processo">Come funziona</a>
@@ -192,6 +196,7 @@ export default function Landing() {
             <span className="cross corner" />
             {steps.map((s, i) => (
               <button
+                type="button"
                 key={s.role}
                 className={'pin pin-' + i}
                 aria-label={'0' + (i + 1) + ' · Mostra fase ' + s.name}
@@ -242,6 +247,7 @@ export default function Landing() {
           <div className="stages">
             {steps.map(({ name, role, icon: Icon }, i) => (
               <button
+                type="button"
                 key={name}
                 onClick={() => choose(i)}
                 aria-pressed={i === index}

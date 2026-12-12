@@ -5,17 +5,24 @@
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
-    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.tools.json && tsc -p m0/tsconfig.json",
+    "dev": "pnpm compile:node && vite --host 127.0.0.1 --port 5173 --strictPort",
+    "typecheck": "pnpm compile:node && tsc -p tsconfig.json && tsc -p tsconfig.tools.json && tsc -p m0/tsconfig.json",
     "build": "pnpm typecheck && vite build",
-    "test": "pnpm build && pnpm test:harness && playwright test",
+    "test": "pnpm build && pnpm test:harness && pnpm test:local && playwright test",
     "test:harness": "tsc -p m0/tsconfig.json --noEmit false --outDir test-results/m0 && node --test test-results/m0/harness.test.mjs",
     "screenshots": "pnpm build && CAPTURE=1 playwright test --grep catture",
-    "format": "prettier --check src tests *.ts *.json index.html",
-    "test:m0": "sh m0/smoke-linux.sh"
+    "format": "prettier --check src tests \"packages/**/*.ts\" \"apps/**/*.ts\" *.ts *.json index.html",
+    "test:m0": "sh m0/smoke-linux.sh",
+    "compile:node": "pnpm -r run compile",
+    "lint": "biome lint --error-on-warnings src tests packages apps m0 *.ts",
+    "test:local": "node --test apps/local/dist/tests/*.test.js",
+    "migrate": "pnpm compile:node && node apps/local/dist/cli.js migrate",
+    "fixture": "pnpm compile:node && node apps/local/dist/cli.js seed",
+    "local": "pnpm build && node apps/local/dist/cli.js serve",
+    "check": "pnpm lint && pnpm format && pnpm test"
   },
   "dependencies": {
     "@fontsource-variable/geist": "5.3.1",
@@ -28,7 +35,8 @@
     "lucide-react": "1.88.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "tailwind-merge": "3.7.3"
+    "tailwind-merge": "3.7.3",
+    "@forgecrade/contracts": "workspace:*"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
@@ -42,6 +50,7 @@
     "prettier": "3.10.2",
     "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
-    "vite": "8.4.2"
+    "vite": "8.4.2",
+    "@biomejs/biome": "2.6.10"
   }
 }

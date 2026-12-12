@@ -1,6 +1,12 @@
-# Forgecrade · Stato M0
+# Forgecrade · Stato delle milestone
 
-**12 dicembre 2026 · In attesa di review.** M1 non è avviata. La prova locale copre un percorso con runtime T3 reale e provider sintetico. Per repository reali o inferenza remota servono ulteriori verifiche e autorizzazioni.
+## M1 · Candidato in revisione
+
+La [guida M1](M1.md) descrive i pacchetti, la CLI locale e la console di sola lettura. La fixture usa SQLite e un peer sintetico. Il lettore è stato verificato separatamente sulle risposte pubbliche di T3 v0.1.16 prima e dopo un riavvio controllato. La suite locale comprende 23 test Node M1, 5 controlli del banco di prova M0 e 24 test Playwright. Le prove del candidato locale sono distinte dai controlli CI della PR. Nessuna autorizzazione a inferenza reale o uso di repository esterni.
+
+## M0 · Integrata
+
+**12 dicembre 2026 · PR #1 unita dopo review.** La prova locale copre un percorso con runtime T3 reale e provider sintetico. Per repository reali o inferenza remota servono ulteriori verifiche e autorizzazioni.
 
 | Area        | Verifica locale                                                                        | Risultato                                                                                                                                            |
 | ----------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -11,4 +17,4 @@
 
 La suite confronta desktop 1440 × 900 e mobile emulato 390 × 844. Controlla il percorso coda → dettaglio → approvazione simulata, gli artifact, l’uso della tastiera, il focus sulle decisioni anche con viewport alta 380 px, la navigazione da tastiera senza alterare la cronologia, il ritorno da una run scaduta, la ricerca, la pausa, lo stato vuoto, l’errore e la ripresa. Verifica nomi accessibili e contrasto con axe, entrambi i temi, movimento ridotto e overflow a 13 larghezze tra 320 e 1440 px. I test automatizzati non certificano la conformità WCAG. Restano da verificare lettori di schermo, dispositivi fisici e altri motori browser.
 
-L’[ADR-001](ADR-001.md) propone il runtime separato e la CLI pubblica. Il peer ha osservato un solo turno nella prova di riavvio del thread. La persistenza della sessione provider non è dimostrata. Il limite prioritario è la modalità di accesso del thread. MCP con OAuth, provider reali, arresto durante una scrittura e permessi minimi restano da provare. Per proseguire servono review del candidato M0 e approvazione del [piano M1](M1-PLAN.md).
+L’[ADR-001](ADR-001.md) propone il runtime separato e la CLI pubblica. Il peer ha osservato un solo turno nella prova di riavvio del thread. La persistenza della sessione provider non è dimostrata. Il limite prioritario è la modalità di accesso del thread. MCP con OAuth, provider reali, arresto durante una scrittura e permessi minimi restano da provare. Il [piano M1](M1-PLAN.md) descrive i criteri delle fondazioni locali.

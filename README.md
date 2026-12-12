@@ -1,8 +1,21 @@
 # Forgecrade
 
-Due prototipi navigabili e una prova di integrazione locale con T3 Code. I prototipi usano dati sintetici in memoria. I comandi della console non invocano T3, Git o un provider. La prova T3 si esegue a parte su un repository temporaneo.
+## Console locale M1
 
-## Avvio dei prototipi
+La [guida M1](docs/M1.md) descrive il workspace pnpm, le decisioni locali e le prove di recupero. Con Node.js 22.22.1 e pnpm 11.25.0 esegui
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run local
+```
+
+Apri [http://127.0.0.1:4317/workspace](http://127.0.0.1:4317/workspace) per leggere lo stato e gli eventi della fixture sintetica persistiti in SQLite. L'API è in sola lettura. Il servizio non avvia agenti reali. Con `pnpm check` esegui lint, formattazione, build e test.
+
+## Demo M0
+
+I due prototipi usano dati sintetici in memoria. Le azioni simulate non modificano SQLite, T3 o Git. La prova della CLI T3 si esegue a parte su un repository temporaneo.
+
+### Avvio dei prototipi
 
 Ambiente verificato con Node.js 22.22.1 e pnpm 11.25.0. Dalla radice del progetto esegui
 
@@ -26,10 +39,10 @@ pnpm test
 pnpm screenshots
 ```
 
-`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porta 4173. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate sono scritte sotto `docs/evidence/ui/` e restano locali.
+`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173 e 4174. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
 
-Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). L’adapter e il provider sintetico sono in [m0/](m0/). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per le decisioni da approvare.
+Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). L’adapter e il provider sintetico sono in [m0/](m0/). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
 
 ## Risorse visive
 
-L’illustrazione della linea di produzione è stata generata per il prototipo e salvata in due formati WebP locali. Il marchio è un SVG originale. Le fonti dei caratteri sono Geist, Newsreader e IBM Plex Mono distribuiti tramite Fontsource. Gli avvisi dei caratteri e di shadcn/ui sono in [public/licenses](public/licenses/).
+L’illustrazione della linea di produzione è stata generata per il prototipo e salvata in due formati WebP locali. Il marchio è un SVG originale. Le fonti dei caratteri sono Geist, Newsreader e IBM Plex Mono distribuiti tramite Fontsource. Il server locale espone gli [avvisi dei caratteri, di shadcn/ui e di Tailwind CSS](public/licenses/) su rotte esplicite sotto `/licenses/`, con gli stessi nomi dei file. Vite genera `/licenses/bundle.json` a ogni build con i testi di licenza delle dipendenze JavaScript incluse nel client, tra cui Zod.

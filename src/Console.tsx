@@ -1,5 +1,5 @@
 import RunDetail from './RunDetail'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -177,11 +177,11 @@ function Console() {
           ? data.filter((r) => r.status === 'done')
           : data.filter((r) => r.repo === route)
   const title = Object.hasOwn(names, route) ? names[route] : 'Run'
-  function open(which: Popup) {
+  const open = useCallback((which: Popup) => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setQuery('')
     setPopup(which)
-  }
+  }, [])
   function close(focus = true) {
     setPopup(null)
     if (focus)
@@ -218,7 +218,7 @@ function Console() {
       window.removeEventListener('keydown', key)
       window.removeEventListener('hashchange', navigate)
     }
-  }, [popup, current, route])
+  }, [popup, current, route, open])
   useEffect(() => {
     if (scenario !== 'recovering') return
     const id = window.setTimeout(() => {
@@ -264,20 +264,20 @@ function Console() {
     close(false)
     location.hash = 'run-' + id
   }
+  function followLink(id: string) {
+    if (popup) close(location.hash === '#' + id)
+  }
   const sidebar = (
     <>
-      <nav
-        aria-label="Navigazione console"
-        onClick={(e) => {
-          if (popup && e.target instanceof Element) {
-            const link = e.target.closest('a')
-            if (link) close(link.hash === location.hash)
-          }
-        }}
-      >
+      <nav aria-label="Navigazione console">
         <div className="eyebrow">Area di lavoro</div>
         {navigation.map(([id, Icon]) => (
-          <a key={id} href={'#' + id} aria-current={route === id ? 'page' : undefined}>
+          <a
+            key={id}
+            href={'#' + id}
+            onClick={() => followLink(id)}
+            aria-current={route === id ? 'page' : undefined}
+          >
             <Icon />
             {names[id]}
             {id === 'queue' && <small>{queue.length}</small>}
@@ -288,7 +288,12 @@ function Console() {
         ))}
         <div className="eyebrow">Repository</div>
         {repoNames.map((repo) => (
-          <a key={repo} href={'#' + repo} aria-current={route === repo ? 'page' : undefined}>
+          <a
+            key={repo}
+            href={'#' + repo}
+            onClick={() => followLink(repo)}
+            aria-current={route === repo ? 'page' : undefined}
+          >
             <Project name={repo} />
           </a>
         ))}
@@ -298,7 +303,7 @@ function Console() {
           <ArrowUpRight />
           Vai alla factory
         </a>
-        <button onClick={() => open('scenarios')}>
+        <button type="button" onClick={() => open('scenarios')}>
           <SlidersHorizontal />
           Scenari demo
         </button>
@@ -339,6 +344,7 @@ function Console() {
             Console <ChevronRight /> <b>{current ? 'Run #' + current.id : title}</b>
           </span>
           <button
+            type="button"
             className="search"
             aria-label="Cerca run… Ctrl K"
             aria-keyshortcuts="Control+k Meta+k"
@@ -349,7 +355,12 @@ function Console() {
             <kbd>Ctrl K</kbd>
           </button>
           <ThemeSwitch />
-          <button onClick={() => open('scenarios')} className="demo-label" title="Scenari demo">
+          <button
+            type="button"
+            onClick={() => open('scenarios')}
+            className="demo-label"
+            title="Scenari demo"
+          >
             <FlaskConical />
             Dati sintetici
           </button>
@@ -503,15 +514,15 @@ function Console() {
           onClose={close}
         >
           <div className="options">
-            <button onClick={() => simulate('empty')}>
+            <button type="button" onClick={() => simulate('empty')}>
               <Inbox />
               Mostra coda vuota
             </button>
-            <button onClick={() => simulate('error')}>
+            <button type="button" onClick={() => simulate('error')}>
               <AlertTriangle />
               Simula disconnessione
             </button>
-            <button onClick={() => simulate('sample')}>
+            <button type="button" onClick={() => simulate('sample')}>
               <RefreshCw />
               Ripristina dati demo
             </button>

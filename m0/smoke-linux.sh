@@ -2,11 +2,11 @@
 set -eu
 
 case "${2:-}" in
-  ''|--labs|--extended) ;;
-  *) echo 'Expected --labs or --extended' >&2; exit 2 ;;
+  ''|--labs|--extended|--contract) ;;
+  *) echo 'Expected --labs, --extended or --contract' >&2; exit 2 ;;
 esac
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo 'Usage: sh m0/smoke-linux.sh /absolute/path/to/t3-0.1.16-linux-x64.tar.gz [--labs|--extended]' >&2
+  echo 'Usage: sh m0/smoke-linux.sh /absolute/path/to/t3-0.1.16-linux-x64.tar.gz [--labs|--extended|--contract]' >&2
   exit 2
 fi
 # Only these system directories are mounted in the sandbox. Check the same tools
@@ -25,6 +25,9 @@ node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
   if (major < 22 || (major === 22 && minor < 12)) throw Error("Node >=22.12 required")'
 ip -V >/dev/null
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ "${2:-}" = '--contract' ]; then
+  test -f "$root/apps/local/dist/verify-t3.js" || { echo 'Run pnpm compile:node first' >&2; exit 1; }
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 artifact_sha=f1ba7ef3a640126cfdffd328e2ddbc3d634aa251189889f10b2242a481d413ca
@@ -50,3 +53,7 @@ timeout 100 unshare --user --map-root-user --net sh -c '
     --setenv HOME /fixture --setenv PATH /fixture/bin:/usr/bin:/usr/sbin \
     --setenv XDG_RUNTIME_DIR /fixture/xdg --chdir /fixture /bin/sh /m0/smoke-session.sh "${2:-}"
 ' sh "$tmp" "${2:-}"
+
+if [ "${2:-}" = '--contract' ]; then
+  node "$root/apps/local/dist/verify-t3.js" "$tmp/fixture"
+fi
