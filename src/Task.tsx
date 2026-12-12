@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { TaskEvent, TaskView, taskEnded, taskScope, type TaskCommand } from '@forgecrade/contracts'
 import { CircleCheck, FilePlus2, GitBranch, ShieldCheck } from 'lucide-react'
-import { labels } from './task-labels'
+import { taskLabel } from './task-labels'
 import { Brand, ThemeSwitch } from './shared'
 import { Button } from './components/ui/button'
 import './workspace.css'
@@ -116,11 +116,7 @@ export default function Task() {
   }, [last?.status])
   const expired = last?.status === 'awaiting_approval' && last.gate.expiresAt <= now
   const ready = online && !busy && !error && !expired
-  const title = expired
-    ? 'Decisione scaduta'
-    : last
-      ? labels[last.status]
-      : 'Progetto da registrare'
+  const title = expired ? 'Decisione scaduta' : last ? taskLabel(last) : 'Progetto da registrare'
   return (
     <div className="fixture task">
       <header>
@@ -173,7 +169,7 @@ export default function Task() {
                   <li key={e.sequence}>
                     <span className="mono muted">0{e.sequence}</span>
                     <div>
-                      {labels[e.status]}
+                      {taskLabel(e)}
                       <time className="mono muted" dateTime={new Date(e.at).toISOString()}>
                         {new Date(e.at).toLocaleTimeString('it-IT')}
                       </time>

@@ -25,21 +25,24 @@ export function dashboard(task: TaskService, journal: PlanJournal, git: InvoiceR
   const planner = new Planner(journal, git)
   // Historical evidence by immutable revision. Decisions always recheck live Git via Planner.
   const changes = new Map<string, InvoiceChange>()
-  function readPlan() {
+  async function readPlan(signal: AbortSignal) {
     const events = journal.events()
     if (!events.length) return null
     const plan = replayPlan(events)
     const { seed, paused, turns, status, pending, gate, hold, limit, integratedSha } = plan
-    const reviews = plan.reviews.map((review) => {
-      if (review.scope.pass && !changes.has(review.sha)) {
-        try {
-          changes.set(review.sha, InvoiceChange.parse(git.change(plan, review)))
-        } catch {
-          // A missing object does not hide the rest of the journal.
+    const reviews = await Promise.all(
+      plan.reviews.map(async (review) => {
+        if (review.scope.pass && !changes.has(review.sha)) {
+          try {
+            changes.set(review.sha, InvoiceChange.parse(await git.change(plan, review, signal)))
+          } catch {
+            signal.throwIfAborted()
+            // A missing object does not hide the rest of the journal.
+          }
         }
-      }
-      return { ...review, change: changes.get(review.sha) ?? null }
-    })
+        return { ...review, change: changes.get(review.sha) ?? null }
+      }),
+    )
     return {
       seed,
       paused,
@@ -55,15 +58,18 @@ export function dashboard(task: TaskService, journal: PlanJournal, git: InvoiceR
     }
   }
   return {
-    read() {
+    async read(signal: AbortSignal) {
+      signal.throwIfAborted()
       const { events } = TaskView.parse(task.read())
       return Dashboard.parse({
         schema: 1,
         task: {
-          events: events.map(({ sequence, at, status }) => ({ sequence, at, status })),
+          events: events.map((e) =>
+            e.status === 'failed' ? e : { sequence: e.sequence, at: e.at, status: e.status },
+          ),
           review: events.find((e) => e.status === 'awaiting_approval') ?? null,
         },
-        plan: readPlan(),
+        plan: await readPlan(signal),
       })
     },
     decide(input: unknown) {

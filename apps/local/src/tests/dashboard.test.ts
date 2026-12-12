@@ -22,6 +22,7 @@ test('beta reads only projected evidence and binds a single decision to the live
   const path = join(root, 'invoice')
   mkdirSync(path)
   const git = new InvoiceRepository(path)
+  const integration = t.mock.method(git, 'integrate')
   const planner = new Planner(store.plans, git)
   const board = dashboard(task, store.plans, git)
   const app = createServer((id) => store.project(id), project, 4317, task, board)
@@ -52,8 +53,17 @@ test('beta reads only projected evidence and binds a single decision to the live
     'content-type': 'application/json',
   }
   const read = () => app.inject({ url, headers: { host, cookie } })
-  const post = (payload: object | string, extra = {}) =>
-    app.inject({ method: 'POST', url, headers: { ...headers, ...extra }, payload })
+  const post = async (payload: object | string, extra = {}) => {
+    const response = await app.inject({
+      method: 'POST',
+      url,
+      headers: { ...headers, ...extra },
+      payload,
+    })
+    assert.equal(integration.mock.callCount(), 0)
+    assert.equal(git.target(), undefined)
+    return response
+  }
   assert.equal((await app.inject({ url: '/beta', headers: { host } })).statusCode, 403)
   assert.equal((await app.inject({ url, headers: { host } })).statusCode, 401)
   assert.equal((await app.inject({ url: url + '?extra=1', headers })).statusCode, 400)
@@ -67,6 +77,7 @@ test('beta reads only projected evidence and binds a single decision to the live
   const plan = await planner.run()
   const gate = plan.gate
   assert.ok(gate)
+  await assert.rejects(board.read(AbortSignal.abort()), { name: 'AbortError' })
   const choice = { gate, choice: 'approve' }
   for (const path of ['/task', '/workspace']) {
     const other = await session(path)
@@ -108,7 +119,7 @@ test('beta reads only projected evidence and binds a single decision to the live
   planner.control({ ...control, key: randomUUID(), action: 'resume' })
   now = gate.expiresAt
   assert.equal((await post(choice)).statusCode, 409)
-  assert.equal(board.read().plan?.status, 'invalidated')
+  assert.equal((await board.read(new AbortController().signal)).plan?.status, 'invalidated')
   assert.equal(git.target(), undefined)
   assert.equal(task.read().events.at(-1)?.status, 'awaiting_approval')
 })

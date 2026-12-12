@@ -7,6 +7,7 @@ type Connection = 'loading' | 'online' | 'offline' | 'expired' | 'sending' | 'un
 export function useDashboard() {
   const [data, setData] = useState<Dashboard>()
   const [state, setState] = useState<Connection>('loading')
+  const [conflict, setConflict] = useState(false)
   const [now, setNow] = useState(Date.now)
   const pending = useRef<AbortController | null>(null)
   const suspended = useRef(false)
@@ -16,9 +17,13 @@ export function useDashboard() {
     const controller = new AbortController()
     pending.current = controller
     const timeout = setTimeout(() => controller.abort(), 12000)
-    if (decision) setState('sending')
+    let uncertain = Boolean(decision)
+    if (decision) {
+      setConflict(false)
+      setState('sending')
+    }
     try {
-      const response = await fetch(endpoint, {
+      let response = await fetch(endpoint, {
         signal: controller.signal,
         ...(decision && {
           method: 'POST',
@@ -27,6 +32,12 @@ export function useDashboard() {
         }),
       })
       if (pending.current !== controller) return
+      if (decision && response.status === 409) {
+        uncertain = false
+        setConflict(true)
+        response = await fetch(endpoint, { signal: controller.signal })
+        if (pending.current !== controller) return
+      }
       if (response.status === 401) {
         suspended.current = true
         setState('expired')
@@ -41,8 +52,8 @@ export function useDashboard() {
     } catch {
       if (pending.current !== controller) return
       // An uncertain write is never repeated by the refresh loop.
-      suspended.current = !!decision
-      setState(decision ? 'unknown' : 'offline')
+      suspended.current = uncertain
+      setState(uncertain ? 'unknown' : 'offline')
     } finally {
       clearTimeout(timeout)
       if (pending.current === controller) pending.current = null
@@ -62,6 +73,7 @@ export function useDashboard() {
   }, [request])
   return {
     data,
+    conflict,
     state,
     now,
     decide: request,

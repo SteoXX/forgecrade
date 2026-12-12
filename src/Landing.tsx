@@ -138,7 +138,7 @@ export default function Landing() {
           <ThemeSwitch />
           <Button asChild>
             <a href={local ? '/beta' : '/app'}>
-              {local ? 'Beta locale' : 'Console demo'} <ArrowUpRight />
+              {local ? 'Beta locale' : 'Apri demo'} <ArrowUpRight />
             </a>
           </Button>
           <Button
@@ -166,8 +166,8 @@ export default function Landing() {
               <span>.</span>
             </h1>
             <p>
-              Segui il lavoro di sviluppo dal piano ai test. Esamina le modifiche e decidi cosa
-              approvare.
+              Per chi sviluppa e revisiona software. Segui il piano, controlla i test e decidi quali
+              modifiche approvare.
               {local
                 ? ' La beta usa progetti sintetici sul tuo computer.'
                 : ' Prova il flusso con dati di esempio.'}

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import {
   Activity,
   ArrowUpRight,
@@ -17,7 +17,7 @@ import {
 import type { BrowserPlan, BrowserTask, Dashboard } from '@forgecrade/contracts'
 import { Brand, ThemeSwitch } from './shared'
 import { Button } from './components/ui/button'
-import { labels } from './task-labels'
+import { taskLabel } from './task-labels'
 import { useDashboard } from './useDashboard'
 import { PlanReview } from './PlanReview'
 import './beta.css'
@@ -94,7 +94,7 @@ function ActivityLog({ events }: { events: (Entry | BrowserTask['events'][number
               <span className="mono muted">#{e.sequence}</span>
               <span>
                 {'status' in e
-                  ? labels[e.status]
+                  ? taskLabel(e)
                   : eventNames[e.kind] + (e.detail ? ' · ' + details[e.detail] : '')}
               </span>
               <time className="mono muted" dateTime={new Date(e.at).toISOString()}>
@@ -109,14 +109,12 @@ function ActivityLog({ events }: { events: (Entry | BrowserTask['events'][number
 }
 
 function Modules({ plan }: { plan: BrowserPlan }) {
+  const latest = new Map(plan.reviews.map((review) => [review.task, review]))
   return (
     <>
       <div className="module-grid">
         {plan.seed.graph.nodes.map(({ id, needs }, i) => {
-          const review = plan.reviews
-            .slice()
-            .reverse()
-            .find((r) => r.task === id)
+          const review = latest.get(id)
           const pending = plan.pending.find((job) => job.task === id)
           const pass = review?.arithmetic.pass && review.scope.pass
           return (
@@ -232,6 +230,8 @@ function Atlas({ task }: { task: BrowserTask }) {
             </p>
           )}
         </>
+      ) : last?.status === 'failed' ? (
+        <p>{taskLabel(last)}. Nessuna evidenza approvabile. Consulta il registro del task.</p>
       ) : (
         <p>
           Il task aggiunge una riga a evidence.txt in un worktree isolato. Segui i test e controlla
@@ -278,7 +278,7 @@ const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
 export default function Beta() {
-  const { data, now, state, refresh, decide } = useDashboard()
+  const { data, now, state, refresh, decide, conflict } = useDashboard()
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -327,6 +327,11 @@ export default function Beta() {
             </Button>
           </div>
         </div>
+        {conflict && (
+          <p role="alert" className="warning mb-4">
+            Decisione respinta. Verifica lo stato aggiornato prima di procedere.
+          </p>
+        )}
         {!data ? (
           <p className="loading">
             {state === 'loading'
@@ -354,6 +359,13 @@ function Board({
   decide,
 }: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide'> & { data: Dashboard }) {
   const result = useRef<HTMLSpanElement>(null)
+  const inboxButton = useRef<HTMLButtonElement>(null)
+  const rowRef = useCallback((row: HTMLButtonElement | null) => {
+    if (!row) return
+    return () => {
+      if (document.activeElement === row) inboxButton.current?.focus()
+    }
+  }, [])
   const [selected, setPicked] = useState<Selection>(() => {
     if (location.hash === '#atlas') return 'atlas'
     if (location.hash === '#invoice') return 'invoice'
@@ -378,7 +390,7 @@ function Board({
         waiting && task?.review && task.review.gate.expiresAt <= now
           ? 'Decisione scaduta'
           : last
-            ? labels[last.status]
+            ? taskLabel(last)
             : 'Da registrare',
     },
     {
@@ -407,6 +419,7 @@ function Board({
           </button>
           <button
             type="button"
+            ref={inboxButton}
             aria-pressed={inbox}
             onClick={() => {
               setInbox(true)
@@ -419,6 +432,7 @@ function Board({
         {(inbox ? requests : rows).map((r) => (
           <button
             type="button"
+            ref={rowRef}
             className="queue-row"
             key={r.id}
             aria-pressed={r.id === selected}

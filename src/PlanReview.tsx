@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import type { BrowserPlan, IntegrationDecision, IntegrationGate } from '@forgecrade/contracts'
 import { ShieldCheck, X } from 'lucide-react'
 import { Button } from './components/ui/button'
@@ -19,6 +19,17 @@ export function PlanReview({
   const [selected, setSelected] = useState<IntegrationGate>()
   const dialog = useRef<HTMLDialogElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
+  const trackTrigger = useCallback(
+    (button: HTMLButtonElement | null) => {
+      trigger.current = button
+      if (!button) return
+      return () => {
+        if (document.activeElement === button) result.current?.focus()
+        trigger.current = null
+      }
+    },
+    [result],
+  )
   const gate = plan.status === 'awaiting_approval' ? plan.gate : undefined
   const allowed =
     gate &&
@@ -30,6 +41,9 @@ export function PlanReview({
   useEffect(() => {
     if (selected) dialog.current?.showModal()
   }, [selected])
+  useEffect(() => {
+    if (selected && !current) dialog.current?.querySelector('button')?.focus()
+  }, [selected, current])
   function close() {
     dialog.current?.close()
     setSelected(undefined)
@@ -59,7 +73,10 @@ export function PlanReview({
           </div>
           <button
             type="button"
-            ref={trigger}
+            ref={trackTrigger}
+            onBlur={(event) => {
+              if (event.currentTarget.disabled) result.current?.focus()
+            }}
             className="btn accent"
             disabled={!allowed}
             onClick={() => setSelected(gate)}

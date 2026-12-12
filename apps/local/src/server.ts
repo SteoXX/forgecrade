@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import Fastify from 'fastify'
+import Fastify, { type FastifySchema } from 'fastify'
 import fastifyStatic from '@fastify/static'
-import { IntegrationDecision, ProjectId, Projection } from '@forgecrade/contracts'
+import { z } from 'zod'
+import { Dashboard, IntegrationDecision, ProjectId, Projection } from '@forgecrade/contracts'
 
 import { Conflict } from '@forgecrade/domain'
 import type { dashboard } from './dashboard.js'
@@ -108,18 +109,21 @@ export function createServer(
           return reply.code(401).send({ code: 'session_required' })
         if (request.url !== betaPath) return reply.code(400).send({ code: 'invalid_query' })
       })
-      routes.get(betaPath, async () => beta.read())
-      routes.post(betaPath, { bodyLimit: 2048 }, async (request, reply) => {
+      const schema: FastifySchema = {
+        response: { 200: z.toJSONSchema(Dashboard, { target: 'draft-7' }) },
+      }
+      routes.get(betaPath, { schema }, async (request) => beta.read(request.signal))
+      routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
         const decision = IntegrationDecision.safeParse(request.body)
         if (!decision.success) return reply.code(400).send({ code: 'invalid_decision' })
         try {
           if (beta.decide(decision.data) === 'invalidated')
             return reply.code(409).send({ code: 'invalidated' })
-          return reply.send(beta.read())
         } catch (error) {
           if (error instanceof Conflict) return reply.code(409).send({ code: 'conflict' })
           throw error
         }
+        return reply.send(await beta.read(request.signal))
       })
     })
   if (task) app.register(async (routes) => taskRoutes(routes, task, taskCookie))

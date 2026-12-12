@@ -13,7 +13,7 @@ test('beta locale · catture, registro e decisione vincolata', async ({ page }, 
     if (process.env.CAPTURE === '1')
       await page.screenshot({
         path: 'docs/evidence/m5/' + info.project.name + '-' + name + '.png',
-        fullPage: true,
+        fullPage: name !== 'decisione',
       })
   }
   const button = (name: string) => page.getByRole('button', { name, exact: true })
@@ -27,7 +27,15 @@ test('beta locale · catture, registro e decisione vincolata', async ({ page }, 
     expect
       .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       .toBe(true)
+  if (mobile) await page.setViewportSize({ width: 320, height: 844 })
   await page.goto(base)
+  await page.getByRole('link', { name: 'Beta locale' }).waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  await fits()
+  expect(
+    await page.locator('header .brand').evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(2)
+  if (mobile) await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('link', { name: 'Beta locale' }).press('Enter')
   await expect(page.getByRole('status')).toContainText('Connesso')
   await page.getByRole('button', { name: /Invoice Toy/ }).press('Enter')
@@ -67,6 +75,32 @@ test('beta locale · catture, registro e decisione vincolata', async ({ page }, 
   await capture('decisione')
   await page.keyboard.press('Escape')
   await expect(review).toBeFocused()
+  // Two other sessions are still looking at the same open request.
+  const watcher = await page.context().newPage()
+  const competing = await page.context().newPage()
+  await Promise.all([watcher, competing].map((tab) => tab.goto(base + '/beta#invoice')))
+  const watchedInbox = watcher.getByRole('button', { name: /Inbox/ })
+  await watchedInbox.press('Enter')
+  const watchedAction = watcher.getByRole('button', {
+    name: mobile ? /Invoice Toy/ : /Esamina richiesta/,
+  })
+  await watchedAction.focus()
+  await expect(watchedAction).toBeFocused()
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await competing.route('**/api/beta', async (route) => {
+    if (route.request().method() === 'POST') await held
+    await route.continue()
+  })
+  await competing.getByRole('button', { name: 'Esamina richiesta' }).press('Enter')
+  const sent = competing.waitForRequest((request) => request.method() === 'POST')
+  await competing
+    .getByRole('button', { name: mobile ? 'Approva integrazione' : 'Rifiuta' })
+    .press('Enter')
+  await sent
+  await page.bringToFront()
   if (mobile) await page.setViewportSize({ width: 320, height: 380 })
   await review.press('Enter')
   await page.keyboard.press('Tab')
@@ -102,6 +136,16 @@ test('beta locale · catture, registro e decisione vincolata', async ({ page }, 
   await page.reload()
   await expect(status).toHaveText(mobile ? 'Integrazione rifiutata' : 'Fattura integrata')
   expect(writes).toBe(1)
+  release()
+  await expect(competing.getByRole('alert')).toContainText('Decisione respinta')
+  await expect(competing.locator('.inspector [aria-live]')).toHaveText(
+    mobile ? 'Integrazione rifiutata' : 'Fattura integrata',
+  )
+  await competing.close()
+  await watcher.bringToFront()
+  await expect(watchedAction).toHaveCount(0)
+  await expect(mobile ? watchedInbox : watcher.locator('.inspector [aria-live]')).toBeFocused()
+  await watcher.close()
   await page.context().clearCookies()
   await button('Aggiorna').press('Enter')
   await expect(page.getByRole('status')).toContainText('Sessione scaduta')
