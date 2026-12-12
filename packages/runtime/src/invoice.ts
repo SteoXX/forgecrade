@@ -34,18 +34,28 @@ const fixtureEnv = {
   GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
   GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
 }
-function git(cwd: string, args: string[], input?: string, allowed = [0], lock?: number) {
+const gitBufferBytes = 65536
+function gitBytes(
+  cwd: string,
+  args: string[],
+  input?: string | Buffer,
+  allowed = [0],
+  lock?: number,
+) {
   const result = spawnSync('git', [...gitOptions, ...args], {
     cwd: directory(cwd),
     env: fixtureEnv,
     input,
     stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe', lock ?? 'ignore'],
-    encoding: 'utf8',
     timeout: 5000,
-    maxBuffer: 65536,
+    maxBuffer: gitBufferBytes,
   })
   ensure(!result.error && result.status !== null && allowed.includes(result.status))
-  return { code: result.status, out: result.stdout.trimEnd() }
+  return { code: result.status, out: result.stdout }
+}
+function git(cwd: string, args: string[], input?: string, allowed = [0], lock?: number) {
+  const { code, out } = gitBytes(cwd, args, input, allowed, lock)
+  return { code, out: out.toString('utf8').trimEnd() }
 }
 function oid(value: string) {
   ensure(/^[0-9a-f]{40}$/.test(value))
@@ -329,11 +339,56 @@ export class InvoiceRepository {
     }
     return result
   }
-  // Git's merge-tree writes even when it reports a conflict. Recovery can read
-  // the source objects as alternates, but all candidate objects belong to scratch.
-  #reconstruct(plan: Plan) {
+  // The invoice has at most eight attempts, one dependency merge and one seed.
+  // Limit traversal and validate the uncompressed sizes before creating a pack.
+  #approvedObjects(plan: Plan) {
+    const gate = plan.decision?.gate
+    if (!gate) throw new Error('Approval required')
     const objects = directory(join(this.toy.repo, '.git', 'objects'))
-    ensure(!/[\r\n]/.test(objects))
+    const info = directory(join(objects, 'info'))
+    ensure(!lstatSync(join(info, 'alternates'), { throwIfNoEntry: false }))
+    this.signal?.throwIfAborted()
+    const ids = this.#git(
+      'rev-list',
+      '--objects',
+      '--no-object-names',
+      '--max-count=11',
+      ...gate.sources.map((source) => oid(source.sha)),
+      '--',
+    )
+      .split('\n')
+      .map(oid)
+    ensure(ids.length <= 32 && ids.includes(gate.baseSha))
+    ensure(plan.reviews.every((review) => ids.includes(review.sha)))
+    const input = ids.join('\n') + '\n'
+    this.signal?.throwIfAborted()
+    const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
+    ensure(rows.length === ids.length)
+    let bytes = 0
+    let commits = 0
+    for (const [index, row] of rows.entries()) {
+      const match = /^([0-9a-f]{40}) (commit|tree|blob) ([0-9]+)$/.exec(row)
+      if (!match || match[1] !== ids[index]) throw new Error('Invalid fixture object')
+      const size = Number(match[3])
+      ensure(size <= 4096)
+      bytes += size
+      if (match[2] === 'commit') commits++
+    }
+    // No additional history beyond the seed, reviews and pinned dependency merge.
+    ensure(commits === plan.reviews.length + 2 && commits <= 10 && bytes <= gitBufferBytes)
+    return input
+  }
+
+  // Even an existing object can be freshened by Git during reconstruction.
+  // Transfer only the checked list, with no shared inodes or object lookup paths.
+  #reconstruct(plan: Plan) {
+    const input = this.#approvedObjects(plan)
+    this.signal?.throwIfAborted()
+    const pack = gitBytes(
+      this.toy.repo,
+      ['pack-objects', '--stdout', '--no-reuse-object', '--window=0', '--threads=1'],
+      input,
+    ).out
     const scratch = mkdtempSync(join(this.root, '.reconcile-'))
     try {
       const run: RunGit = (args, allowed) => {
@@ -341,10 +396,12 @@ export class InvoiceRepository {
         return git(scratch, args, undefined, allowed)
       }
       run(['init', '--bare', '--template=', '--object-format=sha1', '-q'])
-      writeFileSync(join(scratch, 'objects/info/alternates'), objects + '\n', {
-        flag: 'wx',
-        mode: 0o600,
-      })
+      this.signal?.throwIfAborted()
+      gitBytes(
+        scratch,
+        ['index-pack', '--stdin', '--strict', '--threads=1', '--max-input-size=' + gitBufferBytes],
+        pack,
+      )
       return this.#candidate(plan, run)
     } finally {
       rmSync(scratch, { recursive: true })
