@@ -198,3 +198,12 @@ export const BackupSummary = z.strictObject({
     })
     .nullable(),
 })
+
+import { BrowserPlan } from './plan.js'
+import { BrowserTask } from './slice.js'
+export const Dashboard = z.strictObject({
+  schema: z.literal(1),
+  task: BrowserTask,
+  plan: BrowserPlan.nullable(),
+})
+export type Dashboard = z.infer<typeof Dashboard>

@@ -1,9 +1,13 @@
+import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import Fastify from 'fastify'
+import Fastify, { type FastifySchema } from 'fastify'
 import fastifyStatic from '@fastify/static'
-import { ProjectId, Projection } from '@forgecrade/contracts'
+import { z } from 'zod'
+import { Dashboard, IntegrationDecision, ProjectId, Projection } from '@forgecrade/contracts'
 
+import { Conflict } from '@forgecrade/domain'
+import type { dashboard } from './dashboard.js'
 import { taskRoutes, taskPath } from './task-routes.js'
 import type { TaskService } from './task.js'
 
@@ -16,11 +20,14 @@ export function createServer(
   scope: ProjectId,
   port: number,
   task?: TaskService,
+  beta?: ReturnType<typeof dashboard>,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1024, exposeHeadRoutes: false })
   const host = '127.0.0.1:' + port
   const cookie = 'forgecrade_session=' + randomBytes(32).toString('hex')
   const taskCookie = 'forgecrade_task=' + randomBytes(32).toString('hex')
+  const betaPath = '/api/beta'
+  const betaCookie = 'forgecrade_beta=' + randomBytes(32).toString('hex')
   const root = fileURLToPath(new URL('../../../dist/', import.meta.url))
   app.addHook('onRequest', async (request, reply) => {
     reply
@@ -41,11 +48,17 @@ export function createServer(
     ) {
       return reply.code(403).send({ code: 'forbidden' })
     }
-    if (task && request.method === 'POST' && request.url === taskPath) {
+    const writeScope =
+      task && request.url === taskPath
+        ? 'task-v1'
+        : beta && request.url === betaPath
+          ? 'invoice-v1'
+          : null
+    if (writeScope && request.method === 'POST') {
       if (
         origin !== 'http://' + host ||
         site !== 'same-origin' ||
-        request.headers['x-forgecrade'] !== 'task-v1' ||
+        request.headers['x-forgecrade'] !== writeScope ||
         request.headers['content-type'] !== 'application/json'
       )
         return reply.code(403).send({ code: 'forbidden' })
@@ -83,11 +96,41 @@ export function createServer(
   ]) {
     app.get('/' + name, (_request, reply) => reply.sendFile(name))
   }
-  for (const path of ['/', '/app']) {
-    app.get(path, (_request, reply) => reply.sendFile('index.html'))
-  }
+  app.get('/app', (_request, reply) => reply.sendFile('index.html'))
+  app.get('/', (_request, reply) => {
+    if (!beta) return reply.sendFile('index.html')
+    const html = readFileSync(root + 'index.html', 'utf8')
+    return reply.type('text/html').send(html.replace('<html ', '<html data-beta="local" '))
+  })
+  if (beta)
+    app.register(async (routes) => {
+      routes.addHook('onRequest', async (request, reply) => {
+        if (!request.headers.cookie?.split(/;\s*/).includes(betaCookie))
+          return reply.code(401).send({ code: 'session_required' })
+        if (request.url !== betaPath) return reply.code(400).send({ code: 'invalid_query' })
+      })
+      const schema: FastifySchema = {
+        response: { 200: z.toJSONSchema(Dashboard, { target: 'draft-7' }) },
+      }
+      routes.get(betaPath, { schema }, async (request) => beta.read(request.signal))
+      routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
+        const decision = IntegrationDecision.safeParse(request.body)
+        if (!decision.success) return reply.code(400).send({ code: 'invalid_decision' })
+        try {
+          if (beta.decide(decision.data) === 'invalidated')
+            return reply.code(409).send({ code: 'invalidated' })
+        } catch (error) {
+          if (error instanceof Conflict) return reply.code(409).send({ code: 'conflict' })
+          throw error
+        }
+        return reply.send(await beta.read(request.signal))
+      })
+    })
   if (task) app.register(async (routes) => taskRoutes(routes, task, taskCookie))
-  for (const path of task ? ['/workspace', '/task'] : ['/workspace'])
+  const pages = [{ path: '/workspace', session: cookie, scopePath: '/api/' }]
+  if (task) pages.push({ path: '/task', session: taskCookie, scopePath: taskPath })
+  if (beta) pages.push({ path: '/beta', session: betaCookie, scopePath: betaPath })
+  for (const { path, session, scopePath } of pages)
     app.get(path, (request, reply) => {
       if (
         request.headers['sec-fetch-mode'] !== 'navigate' ||
@@ -95,8 +138,6 @@ export function createServer(
       ) {
         return reply.code(403).send({ code: 'navigation_required' })
       }
-      const session = path === '/task' ? taskCookie : cookie
-      const scopePath = path === '/task' ? taskPath : '/api/'
       reply.header('Set-Cookie', session + '; HttpOnly; SameSite=Strict; Path=' + scopePath)
       return reply.sendFile('index.html')
     })

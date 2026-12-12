@@ -1,6 +1,10 @@
 # Forgecrade · Stato delle milestone
 
-## M4 · Candidato locale
+## M5 · Candidato locale
+
+La [beta locale](M5.md) riunisce task e piano sintetici. Comprende verifica del diff, decisioni locali, registro filtrato e misure dei tre casi riproducibili. Le operazioni di controllo e ripresa del piano restano nella CLI.
+
+## M4 · Integrata
 
 La [guida M4](M4.md) documenta lease, limiti, pausa, cancellazione e ripristino SQLite. Il banco Linux ha verificato la ripresa del planner sintetico in otto punti, dalla preparazione del repository fino alla creazione del riferimento di integrazione. La ricostruzione dopo approvazione preserva l’inventario Git originale. La CLI isolata ha verificato anche pausa, ripresa, cancellazione e audit. Con riscontri parziali il lavoro resta sospeso. Il ripristino confronta gli stati M1, M2 e M3 su copie temporanee. La verifica riguarda un singolo host e non estende le prove T3 precedenti.
 

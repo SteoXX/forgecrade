@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { promisify } from 'node:util'
+import { execFile, spawnSync } from 'node:child_process'
 import {
   mkdtempSync,
   renameSync,
@@ -316,6 +317,29 @@ export class InvoiceRepository {
     const arithmetic = this.#arithmeticVote(sha, file, job.task, mode)
     const review = { ...job, sha, scope, arithmetic }
     return job.attempt === 2 && changed === '' ? { ...review, unchanged: true } : review
+  }
+  // Only the reviewed, numeric fixture output may cross the browser boundary.
+  async change(plan: Plan, review: Review, signal: AbortSignal) {
+    ensure(review.scope.pass)
+    const file = moduleFile(plan, review.task)
+    const value = async (sha: string) => {
+      signal.throwIfAborted()
+      const { stdout } = await promisify(execFile)(
+        'git',
+        [...gitOptions, 'show', oid(sha) + ':' + file],
+        {
+          cwd: directory(this.toy.repo),
+          env: fixtureEnv,
+          timeout: 5000,
+          signal,
+          maxBuffer: gitBufferBytes,
+        },
+      )
+      ensure(/^\d{1,3}\n$/.test(stdout))
+      return stdout.trimEnd()
+    }
+    const before = review.attempt === 2 ? await value(review.parents[0] ?? '') : null
+    return { file: file.slice(0, -4), before, after: await value(review.sha) }
   }
   verify(plan: Plan) {
     ensure(this.toy.original() === plan.seed.baseSha)

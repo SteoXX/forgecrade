@@ -37,7 +37,8 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
     if (message.text().startsWith('Policy violation:')) errors.push(message.text())
   })
   const stream = page.waitForResponse((r) => r.url() === endpoint + '/events' && r.status() === 200)
-  await page.goto(base + '/task')
+  await page.goto(base + '/beta#atlas')
+  await page.getByRole('link', { name: 'Apri task Atlas' }).press('Enter')
   await stream
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const status = page.getByRole('status')
@@ -71,6 +72,14 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
         }
       }
     })
+  await page.getByRole('link', { name: 'Beta locale' }).press('Enter')
+  await page.getByRole('button', { name: /Inbox/ }).press('Enter')
+  await expect(page.getByRole('button', { name: /Atlas Toy/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  await expect(page.locator('pre')).toContainText('+forgecrade · synthetic M2 fixture')
+  await page.getByRole('link', { name: 'Apri task Atlas' }).press('Enter')
   await page.reload()
   await expect(button('Approva risultato')).toBeEnabled()
   await expect(page.locator('.task-meta code')).toHaveText(hashes)
@@ -97,6 +106,18 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
   await third.goto(base + '/task')
   const choice = mobile ? 'Rifiuta' : 'Approva risultato'
   const outcome = mobile ? 'Risultato rifiutato' : 'Risultato approvato'
+  // Another tab only observes the decision over SSE.
+  const observer = await page.context().newPage()
+  await observer.goto(base + '/task')
+  const observedAction = observer.getByRole('button', { name: choice, exact: true })
+  await expect(observedAction).toBeEnabled()
+  await observedAction.focus()
+  await expect(observedAction).toBeFocused()
+  const reader = await page.context().newPage()
+  await reader.goto(base + '/task')
+  await expect(reader.getByRole('button', { name: choice, exact: true })).toBeEnabled()
+  const readerTheme = reader.getByRole('button', { name: 'Usa tema chiaro' })
+  await readerTheme.focus()
   await holdDecision(page, choice, false)
   if (mobile) await page.evaluate(() => window.dispatchEvent(new Event('disconnect-stream')))
   await holdDecision(second, choice, true)
@@ -107,6 +128,15 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
   await expect(second.getByRole('status')).toHaveText('Conferma non disponibile')
   await expect(second.locator('html')).toHaveAttribute('data-lost', 'yes')
   await expect(theme).toBeFocused()
+  const observedStatus = observer.getByRole('status')
+  await expect(observedStatus).toHaveText(outcome)
+  await expect(observedAction).toHaveCount(0)
+  await expect(observedStatus).toBeFocused()
+  await expect(observedStatus).toBeInViewport({ ratio: 1 })
+  await observer.close()
+  await expect(reader.getByRole('status')).toHaveText(outcome)
+  await expect(readerTheme).toBeFocused()
+  await reader.close()
   await third.evaluate(() => window.dispatchEvent(new Event('release-review')))
   const missing = third.getByRole('status')
   await expect(third.locator('html')).toHaveAttribute('data-lost', 'yes')

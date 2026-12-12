@@ -47,6 +47,15 @@ export const TaskCommand = z.discriminatedUnion('op', [
 ])
 export type TaskCommand = z.infer<typeof TaskCommand>
 const event = z.strictObject({ sequence: z.int().positive(), at: time })
+const taskReview = event.extend({
+  status: z.literal('awaiting_approval'),
+  gate: Gate,
+  diff: FixtureDiff,
+})
+const taskFailure = event.extend({
+  status: z.literal('failed'),
+  reason: z.enum(['runtime', 'tests', 'isolation']),
+})
 export const TaskEvent = z.discriminatedUnion('status', [
   event.extend({
     status: z.literal('registered'),
@@ -57,8 +66,8 @@ export const TaskEvent = z.discriminatedUnion('status', [
   event.extend({ status: z.literal('dispatched') }),
   event.extend({ status: z.literal('paused') }),
   event.extend({ status: z.literal('testing'), binding: TaskBinding }),
-  event.extend({ status: z.literal('failed'), reason: z.enum(['runtime', 'tests', 'isolation']) }),
-  event.extend({ status: z.literal('awaiting_approval'), gate: Gate, diff: FixtureDiff }),
+  taskFailure,
+  taskReview,
   event.extend({ status: z.literal('invalidated') }),
   event.extend({
     status: z.literal('approved'),
@@ -117,3 +126,20 @@ export const TaskView = scope
     })
   })
 export type TaskView = z.infer<typeof TaskView>
+
+export const BrowserTask = z.strictObject({
+  events: z
+    .array(
+      z.union([
+        taskFailure,
+        event.extend({
+          status: z
+            .enum(TaskEvent.options.map((option) => option.shape.status.value))
+            .exclude(['failed']),
+        }),
+      ]),
+    )
+    .max(8),
+  review: taskReview.nullable(),
+})
+export type BrowserTask = z.infer<typeof BrowserTask>
