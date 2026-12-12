@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import {
   type Review,
 } from '@forgecrade/contracts'
 import { requestIntegration, same, type Plan } from '@forgecrade/domain'
+import { withFixtureLock } from './fixture-lock.js'
 import { directory, ensure, env, gitOptions, regular, ToyRepository } from './toy.js'
 
 const fixtureEnv = {
@@ -23,12 +25,12 @@ const fixtureEnv = {
   GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
   GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
 }
-function git(cwd: string, args: string[], input?: string, allowed = [0]) {
+function git(cwd: string, args: string[], input?: string, allowed = [0], lock?: number) {
   const result = spawnSync('git', [...gitOptions, ...args], {
     cwd: directory(cwd),
     env: fixtureEnv,
     input,
-    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe', lock ?? 'ignore'],
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 65536,
@@ -85,23 +87,64 @@ export class InvoiceRepository {
     )
     return result.code === 1 ? undefined : oid(result.out)
   }
-  #merge(parents: string[], message: string) {
+  assertIdle() {
+    withFixtureLock(this.root, () => true)
+  }
+  #write(cwd: string, args: string[], check?: () => void, input?: string, allowed = [0]) {
+    return withFixtureLock(this.root, (fd) => {
+      check?.()
+      return git(cwd, args, input, allowed, fd)
+    })
+  }
+  #merge(parents: string[], message: string, check?: () => void) {
     const [left, right] = parents
     if (!left || !right || parents.length !== 2) throw new Error('Invalid inputs')
-    const result = git(
+    const result = this.#write(
       this.toy.repo,
       ['merge-tree', '--write-tree', oid(left), oid(right)],
+      check,
       undefined,
       [0, 1],
     )
     if (result.code === 1) return null
-    return oid(this.#git('commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message))
+    return oid(
+      this.#write(
+        this.toy.repo,
+        ['commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message],
+        check,
+      ).out,
+    )
   }
-  #input(job: Job) {
+  #input(job: Job, check?: () => void) {
     if (job.parents.length === 1 && job.parents[0]) return oid(job.parents[0])
-    const sha = this.#merge(job.parents, 'Pinned dependencies')
+    const sha = this.#merge(job.parents, 'Pinned dependencies', check)
     if (!sha) throw new Error('Incompatible dependencies')
     return sha
+  }
+  // Only total has two inputs. Their flat trees differ solely by adding
+  // net.txt and tax.txt. Verify their exact union without recreating Git objects.
+  #verifyInput(job: Job, input: string) {
+    const [left, right] = job.parents
+    if (!right) return ensure(left === input)
+    ensure(job.task === 'total' && job.attempt === 1 && !!left)
+    const entries = (sha: string) => this.#git('ls-tree', oid(sha)).split('\n')
+    const union = [...new Set(job.parents.flatMap(entries))].sort()
+    ensure(union.length === 3 && same(entries(input).sort(), union))
+    const tree = oid(this.#git('rev-parse', input + '^{tree}'))
+    const stamp = 'Fixture <fixture@example.invalid> 946684800 +0000'
+    const body = [
+      'tree ' + tree,
+      ...job.parents.map((sha) => 'parent ' + sha),
+      'author ' + stamp,
+      'committer ' + stamp,
+      '',
+      'Pinned dependencies',
+      '',
+    ].join('\n')
+    const expectedInput = createHash('sha1')
+      .update('commit ' + Buffer.byteLength(body) + '\0' + body)
+      .digest('hex')
+    ensure(expectedInput === input)
   }
   #path(job: Job) {
     return join(this.root, name(job))
@@ -129,10 +172,9 @@ export class InvoiceRepository {
   prepare(job: Job, check?: () => void) {
     this.signal?.throwIfAborted()
     const path = this.#path(job)
-    const input = this.#input(job)
+    const input = this.#input(job, check)
     ensure(!existsSync(path))
-    check?.()
-    this.#git('worktree', 'add', '-q', '--detach', path, input)
+    this.#write(this.toy.repo, ['worktree', 'add', '-q', '--detach', path, input], check)
     ensure(this.#head(job) === input && this.#clean(job))
   }
   async compute(plan: Plan, job: Job, interrupt?: AbortSignal, check?: () => void) {
@@ -174,8 +216,9 @@ export class InvoiceRepository {
   }
   commit(plan: Plan, job: Job, value: string, check?: () => void) {
     this.signal?.throwIfAborted()
-    const input = this.#input(job)
-    ensure(this.#head(job) === input && this.#clean(job) && /^\d{1,3}\n$/.test(value))
+    const input = this.#head(job)
+    this.#verifyInput(job, input)
+    ensure(this.#clean(job) && /^\d{1,3}\n$/.test(value))
     const path = this.#path(job)
     const file = moduleFile(plan, job.task)
     const output = join(path, file)
@@ -185,14 +228,12 @@ export class InvoiceRepository {
     check?.()
     if (previous === value) {
       // A receipt distinguishes a completed no-op from a checkout awaiting its worker.
-      git(path, ['commit', '--allow-empty', '-qm', message])
+      this.#write(path, ['commit', '--allow-empty', '-qm', message], check)
       return
     }
     writeFileSync(output, value, { flag: job.attempt === 1 ? 'wx' : 'w', mode: 0o644 })
-    check?.()
-    git(path, ['add', '--', file])
-    check?.()
-    git(path, ['commit', '-qm', message])
+    this.#write(path, ['add', '--', file], check)
+    this.#write(path, ['commit', '-qm', message], check)
   }
   #scopeVote(job: Job, sha: string, file: string, changed: string, mode: string) {
     const allowed = changed === file + '\0' || (job.attempt === 2 && changed === '')
@@ -217,11 +258,9 @@ export class InvoiceRepository {
   // Authenticate the attempt before classifying a missing or misnamed output as a veto.
   review(plan: Plan, job: Job): Review {
     const sha = this.#head(job)
-    const input = this.#input(job)
-    ensure(
-      this.#git('show', '-s', '--format=%P', sha) === input &&
-        this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job),
-    )
+    const input = oid(this.#git('show', '-s', '--format=%P', sha))
+    this.#verifyInput(job, input)
+    ensure(this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job))
     const file = moduleFile(plan, job.task)
     const mode = this.#git('ls-tree', sha, '--', file).slice(0, 6)
     // A rename must expose both the deleted input and the new path. Keep names NUL-delimited.
@@ -306,9 +345,10 @@ export class InvoiceRepository {
     if (!owner) return null
     this.signal?.throwIfAborted()
     if (now() >= gate.expiresAt) return 'invalidated'
-    git(
+    this.#write(
       this.toy.repo,
       ['update-ref', '--no-deref', '--stdin'],
+      () => ensure(now() < gate.expiresAt),
       'verify refs/heads/main ' +
         oid(plan.seed.baseSha) +
         '\ncreate ' +

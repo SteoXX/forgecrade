@@ -1,17 +1,13 @@
 import { workerData, parentPort } from 'node:worker_threads'
-import type { ModuleId } from '@forgecrade/contracts'
+import { z } from 'zod'
 
-function compute({
-  net,
-  tax,
-  task,
-  defect,
-}: {
-  net: number
-  tax: number
-  task: ModuleId
-  defect: 'initial' | 'persistent' | 'none'
-}) {
+const input = z.strictObject({
+  net: z.int().min(0).max(999),
+  tax: z.int().min(0).max(999),
+  task: z.enum(['net', 'tax', 'total', 'summary']),
+  defect: z.enum(['initial', 'persistent', 'none']),
+})
+function compute({ net, tax, task, defect }: z.infer<typeof input>) {
   switch (task) {
     case 'net':
       return 100
@@ -23,4 +19,4 @@ function compute({
       return net * 2
   }
 }
-parentPort?.postMessage(compute(workerData))
+parentPort?.postMessage(compute(input.parse(workerData)))

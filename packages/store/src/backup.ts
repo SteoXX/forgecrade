@@ -3,7 +3,7 @@ import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { ProjectId } from '@forgecrade/contracts'
+import { ProjectId, BackupSummary, OperationReceipts, TaskReceipts } from '@forgecrade/contracts'
 import { replayPlan } from '@forgecrade/domain'
 import { Journal, digest } from './journal.js'
 import { schemaVersion, transaction } from './migrations.js'
@@ -23,9 +23,13 @@ function inspect(db: DatabaseSync) {
   const task = new Journal(db, Date.now).read()
   const events = new PlanJournal(db, Date.now).events()
   const plan = events.length ? replayPlan(events) : undefined
-  const receipts = db.prepare('SELECT * FROM operations ORDER BY project,key').all()
-  const keys = db.prepare('SELECT key,hash FROM task_events ORDER BY sequence').all()
-  return {
+  const receipts = OperationReceipts.parse(
+    db.prepare('SELECT * FROM operations ORDER BY project,key').all(),
+  )
+  const keys = TaskReceipts.parse(
+    db.prepare('SELECT key,hash FROM task_events ORDER BY sequence').all(),
+  )
+  return BackupSummary.parse({
     version: schemaVersion(db),
     fingerprint: digest(JSON.stringify({ projects, task, events, receipts, keys })),
     runs: projects.flatMap((p) =>
@@ -35,7 +39,7 @@ function inspect(db: DatabaseSync) {
     plan: plan
       ? { run: plan.seed.run, status: plan.status, paused: plan.paused, turns: plan.turns }
       : null,
-  }
+  })
 }
 
 function checksum(data: Buffer) {

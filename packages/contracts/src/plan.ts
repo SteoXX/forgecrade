@@ -95,3 +95,55 @@ export const PlanEvent = z.discriminatedUnion('kind', [
   event.extend({ kind: z.literal('integrated'), sha }),
 ])
 export type PlanEvent = z.infer<typeof PlanEvent>
+
+export const PlanStatus = z.enum([
+  'running',
+  'cancelling',
+  'cancelled',
+  'budget_exhausted',
+  'reserved',
+  'exhausted',
+  'awaiting_approval',
+  'approved',
+  'rejected',
+  'invalidated',
+  'conflict',
+  'integrated',
+])
+const activeLease = lease.extend({ expiresAt: time })
+const state = z.strictObject({
+  paused: z.boolean(),
+  turns: z.int().min(0).max(8),
+  lease: activeLease.optional(),
+  hold: z.enum(['uncertain', 'interrupted', 'expired']).optional(),
+  limit: z.enum(['duration', 'turns']).optional(),
+  seed: PlanEvent.options[0],
+  reviews: z.array(Review).max(8),
+  pending: z.array(job).max(2),
+  status: PlanStatus,
+  gate: IntegrationGate.optional(),
+  decision: IntegrationDecision.optional(),
+  integratedSha: sha.optional(),
+})
+export type PlanState = z.infer<typeof state>
+export const PlanSnapshot = z.discriminatedUnion('status', [
+  state.extend({ status: z.literal('cancelling'), lease: activeLease }),
+  state.extend({ status: z.literal('reserved') }),
+  state.extend({
+    status: PlanStatus.exclude(['reserved', 'cancelling']),
+    lease: z.never().optional(),
+  }),
+])
+export type PlanSnapshot = z.infer<typeof PlanSnapshot>
+export const PlanOutput = PlanSnapshot.transform((plan) => {
+  const { lease, ...rest } = plan
+  return lease ? { ...rest, lease: { token: lease.token, expiresAt: lease.expiresAt } } : rest
+})
+export const PlanAudit = z.array(PlanEvent).transform((events) =>
+  events.map((event, index) => {
+    const sequence = index + 1
+    if (event.kind === 'reserved' && event.lease)
+      return { ...event, sequence, lease: { token: event.lease.token } }
+    return { ...event, sequence }
+  }),
+)

@@ -9,7 +9,8 @@ import {
   type PlanEvent,
   type PlanLimits,
   type Review,
-  type IntegrationDecision,
+  PlanSnapshot,
+  type PlanState,
 } from '@forgecrade/contracts'
 import { Conflict } from './conflict.js'
 
@@ -55,44 +56,18 @@ export function council(review: Review) {
   return review.scope.pass && review.arithmetic.pass
 }
 
-type Seed = Extract<PlanEvent, { kind: 'planned' }>
 export const leaseMs = 8_000
 export const defaultLimits: PlanLimits = { concurrency: 2, turns: 8, durationMs: 300_000 }
-export interface Plan {
-  paused: boolean
-  turns: number
-  lease?: { token: number; pid: number; expiresAt: number }
-  hold?: 'uncertain' | 'interrupted' | 'expired'
-  limit?: 'duration' | 'turns'
-  seed: Seed
-  reviews: Review[]
-  pending: Job[]
-  status:
-    | 'running'
-    | 'cancelling'
-    | 'cancelled'
-    | 'budget_exhausted'
-    | 'reserved'
-    | 'exhausted'
-    | 'awaiting_approval'
-    | 'approved'
-    | 'rejected'
-    | 'invalidated'
-    | 'conflict'
-    | 'integrated'
-  gate?: IntegrationGate
-  decision?: IntegrationDecision
-  integratedSha?: string
-}
+export type Plan = PlanSnapshot
 
-function latest(plan: Plan, task: ModuleId) {
+function latest(plan: PlanState, task: ModuleId) {
   return plan.reviews
     .slice()
     .reverse()
     .find((review) => review.task === task)
 }
 
-export function nextWave(plan: Plan) {
+export function nextWave(plan: PlanState) {
   const jobs: Job[] = []
   for (const node of plan.seed.graph.nodes) {
     const prior = latest(plan, node.id)
@@ -117,7 +92,7 @@ export function nextWave(plan: Plan) {
   return jobs
 }
 
-export function requestIntegration(plan: Plan, id: string, at: number): IntegrationGate {
+export function requestIntegration(plan: PlanState, id: string, at: number): IntegrationGate {
   const { run, baseSha, graph } = plan.seed
   const sources = graph.nodes.map(({ id }) => {
     const review = latest(plan, id)
@@ -139,18 +114,30 @@ export function requestIntegration(plan: Plan, id: string, at: number): Integrat
   })
 }
 
-export function overLimit(plan: Plan, at: number, jobs = 0) {
-  const limits = plan.seed.limits ?? defaultLimits
+export function limitReason(plan: PlanState, at: number, jobs = 0) {
+  const limits = plan.seed.limits
+  if (!limits) return undefined
   if (at - plan.seed.at >= limits.durationMs) return 'duration'
   if (plan.turns + jobs > limits.turns) return 'turns'
   return undefined
+}
+
+export function leaseExpired(plan: PlanState, at: number) {
+  return !!plan.lease && (at >= plan.lease.expiresAt || !!limitReason(plan, at))
 }
 
 export function replayPlan(events: PlanEvent[]): Plan {
   const seed = events[0]
   requirePlan(seed?.kind === 'planned' && same(validateGraph(seed.graph), invoiceGraph))
   const controls = new Set<string>()
-  const plan: Plan = { paused: false, turns: 0, seed, reviews: [], pending: [], status: 'running' }
+  const plan: PlanState = {
+    paused: false,
+    turns: 0,
+    seed,
+    reviews: [],
+    pending: [],
+    status: 'running',
+  }
   let at = seed.at
   for (const [index, event] of events.entries()) {
     if (!index) continue
@@ -178,7 +165,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
           plan.status === 'reserved' &&
             plan.lease?.token === event.token &&
             at < plan.lease.expiresAt &&
-            !overLimit(plan, at),
+            !limitReason(plan, at),
         )
         plan.lease.expiresAt = at + leaseMs
         break
@@ -197,7 +184,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'limited':
         requirePlan(!plan.lease && (plan.status === 'running' || plan.status === 'reserved'))
         requirePlan(
-          overLimit(plan, at, plan.status === 'running' ? nextWave(plan).length : 0) ===
+          limitReason(plan, at, plan.status === 'running' ? nextWave(plan).length : 0) ===
             event.reason,
         )
         plan.status = 'budget_exhausted'
@@ -206,7 +193,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'reserved':
         requirePlan(plan.status === 'running' && !plan.paused && same(event.jobs, nextWave(plan)))
         if (event.lease) {
-          requirePlan(!overLimit(plan, at, event.jobs.length))
+          requirePlan(!limitReason(plan, at, event.jobs.length))
           requirePlan(event.lease.token === index + 1)
           plan.lease = { ...event.lease, expiresAt: at + leaseMs }
         } else requirePlan(!seed.limits)
@@ -215,7 +202,11 @@ export function replayPlan(events: PlanEvent[]): Plan {
         plan.status = 'reserved'
         break
       case 'reviewed':
-        requirePlan(plan.status === 'reserved' && plan.pending.length === event.reviews.length)
+        requirePlan(
+          plan.status === 'reserved' &&
+            !leaseExpired(plan, at) &&
+            plan.pending.length === event.reviews.length,
+        )
         delete plan.lease
         delete plan.hold
         for (const review of event.reviews) {
@@ -235,7 +226,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
         requirePlan(
           plan.status === 'running' &&
             !plan.paused &&
-            (!seed.limits || !overLimit(plan, at)) &&
+            (!seed.limits || !limitReason(plan, at)) &&
             same(event.gate, requestIntegration(plan, event.gate.id, at)),
         )
         plan.gate = event.gate
@@ -264,5 +255,5 @@ export function replayPlan(events: PlanEvent[]): Plan {
         break
     }
   }
-  return plan
+  return PlanSnapshot.parse(plan)
 }

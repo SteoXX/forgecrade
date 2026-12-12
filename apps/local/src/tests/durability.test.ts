@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,9 +8,15 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { taskScope, type PlanControl } from '@forgecrade/contracts'
-import { Conflict, defaultLimits, leaseMs, replayPlan } from '@forgecrade/domain'
-import { FixturePeer, InvoiceRepository, ToyPeer, ToyRepository } from '@forgecrade/runtime'
+import { PlanAudit, PlanOutput, taskScope, type PlanControl } from '@forgecrade/contracts'
+import { Conflict, defaultLimits, invoiceGraph, leaseMs, replayPlan } from '@forgecrade/domain'
+import {
+  withFixtureLock,
+  FixturePeer,
+  InvoiceRepository,
+  ToyPeer,
+  ToyRepository,
+} from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { Planner } from '../plan.js'
 import { FixtureService, project, seed } from '../service.js'
@@ -52,8 +59,10 @@ function setup(t: TestContext, realTime = false) {
   }
 }
 
-for (const point of ['computing', 'partial', 'complete']) {
-  test('SIGKILL inside Git wave, restart with ' + point + ' receipts', async (t) => {
+for (const point of ['before', 'computing', 'partial', 'complete', 'reviewed']) {
+  const recoverable = point === 'complete' || point === 'reviewed'
+  const written = recoverable || point === 'partial'
+  test('SIGKILL and restart at checkpoint ' + point, async (t) => {
     const f = setup(t, true)
     const child = spawnSync(
       process.execPath,
@@ -65,10 +74,12 @@ for (const point of ['computing', 'partial', 'complete']) {
       },
     )
     assert.equal(child.signal, 'SIGKILL')
-    assert.equal(f.state().status, 'reserved')
-    assert.equal(f.state().lease?.pid, child.pid)
+    assert.equal(f.state().status, point === 'reviewed' ? 'running' : 'reserved')
+    if (point !== 'reviewed') assert.equal(f.state().lease?.pid, child.pid)
+    assert.ok(!JSON.stringify(PlanAudit.parse(f.store.plans.events())).includes('"pid"'))
+    assert.ok(!JSON.stringify(PlanOutput.parse(f.state())).includes('"pid"'))
     const file = join(f.root, 'net-1', 'net.txt')
-    if (point === 'computing') assert.equal(existsSync(file), false)
+    if (!written) assert.equal(existsSync(file), false)
     else assert.equal(readFileSync(file, 'utf8'), '100\n')
     const compute = f.git.compute.bind(f.git)
     const launched: string[] = []
@@ -76,16 +87,35 @@ for (const point of ['computing', 'partial', 'complete']) {
       launched.push(job.task + '-' + job.attempt)
       return compute(plan, job, signal)
     }
+    if (point === 'before') {
+      const holder = withFixtureLock(f.root, (fd) =>
+        spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+          env: {},
+          stdio: ['pipe', 'ignore', 'ignore', fd],
+        }),
+      )
+      const exited = once(holder, 'exit')
+      try {
+        await assert.rejects(f.open().planner.run(), /Unverified synthetic checkout/)
+        assert.ok(f.state().lease)
+      } finally {
+        holder.stdin?.end()
+        await exited
+      }
+    }
     const plan = await f.open().planner.run()
     assert.equal(plan.lease, undefined)
-    assert.equal(plan.status, point !== 'complete' ? 'reserved' : 'awaiting_approval')
-    assert.deepEqual(launched, point !== 'complete' ? [] : ['tax-2', 'summary-1', 'total-1'])
-    assert.equal(f.store.plans.events().filter((e) => e.kind === 'stopped').length, 1)
+    assert.equal(plan.status, !recoverable ? 'reserved' : 'awaiting_approval')
+    assert.deepEqual(launched, !recoverable ? [] : ['tax-2', 'summary-1', 'total-1'])
+    assert.equal(
+      f.store.plans.events().filter((e) => e.kind === 'stopped').length,
+      point === 'reviewed' ? 0 : 1,
+    )
     assert.deepEqual(await f.open().planner.run(), plan)
     assert.equal(f.git.target(), undefined)
-    if (point === 'computing') assert.equal(existsSync(file), false)
+    if (!written) assert.equal(existsSync(file), false)
     else assert.equal(readFileSync(file, 'utf8'), '100\n')
-    if (point !== 'complete') {
+    if (!recoverable) {
       assert.equal(plan.hold, 'interrupted')
       assert.equal(f.planner.control(f.command('cancel')).status, 'cancelled')
     }
@@ -291,10 +321,31 @@ test('old journals replay and new reservations receive distinct fencing tokens',
   const tokens = events.filter((e) => e.kind === 'reserved').map((e) => e.lease?.token)
   assert.equal(new Set(tokens).size, 3)
   assert.ok(tokens.every((token) => token !== undefined))
+  const firstWave = events.slice(0, 3)
+  const review = firstWave[2]
+  assert.ok(review?.kind === 'reviewed')
+  assert.throws(
+    () => replayPlan([...firstWave.slice(0, 2), { ...review, at: review.at + leaseMs }]),
+    Conflict,
+  )
   const legacy = events.filter((e) => e.kind !== 'heartbeat')
   for (const event of legacy) {
     if (event.kind === 'planned') delete event.limits
     if (event.kind === 'reserved') delete event.lease
   }
   assert.deepEqual(replayPlan(legacy).gate, plan.gate)
+})
+
+test('an unfinished M3 plan does not inherit a retroactive deadline', async (t) => {
+  const f = setup(t)
+  f.store.plans.change((_, now) => ({
+    kind: 'planned',
+    at: now(),
+    graph: invoiceGraph,
+    run: randomUUID(),
+    scenario: 'standard',
+    baseSha: f.git.provision(),
+  }))
+  f.advance(defaultLimits.durationMs + 1)
+  assert.equal((await f.planner.run()).status, 'awaiting_approval')
 })

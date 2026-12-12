@@ -11,6 +11,13 @@ function stop(): never {
   process.kill(process.pid, 'SIGKILL')
   throw new Error('Expected process exit')
 }
+if (point === 'before') git.prepare = stop
+const change = store.plans.change.bind(store.plans)
+store.plans.change = (make) => {
+  const result = change(make)
+  if (point === 'reviewed' && result.appended && result.plan?.reviews.length) stop()
+  return result
+}
 const compute = git.compute.bind(git)
 git.compute = (plan, job, ...args) => {
   const result = compute(plan, job, ...args)
@@ -18,8 +25,8 @@ git.compute = (plan, job, ...args) => {
   return result
 }
 const commit = git.commit.bind(git)
-git.commit = (plan, job, value) => {
-  commit(plan, job, value)
+git.commit = (plan, job, ...args) => {
+  commit(plan, job, ...args)
   if (point === 'partial' || (point === 'complete' && job.task === 'tax')) stop()
 }
 await new Planner(store.plans, git).run()

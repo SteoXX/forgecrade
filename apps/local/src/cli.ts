@@ -2,13 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Decision } from '@forgecrade/contracts'
+import { Decision, PlanOutput, PlanAudit } from '@forgecrade/contracts'
 import { replayPlan } from '@forgecrade/domain'
 import { Planner } from './plan.js'
 import { TaskService } from './task.js'
 import { InvoiceRepository, FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
-import { createServer } from './server.js'
 import { FixtureService, project, seed } from './service.js'
 
 async function main() {
@@ -54,12 +53,11 @@ async function main() {
       }
       return
     }
-    const print = (value: unknown) =>
-      console.log(JSON.stringify(value, (key, v) => (key === 'pid' ? undefined : v)))
+    const print = (value: unknown) => console.log(JSON.stringify(PlanOutput.parse(value)))
     if (command === 'plan-audit') {
       const events = store.plans.events()
       if (events.length) replayPlan(events)
-      print(events.map((event, i) => ({ sequence: i + 1, ...event })))
+      console.log(JSON.stringify(PlanAudit.parse(events)))
       return
     }
     if (command === 'plan' || command.startsWith('plan-')) {
@@ -97,6 +95,7 @@ async function main() {
     const git = new ToyRepository(taskRoot)
     const task = new TaskService(store.journal, git, new ToyPeer(git))
     task.recover()
+    const { createServer } = await import('./server.js')
     const app = createServer((id) => store.project(id), project, port, task)
     app.addHook('onClose', async () => cleanup())
     await app.listen({ host: '127.0.0.1', port })

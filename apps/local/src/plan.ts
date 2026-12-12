@@ -11,19 +11,28 @@ import {
   Conflict,
   defaultLimits,
   leaseMs,
-  overLimit,
+  limitReason,
   invoiceGraph,
+  leaseExpired,
   nextWave,
   requestIntegration,
   same,
   type Plan,
 } from '@forgecrade/domain'
-import type { InvoiceRepository } from '@forgecrade/runtime'
+import { localOwner, type InvoiceRepository } from '@forgecrade/runtime'
 import type { PlanJournal } from '@forgecrade/store'
 
 type Repository = Pick<
   InvoiceRepository,
-  'provision' | 'verify' | 'target' | 'prepare' | 'compute' | 'commit' | 'review' | 'integrate'
+  | 'assertIdle'
+  | 'provision'
+  | 'verify'
+  | 'target'
+  | 'prepare'
+  | 'compute'
+  | 'commit'
+  | 'review'
+  | 'integrate'
 >
 
 function required(plan: Plan | undefined) {
@@ -31,19 +40,11 @@ function required(plan: Plan | undefined) {
   return plan
 }
 
-function gone(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    return error instanceof Error && 'code' in error && error.code === 'ESRCH'
-  }
-}
-
 export class Planner {
   constructor(
     private readonly journal: PlanJournal,
     private readonly git: Repository,
+    private readonly owner = localOwner,
   ) {}
 
   control(raw: unknown) {
@@ -88,7 +89,7 @@ export class Planner {
     if (plan.status === 'approved') return this.#settle()
     if (plan.lease) {
       // Expiry revokes write permission. Only confirmed process exit proves its threads stopped.
-      if (!gone(plan.lease.pid)) return plan
+      if (!this.owner.exited(plan.lease.pid)) return plan
       plan = this.#stop(plan.lease.token, 'interrupted')
     }
     if (plan.status === 'reserved') plan = this.#collect()
@@ -98,10 +99,10 @@ export class Planner {
         if (!this.#valid(current)) return { kind: 'invalidated', at: now() }
         const jobs = nextWave(current)
         const at = now()
-        const reason = overLimit(current, at, jobs.length)
+        const reason = limitReason(current, at, jobs.length)
         if (reason) return { kind: 'limited', reason, at }
         return jobs.length
-          ? { kind: 'reserved', jobs, at, lease: { token: version + 1, pid: process.pid } }
+          ? { kind: 'reserved', jobs, at, lease: { token: version + 1, pid: this.owner.pid } }
           : { kind: 'requested', at, gate: requestIntegration(current, randomUUID(), at) }
       })
       const wave = required(claim.plan)
@@ -115,6 +116,7 @@ export class Planner {
     return required(
       this.journal.change((plan, now) => {
         if (plan?.lease?.token !== token) return null
+        this.git.assertIdle()
         const at = now()
         const reason =
           plan.status === 'cancelling'
@@ -133,7 +135,7 @@ export class Planner {
       plan?.status === 'reserved' &&
       plan.lease?.token === token &&
       at < plan.lease.expiresAt &&
-      !overLimit(plan, at) &&
+      !limitReason(plan, at) &&
       !controller.signal.aborted
     // The IMMEDIATE lock excludes concurrent controls. Recheck elapsed time after Git reads.
     const guard = (plan: Plan, now: () => number) => () => {
@@ -196,7 +198,7 @@ export class Planner {
       this.journal.change((plan, now) => {
         if (plan?.status !== 'reserved' || plan.lease) return null
         const at = now()
-        return overLimit(plan, at) ? { kind: 'limited', reason: 'duration', at } : null
+        return limitReason(plan, at) ? { kind: 'limited', reason: 'duration', at } : null
       }).plan,
     )
   }
@@ -211,7 +213,7 @@ export class Planner {
   #collect(token?: number) {
     const snapshot = this.journal.change((plan, now) => {
       if (plan?.status !== 'reserved' || plan.lease?.token !== token) return null
-      if (plan.lease && (now() >= plan.lease.expiresAt || overLimit(plan, now()))) return null
+      if (leaseExpired(plan, now())) return null
       if (!this.#valid(plan)) return { kind: 'invalidated', at: now() }
       const reviews: Review[] = []
       for (const job of plan.pending) {
@@ -221,13 +223,14 @@ export class Planner {
           // A missing result must not hide a conclusive veto from another worker.
         }
       }
-      if (plan.lease && (now() >= plan.lease.expiresAt || overLimit(plan, now()))) return null
+      const at = now()
+      if (leaseExpired(plan, at)) return null
       if (reviews.length !== plan.pending.length) {
         return reviews.some((review) => !review.scope.pass)
           ? { kind: 'invalidated', at: now() }
           : null
       }
-      return { kind: 'reviewed', reviews, at: now() }
+      return { kind: 'reviewed', reviews, at }
     })
     const result = required(snapshot.plan)
     return result.status === 'reserved' && !result.lease ? this.#checkDuration() : result
@@ -251,6 +254,7 @@ export class Planner {
   #settle(ownerVersion?: number) {
     const snapshot = this.journal.change((plan, now, version): PlanEvent | null => {
       if (plan?.status !== 'approved') return null
+      this.git.assertIdle()
       const result = this.git.integrate(plan, now, version === ownerVersion)
       if (!result) return null
       const at = now()
