@@ -6,6 +6,7 @@ import {
   readdirSync,
   chmodSync,
   mkdtempSync,
+  renameSync,
   statSync,
   readFileSync,
   rmSync,
@@ -339,6 +340,56 @@ test('lost confirmation after ref creation reconciles without writing twice', as
   assert.equal(compute.mock.callCount(), 0)
   assert.deepEqual(f.inventory(), original)
 })
+
+for (const [kind, suffix] of [
+  ['commit', ''],
+  ['tree', '^{tree}'],
+  ['blob', ':total.txt'],
+] as const) {
+  test('published snapshot stays pending until Git can read its ' + kind, async (t) => {
+    const f = fixture(t)
+    const decision = approve(await f.planner.run())
+    interruptDecision(f.root, decision, 'after-ref')
+    const published = f.git.target()
+    assert.ok(published)
+    const id = f.cmd('rev-parse', published + suffix)
+    assert.equal(f.cmd('cat-file', '-t', id), kind)
+    const object = join(f.git.toy.repo, '.git', 'objects', id.slice(0, 2), id.slice(2))
+    const saved = join(f.root, 'saved-object')
+    const events = f.journal.events()
+    assert.equal(events.at(-1)?.kind, 'decided')
+    const compute = t.mock.method(f.git, 'compute')
+    f.expire()
+    renameSync(object, saved)
+    try {
+      const missing = f.inventory()
+      assert.equal(f.git.target(), published)
+      const pending = await f.open().planner.run()
+      assert.equal(pending.status, 'approved')
+      assert.deepEqual(pending.decision, decision)
+      assert.deepEqual(f.planner.decide(decision), pending)
+      assert.deepEqual(f.journal.events(), events)
+      assert.deepEqual(f.inventory(), missing)
+    } finally {
+      renameSync(saved, object)
+    }
+    const restored = f.inventory()
+    const result = await f.open().planner.run()
+    assert.equal(result.status, 'integrated')
+    assert.equal(result.integratedSha, published)
+    assert.deepEqual(f.planner.decide(decision), result)
+    assert.deepEqual(await f.open().planner.run(), result)
+    assert.deepEqual(
+      f.journal
+        .events()
+        .slice(events.length)
+        .map((e) => e.kind),
+      ['integrated'],
+    )
+    assert.equal(compute.mock.callCount(), 0)
+    assert.deepEqual(f.inventory(), restored)
+  })
+}
 
 for (const [condition, expected] of [
   ['intact', 'approved'],

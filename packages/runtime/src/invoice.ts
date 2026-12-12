@@ -27,6 +27,7 @@ import { directory, ensure, env, gitOptions, regular, ToyRepository } from './to
 const fixtureEnv = {
   ...env,
   GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_NO_LAZY_FETCH: '1',
   GIT_AUTHOR_NAME: 'Fixture',
   GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
   GIT_COMMITTER_NAME: 'Fixture',
@@ -35,6 +36,8 @@ const fixtureEnv = {
   GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
 }
 const gitBufferBytes = 65536
+const maxObjectBytes = 4096
+const snapshotFiles = ['README.md', 'net.txt', 'summary.txt', 'tax.txt', 'total.txt']
 function gitBytes(
   cwd: string,
   args: string[],
@@ -60,6 +63,19 @@ function git(cwd: string, args: string[], input?: string, allowed = [0], lock?: 
 function oid(value: string) {
   ensure(/^[0-9a-f]{40}$/.test(value))
   return value
+}
+function objectId(type: string, body: Buffer | string) {
+  return createHash('sha1')
+    .update(type + ' ' + Buffer.byteLength(body) + '\0')
+    .update(body)
+    .digest('hex')
+}
+function objectHeader(row: string) {
+  const match = /^([0-9a-f]{40}) (commit|tree|blob) ([0-9]+)$/.exec(row)
+  if (!match) throw new Error('Invalid fixture object')
+  const size = Number(match[3])
+  ensure(size <= maxObjectBytes)
+  return { id: match[1], type: match[2], size }
 }
 function moduleFile(plan: Plan, task: ModuleId) {
   return (plan.seed.scenario === 'conflict' && task === 'summary' ? 'total' : task) + '.txt'
@@ -166,10 +182,7 @@ export class InvoiceRepository {
       'Pinned dependencies',
       '',
     ].join('\n')
-    const expectedInput = createHash('sha1')
-      .update('commit ' + Buffer.byteLength(body) + '\0' + body)
-      .digest('hex')
-    ensure(expectedInput === input)
+    ensure(objectId('commit', body) === input)
   }
   #path(job: Job) {
     return join(this.root, name(job))
@@ -325,10 +338,7 @@ export class InvoiceRepository {
       run,
     )
     if (result) {
-      ensure(
-        run(['ls-tree', '-r', '--name-only', result]).out ===
-          'README.md\nnet.txt\nsummary.txt\ntax.txt\ntotal.txt',
-      )
+      ensure(run(['ls-tree', '-r', '--name-only', result]).out === snapshotFiles.join('\n'))
       for (const source of sources) {
         run(['merge-base', '--is-ancestor', source.sha, result])
         ensure(
@@ -339,14 +349,17 @@ export class InvoiceRepository {
     }
     return result
   }
+  #localObjects() {
+    const objects = directory(join(this.toy.repo, '.git', 'objects'))
+    const info = directory(join(objects, 'info'))
+    ensure(!lstatSync(join(info, 'alternates'), { throwIfNoEntry: false }))
+  }
   // The invoice has at most eight attempts, one dependency merge and one seed.
   // Limit traversal and validate the uncompressed sizes before creating a pack.
   #approvedObjects(plan: Plan) {
     const gate = plan.decision?.gate
     if (!gate) throw new Error('Approval required')
-    const objects = directory(join(this.toy.repo, '.git', 'objects'))
-    const info = directory(join(objects, 'info'))
-    ensure(!lstatSync(join(info, 'alternates'), { throwIfNoEntry: false }))
+    this.#localObjects()
     this.signal?.throwIfAborted()
     const ids = this.#git(
       'rev-list',
@@ -367,12 +380,10 @@ export class InvoiceRepository {
     let bytes = 0
     let commits = 0
     for (const [index, row] of rows.entries()) {
-      const match = /^([0-9a-f]{40}) (commit|tree|blob) ([0-9]+)$/.exec(row)
-      if (!match || match[1] !== ids[index]) throw new Error('Invalid fixture object')
-      const size = Number(match[3])
-      ensure(size <= 4096)
+      const { id, type, size } = objectHeader(row)
+      ensure(id === ids[index])
       bytes += size
-      if (match[2] === 'commit') commits++
+      if (type === 'commit') commits++
     }
     // No additional history beyond the seed, reviews and pinned dependency merge.
     ensure(commits === plan.reviews.length + 2 && commits <= 10 && bytes <= gitBufferBytes)
@@ -407,6 +418,40 @@ export class InvoiceRepository {
       rmSync(scratch, { recursive: true })
     }
   }
+  // Read the original commit, root tree and all five blobs without checkout
+  // filters. Verify each batch header again before hashing its raw bytes.
+  #readableSnapshot(sha: string) {
+    try {
+      this.#localObjects()
+      const specs = [oid(sha), sha + '^{tree}', ...snapshotFiles.map((file) => sha + ':' + file)]
+      const input = specs.join('\n') + '\n'
+      this.signal?.throwIfAborted()
+      const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
+      ensure(rows.length === specs.length)
+      const objects = rows.map((row, i) => {
+        const { id, type: actual, size } = objectHeader(row)
+        const type = i === 0 ? 'commit' : i === 1 ? 'tree' : 'blob'
+        ensure(actual === type)
+        ensure(i !== 0 || id === sha)
+        return { id, type, size, header: Buffer.from(row + '\n') }
+      })
+      this.signal?.throwIfAborted()
+      const { out } = gitBytes(this.toy.repo, ['cat-file', '--batch'], input)
+      let offset = 0
+      for (const { id, type, size, header } of objects) {
+        ensure(out.subarray(offset, offset + header.length).equals(header))
+        offset += header.length
+        ensure(objectId(type, out.subarray(offset, offset + size)) === id)
+        offset += size
+        ensure(out[offset] === 10)
+        offset++
+      }
+      return offset === out.length
+    } catch {
+      this.signal?.throwIfAborted()
+      return false
+    }
+  }
   integrate(plan: Plan, now: () => number, owner: boolean) {
     const gate = plan.gate
     if (
@@ -427,7 +472,14 @@ export class InvoiceRepository {
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {
       if (owner) return 'invalidated'
-      return current === this.#reconstruct(plan) ? current : 'invalidated'
+      try {
+        if (current !== this.#reconstruct(plan)) return 'invalidated'
+      } catch (error) {
+        // A missing blob can also interrupt traversal of the approved sources.
+        if (!this.#readableSnapshot(current)) return null
+        throw error
+      }
+      return this.#readableSnapshot(current) && this.target() === current ? current : null
     }
     try {
       this.verify(plan)
@@ -456,8 +508,7 @@ export class InvoiceRepository {
           oid(sha) +
           '\n',
       )
-      ensure(this.target() === sha)
-      return sha
+      return this.#readableSnapshot(sha) && this.target() === sha ? sha : null
     } catch (error) {
       if (error instanceof ExpiredGate) return 'invalidated'
       throw error
