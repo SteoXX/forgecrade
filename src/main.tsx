@@ -3,14 +3,25 @@ import { createRoot } from 'react-dom/client'
 import { Theme } from './shared'
 import './base.css'
 
-const app = location.pathname.replace(/\/$/, '') === '/app'
-const Page = app ? lazy(() => import('./Console')) : lazy(() => import('./Landing'))
-document.title = app ? 'Forgecrade · Console' : 'Forgecrade · Software factory'
+const path = location.pathname.replace(/\/$/, '')
+const app = path === '/app'
+const workspace = path === '/workspace'
+const Page = workspace
+  ? lazy(() => import('./Workspace'))
+  : app
+    ? lazy(() => import('./Console'))
+    : lazy(() => import('./Landing'))
+document.title = workspace
+  ? 'Forgecrade · Stato locale'
+  : app
+    ? 'Forgecrade · Console'
+    : 'Forgecrade · Software factory'
 function Prototype() {
-  const [dark, setDark] = useState(app)
+  const [dark, setDark] = useState(app || workspace)
   return (
     <Theme.Provider value={{ dark, toggle: () => setDark((x) => !x) }}>
       <div data-theme={dark ? 'dark' : 'light'} className="shell">
+        {/* biome-ignore lint/a11y/useValidAnchor: keyboard skip link preserves hash-based navigation. */}
         <a
           href="#main"
           className="skip"

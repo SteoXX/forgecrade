@@ -1,0 +1,52 @@
+import type { DatabaseSync } from 'node:sqlite'
+
+const migrations = [
+  `
+  CREATE TABLE runs (
+    project TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    PRIMARY KEY(project,id),
+    CHECK(json_extract(body,'$.projectId')=project AND json_extract(body,'$.runId')=id
+      AND json_extract(body,'$.version')=version)
+  ) STRICT;
+  CREATE TABLE operations (
+    project TEXT NOT NULL, key TEXT NOT NULL, run TEXT NOT NULL,
+    hash TEXT NOT NULL CHECK(length(hash)=64),
+    PRIMARY KEY(project,key), FOREIGN KEY(project,run) REFERENCES runs(project,id)
+  ) STRICT;
+  CREATE TABLE audit (
+    sequence INTEGER PRIMARY KEY, project TEXT NOT NULL, run TEXT NOT NULL,
+    version INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+    sha TEXT NOT NULL, actor TEXT NOT NULL, approval TEXT,
+    UNIQUE(project,run,version), FOREIGN KEY(project,run) REFERENCES runs(project,id)
+  ) STRICT;
+  CREATE TRIGGER immutable_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT,'audit is append only'); END;
+  CREATE TRIGGER immutable_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT,'audit is append only'); END;
+  `,
+  `CREATE INDEX audit_by_project ON audit(project,sequence DESC);`,
+]
+
+export function transaction<T>(db: DatabaseSync, mode: 'IMMEDIATE' | 'DEFERRED', fn: () => T): T {
+  db.exec('BEGIN ' + mode)
+  try {
+    const result = fn()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+export function migrate(db: DatabaseSync) {
+  return transaction(db, 'IMMEDIATE', () => {
+    const version = db.prepare('PRAGMA user_version').get()?.user_version
+    if (typeof version !== 'number' || version < 0 || version > migrations.length)
+      throw new Error('Unsupported schema')
+    for (const sql of migrations.slice(version)) db.exec(sql)
+    if (version !== migrations.length) db.exec('PRAGMA user_version=' + migrations.length)
+    return migrations.length
+  })
+}

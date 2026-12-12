@@ -9,3 +9,6 @@ test-results/
 .env.*
 docs/SPECIFICATION.md
 docs/evidence/
+.forgecrade/
+*.sqlite
+*.sqlite-*

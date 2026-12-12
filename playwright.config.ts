@@ -10,11 +10,19 @@ export default defineConfig({
     locale: 'it-IT',
     serviceWorkers: 'block',
   },
-  webServer: {
-    command: 'pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort',
-    url: 'http://127.0.0.1:4173',
-    reuseExistingServer: false,
-  },
+  webServer: [
+    {
+      command: 'pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort',
+      url: 'http://127.0.0.1:4173',
+      reuseExistingServer: false,
+    },
+    {
+      command: 'node apps/local/dist/cli.js preview',
+      url: 'http://127.0.0.1:4174/',
+      reuseExistingServer: false,
+      gracefulShutdown: { signal: 'SIGTERM', timeout: 4000 },
+    },
+  ],
   projects: [
     { name: 'desktop', use: { viewport: { width: 1440, height: 900 } } },
     {

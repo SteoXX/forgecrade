@@ -80,15 +80,20 @@ export default function RunDetail({
       </div>
       <div className="detail-grid">
         <section className="panel detail-main">
-          <div className="tabs" role="group" aria-label="Viste della run">
+          <fieldset className="tabs" aria-label="Viste della run">
             {['Timeline', 'Log', 'Artifact'].map((name, i) => (
-              <button key={name} onClick={() => setTab(name)} aria-pressed={tab === name}>
-                {[<History />, <SquareTerminal />, <Layers3 />][i]}
+              <button
+                type="button"
+                key={name}
+                onClick={() => setTab(name)}
+                aria-pressed={tab === name}
+              >
+                {i === 0 ? <History /> : i === 1 ? <SquareTerminal /> : <Layers3 />}
                 {name}
                 {i === 2 && <small>{files.length}</small>}
               </button>
             ))}
-          </div>
+          </fieldset>
           {tab === 'Timeline' ? (
             <ol className="timeline">
               {entries.map(({ name, text, status, elapsed }) => (
@@ -127,6 +132,7 @@ export default function RunDetail({
               {files.map((f) => (
                 <div key={f.name}>
                   <button
+                    type="button"
                     aria-expanded={file === f.name}
                     onClick={() => setFile(file === f.name ? '' : f.name)}
                   >

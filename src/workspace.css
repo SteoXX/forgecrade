@@ -1,0 +1,246 @@
+.fixture {
+  min-height: 100dvh;
+  background: color-mix(in srgb, var(--bg) 97%, var(--muted));
+}
+.fixture header,
+.fixture-line,
+.fixture-tools,
+.fixture-tools a,
+.fixture-state,
+.fixture-revision,
+.fixture-connection,
+.fixture .intro .eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fixture header,
+.fixture-line {
+  justify-content: space-between;
+}
+.fixture header {
+  padding: 0 clamp(16px, 5vw, 86px);
+  height: 68px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--stroke);
+}
+.fixture-tools a {
+  font-size: 14px;
+  gap: 4px;
+  color: var(--muted);
+}
+.fixture-tools a:hover {
+  color: var(--ink);
+}
+.fixture main {
+  width: min(1136px, 90%);
+  margin: auto;
+  padding: clamp(34px, 6vw, 82px) 0;
+  outline-offset: 0;
+}
+.fixture .intro {
+  align-items: flex-end;
+  margin-bottom: 36px;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.fixture .intro .eyebrow {
+  color: var(--active);
+}
+.fixture h1,
+.fixture-detail h2 {
+  font-weight: 580;
+  letter-spacing: -0.042em;
+  line-height: 1.13;
+}
+.fixture h1 {
+  font-size: clamp(36px, 4vw, 54px);
+  margin: 16px 0 12px;
+}
+.fixture p {
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.fixture strong {
+  font-weight: 550;
+  color: var(--ink);
+}
+.fixture-connection {
+  gap: 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.fixture-connection button {
+  color: var(--ink);
+}
+.fixture-connection [role='status'] {
+  max-width: 210px;
+}
+.fixture-body,
+.fixture-empty {
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow);
+}
+.fixture-empty {
+  padding: 42px;
+}
+.fixture-body {
+  display: grid;
+  grid-template-columns: minmax(325px, 35%) 1fr;
+}
+.fixture-list {
+  border-right: 1px solid var(--stroke);
+  padding: 22px 12px;
+}
+.fixture-list h2 {
+  padding: 3px 14px 20px;
+}
+.fixture-list button {
+  display: flex;
+  align-items: baseline;
+  text-align: left;
+  gap: 14px;
+  width: 100%;
+  border-radius: 8px;
+  padding: 18px 14px;
+  border: 1px solid transparent;
+  margin-bottom: 5px;
+}
+.fixture-list button:hover {
+  background: var(--soft);
+}
+.fixture-list button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--primary) 8%, var(--panel));
+  border-color: color-mix(in srgb, var(--primary) 50%, var(--stroke));
+}
+.fixture-list button[aria-pressed='true'] .mono {
+  color: var(--active);
+}
+.fixture-list b {
+  display: block;
+  font-weight: 530;
+  font-size: 15px;
+  line-height: 1.35;
+  margin-bottom: 8px;
+}
+.fixture-state {
+  font-size: 13px;
+  gap: 6px;
+  line-height: 1.4;
+}
+.fixture-state svg.lucide {
+  width: 16px;
+  height: 16px;
+}
+.fixture-detail {
+  padding: clamp(24px, 3.8vw, 50px);
+  min-width: 0;
+}
+.fixture-detail h2 {
+  font-size: clamp(26px, 3vw, 34px);
+  margin: 24px 0 12px;
+}
+.fixture-detail p {
+  max-width: 56ch;
+}
+.fixture .mono {
+  font-size: 13px;
+}
+.fixture-revision {
+  color: var(--muted);
+  padding: 20px 0 28px;
+  border-bottom: 1px solid var(--stroke);
+  margin-bottom: 26px;
+}
+.fixture-revision span {
+  padding: 1px 5px;
+  color: var(--ink);
+  border-radius: 4px;
+  background: var(--soft);
+}
+.fixture-detail h3 {
+  font-weight: 560;
+}
+.fixture-detail ol {
+  margin: 16px 0 4px;
+}
+.fixture-detail li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: 18px;
+  padding: 13px 0;
+  border-top: 1px solid var(--stroke);
+  font-size: 14px;
+}
+.fixture-detail .expiry {
+  font-size: 13px;
+  margin-top: 12px;
+}
+@media (max-width: 840px) {
+  .fixture main {
+    width: calc(100% - 32px);
+    max-width: 600px;
+  }
+  .fixture-body {
+    grid-template-columns: 1fr;
+  }
+  .fixture-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--stroke);
+    padding: 14px 10px 6px;
+  }
+  .fixture-list h2 {
+    padding: 6px 12px 12px;
+  }
+  .fixture-list button {
+    padding: 10px;
+    gap: 10px;
+  }
+  .fixture-list b {
+    margin-bottom: 4px;
+  }
+  .fixture-connection {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .fixture .intro {
+    margin-bottom: 20px;
+  }
+  .fixture-detail {
+    padding: 22px 18px;
+  }
+  .fixture-detail li {
+    gap: 10px;
+    font-size: 13px;
+  }
+  .fixture .mono {
+    font-size: 12px;
+  }
+  .fixture header {
+    height: 60px;
+    padding: 0 16px;
+  }
+  .fixture .brand {
+    font-size: 19px;
+  }
+  .fixture .brand img {
+    width: 24px;
+  }
+  .fixture-tools a {
+    font-size: 12px;
+  }
+  .fixture-tools svg.lucide {
+    width: 15px;
+    height: 15px;
+  }
+  .fixture-tools {
+    gap: 4px;
+  }
+  .fixture p {
+    font-size: 14px;
+  }
+}

@@ -1,6 +1,6 @@
 # Piano M1 · Fondazioni di Forgecrade
 
-**Stato proposto.** M1 richiede review e approvazione di M0 prima dell’avvio. Per la parte di integrazione vedi [ADR-001](ADR-001.md) e le [prove di M0](M0.md). I prototipi restano una superficie di confronto con dati sintetici.
+**Piano di riferimento.** La review M0 è conclusa. Per il candidato e i limiti verificati consulta la [guida M1](M1.md). Per la parte di integrazione vedi [ADR-001](ADR-001.md) e le [prove di M0](M0.md). I prototipi restano una superficie di confronto con dati sintetici.
 
 ## Decisioni prima dell’implementazione
 
