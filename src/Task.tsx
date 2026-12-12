@@ -1,24 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { TaskEvent, TaskView, taskEnded, taskScope, type TaskCommand } from '@forgecrade/contracts'
 import { CircleCheck, FilePlus2, GitBranch, ShieldCheck } from 'lucide-react'
+import { labels } from './task-labels'
 import { Brand, ThemeSwitch } from './shared'
 import { Button } from './components/ui/button'
 import './workspace.css'
 import './task.css'
 
 const endpoint = '/api/tasks/atlas-toy/run-001'
-const labels: Record<TaskEvent['status'], string> = {
-  registered: 'Progetto registrato',
-  queued: 'Task in coda',
-  dispatched: 'Invio registrato',
-  paused: 'Da riconciliare',
-  testing: 'Verifica del worktree',
-  failed: 'Verifica fallita',
-  awaiting_approval: 'In attesa di decisione',
-  invalidated: 'Evidenza non più valida',
-  approved: 'Risultato approvato',
-  rejected: 'Risultato rifiutato',
-}
 function useTask() {
   const [view, setView] = useState<TaskView>()
   const latest = useRef<TaskView | undefined>(undefined)
@@ -137,7 +126,7 @@ export default function Task() {
       <header>
         <Brand />
         <div className="fixture-tools">
-          <a href="/workspace">Stato run</a>
+          <a href="/beta#atlas">Beta locale</a>
           <ThemeSwitch />
         </div>
       </header>

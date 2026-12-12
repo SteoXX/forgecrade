@@ -147,3 +147,40 @@ export const PlanAudit = z.array(PlanEvent).transform((events) =>
     return { ...event, sequence }
   }),
 )
+
+// Browser projection. Never serialize leases, control keys or raw event payloads.
+const numeric = z.string().regex(/^[0-9]{1,3}$/)
+export const InvoiceChange = z.strictObject({
+  file: moduleId,
+  before: numeric.nullable(),
+  after: numeric,
+})
+export type InvoiceChange = z.infer<typeof InvoiceChange>
+export const BrowserPlan = state.omit({ lease: true, decision: true, reviews: true }).extend({
+  reviews: z.array(Review.extend({ change: InvoiceChange.nullable() })).max(8),
+  log: z
+    .array(
+      z.strictObject({
+        sequence: token,
+        at: time,
+        kind: z.enum(PlanEvent.options.map((option) => option.shape.kind.value)),
+        detail: z
+          .enum([
+            'pause',
+            'resume',
+            'cancel',
+            'approve',
+            'reject',
+            'uncertain',
+            'interrupted',
+            'expired',
+            'turns',
+            'duration',
+          ])
+          .optional(),
+      }),
+    )
+    .min(1)
+    .max(40),
+})
+export type BrowserPlan = z.infer<typeof BrowserPlan>

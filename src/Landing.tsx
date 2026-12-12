@@ -74,6 +74,7 @@ const faq = [
 ] as const
 
 export default function Landing() {
+  const local = document.documentElement.dataset.beta === 'local'
   const [index, setIndex] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [menu, setMenu] = useState(false)
@@ -136,8 +137,8 @@ export default function Landing() {
         <div className="flex items-center gap-3">
           <ThemeSwitch />
           <Button asChild>
-            <a href="/app">
-              Apri console <ArrowUpRight />
+            <a href={local ? '/beta' : '/app'}>
+              {local ? 'Beta locale' : 'Console demo'} <ArrowUpRight />
             </a>
           </Button>
           <Button
@@ -165,8 +166,11 @@ export default function Landing() {
               <span>.</span>
             </h1>
             <p>
-              Un team di agenti per pianificare, scrivere e verificare il software. Tu segui ogni
-              passaggio e decidi cosa approvare.
+              Segui il lavoro di sviluppo dal piano ai test. Esamina le modifiche e decidi cosa
+              approvare.
+              {local
+                ? ' La beta usa progetti sintetici sul tuo computer.'
+                : ' Prova il flusso con dati di esempio.'}
             </p>
             <div className="flex items-center gap-5">
               <Button size="lg" variant="accent" onClick={demo}>
@@ -326,7 +330,7 @@ export default function Landing() {
       <footer className="frame flex flex-wrap items-center justify-between gap-5">
         <Brand />
         <span className="mono muted">Prototipo locale · Dati sintetici</span>
-        <a href="/app">Apri console ↗</a>
+        <a href="/app">Console demo ↗</a>
       </footer>
     </div>
   )

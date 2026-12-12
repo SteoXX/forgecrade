@@ -317,6 +317,18 @@ export class InvoiceRepository {
     const review = { ...job, sha, scope, arithmetic }
     return job.attempt === 2 && changed === '' ? { ...review, unchanged: true } : review
   }
+  // Only the reviewed, numeric fixture output may cross the browser boundary.
+  change(plan: Plan, review: Review) {
+    ensure(review.scope.pass)
+    const file = moduleFile(plan, review.task)
+    const value = (sha: string) => {
+      const content = this.#git('show', oid(sha) + ':' + file)
+      ensure(/^\d{1,3}$/.test(content))
+      return content
+    }
+    const before = review.attempt === 2 ? value(review.parents[0] ?? '') : null
+    return { file: file.slice(0, -4), before, after: value(review.sha) }
+  }
   verify(plan: Plan) {
     ensure(this.toy.original() === plan.seed.baseSha)
     for (const review of plan.reviews) {

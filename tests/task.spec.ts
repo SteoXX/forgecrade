@@ -37,7 +37,8 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
     if (message.text().startsWith('Policy violation:')) errors.push(message.text())
   })
   const stream = page.waitForResponse((r) => r.url() === endpoint + '/events' && r.status() === 200)
-  await page.goto(base + '/task')
+  await page.goto(base + '/beta#atlas')
+  await page.getByRole('link', { name: 'Apri task Atlas' }).press('Enter')
   await stream
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const status = page.getByRole('status')
@@ -71,6 +72,14 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
         }
       }
     })
+  await page.getByRole('link', { name: 'Beta locale' }).press('Enter')
+  await page.getByRole('button', { name: /Inbox/ }).press('Enter')
+  await expect(page.getByRole('button', { name: /Atlas Toy/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  await expect(page.locator('pre')).toContainText('+forgecrade · synthetic M2 fixture')
+  await page.getByRole('link', { name: 'Apri task Atlas' }).press('Enter')
   await page.reload()
   await expect(button('Approva risultato')).toBeEnabled()
   await expect(page.locator('.task-meta code')).toHaveText(hashes)

@@ -117,3 +117,15 @@ export const TaskView = scope
     })
   })
 export type TaskView = z.infer<typeof TaskView>
+
+export const BrowserTask = z.strictObject({
+  events: z
+    .array(
+      event.extend({
+        status: z.enum(TaskEvent.options.map((option) => option.shape.status.value)),
+      }),
+    )
+    .max(8),
+  review: TaskEvent.options[6].nullable(),
+})
+export type BrowserTask = z.infer<typeof BrowserTask>

@@ -98,8 +98,19 @@ async function main() {
     const git = new ToyRepository(taskRoot)
     const task = new TaskService(store.journal, git, new ToyPeer(git))
     task.recover()
+    const { dashboard } = await import('./dashboard.js')
     const { createServer } = await import('./server.js')
-    const app = createServer((id) => store.project(id), project, port, task)
+    const invoiceRoot = join(directory, 'invoice')
+    mkdirSync(invoiceRoot, { recursive: true, mode: 0o700 })
+    const invoice = new InvoiceRepository(invoiceRoot)
+    if (temporary) await new Planner(store.plans, invoice).run()
+    const app = createServer(
+      (id) => store.project(id),
+      project,
+      port,
+      task,
+      dashboard(task, store.plans, invoice),
+    )
     app.addHook('onClose', async () => cleanup())
     await app.listen({ host: '127.0.0.1', port })
     listening = true
@@ -108,7 +119,7 @@ async function main() {
     }
     process.once('SIGINT', stop)
     process.once('SIGTERM', stop)
-    console.log('Forgecrade · synthetic fixture · http://127.0.0.1:' + port + '/workspace')
+    console.log('Forgecrade · synthetic fixture · http://127.0.0.1:' + port + '/beta')
   } finally {
     if (!listening) cleanup()
   }

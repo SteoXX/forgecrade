@@ -1,0 +1,512 @@
+import { useRef, useState } from 'react'
+import {
+  Activity,
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  CircleDashed,
+  FileDiff,
+  GitFork,
+  Inbox,
+  ListOrdered,
+  PanelsTopLeft,
+  RefreshCw,
+  Rows3,
+  Terminal,
+} from 'lucide-react'
+import type { BrowserPlan, BrowserTask, Dashboard } from '@forgecrade/contracts'
+import { Brand, ThemeSwitch } from './shared'
+import { Button } from './components/ui/button'
+import { labels } from './task-labels'
+import { useDashboard } from './useDashboard'
+import { PlanReview } from './PlanReview'
+import './beta.css'
+
+const connection = {
+  loading: 'Lettura del registro…',
+  online: 'Connesso · ogni 2 s',
+  offline: 'Dati non aggiornati · riconnessione…',
+  expired: 'Sessione scaduta',
+  sending: 'Invio della decisione…',
+  unknown: 'Esito non confermato. Rileggi il registro.',
+}
+const statuses: Record<BrowserPlan['status'], string> = {
+  running: 'Piano in corso',
+  reserved: 'Turni prenotati',
+  cancelling: 'Annullamento in corso',
+  cancelled: 'Piano annullato',
+  budget_exhausted: 'Limite raggiunto',
+  exhausted: 'Tentativi esauriti',
+  awaiting_approval: 'In attesa di decisione',
+  approved: 'Approvato · esito da verificare',
+  rejected: 'Integrazione rifiutata',
+  invalidated: 'Evidenza invalidata',
+  conflict: 'Conflitto',
+  integrated: 'Fattura integrata',
+}
+type Entry = BrowserPlan['log'][number]
+const eventNames: Record<Entry['kind'], string> = {
+  planned: 'Piano creato',
+  reserved: 'Turni prenotati',
+  heartbeat: 'Lease rinnovata',
+  controlled: 'Comando locale',
+  stopped: 'Gruppo fermato',
+  limited: 'Limite raggiunto',
+  reviewed: 'Controlli registrati',
+  requested: 'Integrazione richiesta',
+  decided: 'Decisione registrata',
+  conflict: 'Conflitto rilevato',
+  invalidated: 'Evidenza invalidata',
+  integrated: 'Riferimento creato',
+}
+const details: Record<NonNullable<Entry['detail']>, string> = {
+  pause: 'pausa',
+  resume: 'ripresa',
+  cancel: 'annullamento',
+  approve: 'approvazione',
+  reject: 'rifiuto',
+  uncertain: 'esito incerto',
+  expired: 'scadenza',
+  interrupted: 'interruzione',
+  turns: 'turni',
+  duration: 'durata',
+}
+function planStatus(plan: Dashboard['plan'], now: number) {
+  if (!plan) return 'Da avviare'
+  if (plan.hold && plan.status === 'reserved') return 'Da riconciliare · ' + details[plan.hold]
+  if (plan.status === 'awaiting_approval' && plan.gate && now >= plan.gate.expiresAt)
+    return 'Decisione scaduta'
+  if (plan.paused && ['reserved', 'running', 'awaiting_approval'].includes(plan.status))
+    return 'In pausa'
+  return statuses[plan.status] + (plan.limit ? ' · ' + details[plan.limit] : '')
+}
+
+function ActivityLog({ events }: { events: (Entry | BrowserTask['events'][number])[] }) {
+  return (
+    <>
+      <p>Registro locale redatto · fino a 40 eventi recenti</p>
+      <ol className="activity-log">
+        {events
+          .slice()
+          .reverse()
+          .map((e) => (
+            <li key={e.sequence}>
+              <span className="mono muted">#{e.sequence}</span>
+              <span>
+                {'status' in e
+                  ? labels[e.status]
+                  : eventNames[e.kind] + (e.detail ? ' · ' + details[e.detail] : '')}
+              </span>
+              <time className="mono muted" dateTime={new Date(e.at).toISOString()}>
+                {new Date(e.at).toLocaleString('it-IT')}
+              </time>
+            </li>
+          ))}
+      </ol>
+      {!events.length && <p>Nessun evento registrato.</p>}
+    </>
+  )
+}
+
+function Modules({ plan }: { plan: BrowserPlan }) {
+  return (
+    <>
+      <div className="module-grid">
+        {plan.seed.graph.nodes.map(({ id, needs }, i) => {
+          const review = plan.reviews
+            .slice()
+            .reverse()
+            .find((r) => r.task === id)
+          const pending = plan.pending.find((job) => job.task === id)
+          const pass = review?.arithmetic.pass && review.scope.pass
+          return (
+            <div key={id}>
+              <span className="mono muted">0{i + 1}</span>
+              <div>
+                <b>{id}</b>
+                <p>{needs.length ? 'Dopo ' + needs.join(' + ') : 'Dalla base'}</p>
+              </div>
+              <span className={pass ? 'positive' : ''}>
+                {pass ? <Check /> : <CircleDashed />}
+                {pass
+                  ? 'Verificato'
+                  : pending
+                    ? 'Prenotato'
+                    : review
+                      ? 'Non superato'
+                      : 'In attesa'}
+              </span>
+              <span className="mono muted">
+                {pending ? 'T' + pending.attempt : review ? 'T' + review.attempt : '—'}
+              </span>
+            </div>
+          )
+        })}
+      </div>
+      <p>
+        T = tentativo · Limiti del piano{' '}
+        {plan.seed.limits
+          ? '· ' +
+            plan.seed.limits.concurrency +
+            ' worker · ' +
+            plan.seed.limits.turns +
+            ' turni · ' +
+            plan.seed.limits.durationMs +
+            ' ms'
+          : 'non registrati'}
+      </p>
+      {(plan.hold || plan.status === 'approved' || plan.status === 'reserved') && (
+        <p>
+          Verifica la prenotazione prima di proseguire. Per riconciliare usa il comando{' '}
+          <code>plan</code> sullo stesso host.
+        </p>
+      )}
+      {plan.paused && plan.status !== 'cancelled' && (
+        <p>Usa la CLI per riprendere il piano. Le decisioni sono sospese.</p>
+      )}
+      {plan.integratedSha && (
+        <p>
+          SHA integrato <code>{plan.integratedSha}</code>
+        </p>
+      )}
+    </>
+  )
+}
+
+function Reviews({ plan }: { plan: BrowserPlan }) {
+  return (
+    <>
+      <p>Modifiche ai file per tentativo · SHA verificati nel registro</p>
+      {!plan.reviews.length && <p>Nessun test registrato.</p>}
+      {plan.reviews.map((r) => (
+        <div className="evidence" key={r.sha}>
+          <div className="between">
+            <b>
+              {r.task} · Tentativo {r.attempt}
+            </b>
+            <span className={r.scope.pass && r.arithmetic.pass ? 'positive' : 'warning'}>
+              Perimetro {r.scope.pass ? 'ok' : 'fallito'} · Calcolo{' '}
+              {r.arithmetic.pass ? 'ok' : 'fallito'}
+            </span>
+          </div>
+          <code>{r.sha}</code>
+          {r.change ? (
+            <pre>
+              {r.change.file}.txt{' '}
+              {r.unchanged ? (
+                'Invariato'
+              ) : (
+                <>
+                  {r.change.before && <span className="warning">−{r.change.before} </span>}
+                  <span className="positive">+{r.change.after}</span>
+                </>
+              )}
+            </pre>
+          ) : (
+            <p>Diff non disponibile</p>
+          )}
+        </div>
+      ))}
+    </>
+  )
+}
+
+function Atlas({ task }: { task: BrowserTask }) {
+  const { review } = task
+  const last = task.events.at(-1)
+  return (
+    <>
+      {review ? (
+        <>
+          <div className="between">
+            <b>evidence.txt</b>
+            <span className="positive">Test superato alla revisione</span>
+          </div>
+          <pre className="positive">{review.diff.split('\n').slice(3).join('\n').trimEnd()}</pre>
+          <p>SHA-256 del diff</p>
+          <code>{review.gate.diffHash}</code>
+          {last?.status === 'awaiting_approval' && (
+            <p>
+              Registro locale · Rischio basso · Scadenza{' '}
+              {new Date(review.gate.expiresAt).toLocaleString('it-IT')}
+            </p>
+          )}
+        </>
+      ) : (
+        <p>
+          Il task aggiunge una riga a evidence.txt in un worktree isolato. Segui i test e controlla
+          il diff prima della decisione.
+        </p>
+      )}
+      <Button asChild variant="accent">
+        <a href="/task">
+          Apri task Atlas <ArrowUpRight />
+        </a>
+      </Button>
+    </>
+  )
+}
+
+function Metrics({ events, plan }: { events: { at: number }[]; plan: Dashboard['plan'] }) {
+  const first = events[0]
+  const last = events.at(-1)
+  return (
+    <dl className="metrics">
+      <div>
+        <dt>Eventi SQLite</dt>
+        <dd>{plan?.log.at(-1)?.sequence ?? events.length}</dd>
+      </div>
+      <div>
+        <dt>Tra primo e ultimo evento</dt>
+        <dd>
+          {first && last && events.length > 1
+            ? (last.at - (plan?.seed.at ?? first.at)).toLocaleString('it-IT') + ' ms'
+            : '—'}
+        </dd>
+      </div>
+      {plan && (
+        <div>
+          <dt>Turni prenotati</dt>
+          <dd>{plan.turns}</dd>
+        </div>
+      )}
+    </dl>
+  )
+}
+
+const sections = ['Piano', 'Diff e test', 'Log'] as const
+const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
+type Selection = keyof typeof titles
+export default function Beta() {
+  const { data, now, state, refresh, decide } = useDashboard()
+  const [compact, setCompact] = useState(false)
+  const reopen = state === 'expired' || state === 'unknown'
+  return (
+    <div className="beta" data-compact={compact}>
+      <header>
+        <div className="beta-frame between">
+          <Brand />
+          <div className="actions">
+            <a href="/app">
+              Demo <ArrowUpRight />
+            </a>
+            <ThemeSwitch />
+          </div>
+        </div>
+      </header>
+      <main id="main" className="beta-frame" tabIndex={-1}>
+        <div className="between heading">
+          <div>
+            <div className="eyebrow">
+              <Activity /> Beta locale · Fixture sintetiche
+            </div>
+            <h1>Attività locali</h1>
+          </div>
+          <div className="actions">
+            <span role="status" className={state === 'online' ? 'positive' : 'warning'}>
+              {connection[state]}
+            </span>
+            <Button
+              variant="outline"
+              aria-label={reopen ? 'Riapri sessione' : 'Aggiorna'}
+              size={reopen ? 'default' : 'icon'}
+              disabled={state === 'sending'}
+              onClick={refresh}
+            >
+              {reopen ? 'Riapri sessione' : <RefreshCw />}
+            </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Vista compatta"
+              title="Vista compatta"
+              aria-pressed={compact}
+              onClick={() => setCompact((c) => !c)}
+            >
+              <Rows3 />
+            </Button>
+          </div>
+        </div>
+        {!data ? (
+          <p className="loading">
+            {state === 'loading'
+              ? 'Lettura di task e piano…'
+              : 'Registro non disponibile. Verifica il servizio locale e aggiorna.'}
+          </p>
+        ) : (
+          <Board data={data} now={now} state={state} decide={decide} />
+        )}
+        <footer className="between">
+          <p>Solo su questo computer · Nessun provider esterno</p>
+          <a href="/workspace">
+            Archivio fixture M1 <ArrowUpRight />
+          </a>
+        </footer>
+      </main>
+    </div>
+  )
+}
+
+function Board({
+  data,
+  now,
+  state,
+  decide,
+}: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide'> & { data: Dashboard }) {
+  const result = useRef<HTMLSpanElement>(null)
+  const [selected, setPicked] = useState<Selection>(() => {
+    if (location.hash === '#atlas') return 'atlas'
+    if (location.hash === '#invoice') return 'invoice'
+    return data.plan && data.task.events.at(-1)?.status !== 'awaiting_approval'
+      ? 'invoice'
+      : 'atlas'
+  })
+  const [section, setSection] = useState<(typeof sections)[number]>('Piano')
+  const [inbox, setInbox] = useState(false)
+  const task = data.task
+  const last = task?.events.at(-1)
+  const plan = data.plan
+  const waiting = last?.status === 'awaiting_approval'
+  const requested = plan?.status === 'awaiting_approval'
+  const rows = [
+    {
+      id: 'atlas',
+      icon: FileDiff,
+      name: 'Atlas Toy',
+      waiting,
+      status:
+        waiting && task?.review && task.review.gate.expiresAt <= now
+          ? 'Decisione scaduta'
+          : last
+            ? labels[last.status]
+            : 'Da registrare',
+    },
+    {
+      id: 'invoice',
+      icon: GitFork,
+      name: 'Invoice Toy',
+      waiting: requested,
+      status: planStatus(plan, now),
+    },
+  ] as const
+  const requests = rows.filter((r) => r.waiting)
+  const active = selected === 'invoice' ? rows[1] : rows[0]
+  const invoice = active.id === 'invoice'
+  const events = (invoice ? plan?.log : task?.events) ?? []
+  function choose(id: Selection) {
+    setPicked(id)
+    setSection('Piano')
+    history.replaceState(null, '', '#' + id)
+  }
+  return (
+    <div className="board">
+      <aside aria-label="Attività">
+        <div className="filters">
+          <button type="button" aria-pressed={!inbox} onClick={() => setInbox(false)}>
+            <ListOrdered /> Coda <span>{rows.length}</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={inbox}
+            onClick={() => {
+              setInbox(true)
+              if (requests[0]) choose(requests.find((r) => r.id === selected)?.id ?? requests[0].id)
+            }}
+          >
+            <Inbox /> Inbox <span>{requests.length}</span>
+          </button>
+        </div>
+        {(inbox ? requests : rows).map((r) => (
+          <button
+            type="button"
+            className="queue-row"
+            key={r.id}
+            aria-pressed={r.id === selected}
+            onClick={() => choose(r.id)}
+          >
+            <span className="mono">
+              <r.icon />
+              {r.name}
+            </span>
+            <b>
+              {titles[r.id]}
+              <ChevronRight />
+            </b>
+            <span className={r.waiting ? 'warning' : 'muted'}>{r.status}</span>
+          </button>
+        ))}
+        {inbox && !requests.length && (
+          <p className="empty">
+            Nessuna richiesta aperta. Torna alla coda per vedere tutte le attività.
+          </p>
+        )}
+      </aside>
+      <section aria-labelledby="selected" className="inspector">
+        <div className="between">
+          <span className="mono muted">
+            {active.name} / {invoice ? 'Worker locali' : 'Peer sintetico'}
+          </span>
+          <span
+            ref={result}
+            tabIndex={-1}
+            aria-live="polite"
+            className={active.waiting ? 'warning' : 'muted'}
+          >
+            {invoice && ['sending', 'unknown', 'expired'].includes(state)
+              ? connection[state]
+              : active.status}
+          </span>
+        </div>
+        <h2 id="selected">{titles[selected]}</h2>
+        <Metrics events={events} plan={invoice ? plan : null} />
+        <div className="sections">
+          {sections.map((s, i) => {
+            if (!invoice && i === 0) return null
+            const Icon = [PanelsTopLeft, FileDiff, Terminal][i] ?? Terminal
+            return (
+              <button
+                type="button"
+                key={s}
+                aria-pressed={section === s || (!invoice && i === 1 && section === 'Piano')}
+                onClick={() => {
+                  setSection(s)
+                }}
+              >
+                <Icon />
+                {s}
+              </button>
+            )
+          })}
+        </div>
+        <div className="content">
+          {section === 'Log' ? (
+            <ActivityLog events={events} />
+          ) : !invoice ? (
+            <Atlas task={data.task} />
+          ) : !plan ? (
+            <>
+              <p>
+                Avvia il piano con la CLI dalla radice del progetto. I quattro moduli verranno
+                eseguiti nel repository sintetico. La dashboard si aggiorna automaticamente.
+              </p>
+              <pre>node apps/local/dist/cli.js plan</pre>
+            </>
+          ) : section === 'Piano' ? (
+            <Modules plan={plan} />
+          ) : (
+            <Reviews plan={plan} />
+          )}
+        </div>
+        {invoice && plan && (
+          <PlanReview
+            result={result}
+            plan={plan}
+            now={now}
+            online={state === 'online'}
+            decide={decide}
+          />
+        )}
+      </section>
+    </div>
+  )
+}

@@ -1,5 +1,9 @@
 # Forgecrade
 
+## Beta locale M5
+
+La [guida alla beta](docs/M5.md) descrive installazione offline, tre prove ripetibili, benchmark e recupero. Con le dipendenze già installate usa `pnpm run local` e apri [Attività locali](http://127.0.0.1:4317/beta). La dashboard legge i registri SQLite del task e del piano sintetici. Le decisioni possono modificare lo stato locale. La demo su `/app` resta separata.
+
 ## Durabilità locale M4
 
 La [guida M4](docs/M4.md) descrive come sospendere, riprendere e annullare un piano sintetico, verificare i limiti e controllare il ripristino SQLite su copie temporanee. Include il banco Linux isolato per le prove di arresto e riavvio.
