@@ -137,14 +137,21 @@ export class ToyRepository {
     this.#git(this.repo, 'worktree', 'add', '-qb', taskScope.branch, path, sha)
     return directory(path)
   }
-  verify(sha: string, name: string) {
+  verify(sha: string, name: string, artifact: 'required' | 'optional' = 'required') {
     const path = directory(join(this.trees, TaskBinding.shape.worktree.parse(name)))
     const trees = this.#trees()
     ensure(this.original() === sha && trees.length === 2 && trees.includes('worktree ' + path))
     const result = this.#checkout(path, taskScope.branch)
-    ensure(
-      result.sha === sha && result.status === '?? evidence.txt' && readdirSync(path).length === 3,
+    ensure(result.sha === sha)
+    const entries = readdirSync(path)
+    if (
+      artifact === 'optional' &&
+      result.status === '' &&
+      entries.length === 2 &&
+      !entries.includes('evidence.txt')
     )
+      return path
+    ensure(result.status === '?? evidence.txt' && entries.length === 3)
     const file = join(path, 'evidence.txt')
     const info = lstatSync(file)
     ensure(info.isFile() && info.nlink === 1 && info.size <= 256 && (info.mode & 0o111) === 0)

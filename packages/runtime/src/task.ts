@@ -5,7 +5,7 @@ import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { TaskBinding, evidenceText, taskScope } from '@forgecrade/contracts'
 import { supports } from './reader.js'
-import type { ToyRepository } from './toy.js'
+import { ToyRepository } from './toy.js'
 
 export type Snapshot =
   { status: 'completed'; binding: TaskBinding } | { status: 'failed' | 'unknown' }
@@ -70,7 +70,10 @@ type Cli = (...args: string[]) => string
 // The caller supplies the public CLI transport. No host runtime is discovered or started.
 export class T3Task implements TaskRuntime {
   readonly kind = 't3'
-  constructor(private readonly cli: Cli) {
+  constructor(
+    private readonly cli: Cli,
+    private readonly git?: Pick<ToyRepository, 'verify'>,
+  ) {
     z.literal('t3 v0.1.16').parse(cli('--version').trim())
     for (const [command, ...flags] of [
       ['start', '--worktree', '--branch', '--title', '--provider', '--model'],
@@ -116,17 +119,26 @@ export class T3Task implements TaskRuntime {
       thread.worktreePath !== '/fixture/state/worktrees/repo/' + worktree
     )
       return { status: 'unknown' }
-    if (thread.status === 'failed' || thread.status === 'cancelled') return { status: 'failed' }
-    if (thread.status !== 'completed' || error !== null) return { status: 'unknown' }
-    return {
-      status: 'completed',
-      binding: TaskBinding.parse({
-        runtimeProject: item.projectId,
-        threadId: item.threadId,
-        runtimeRunId: item.latestRunId,
-        worktree,
-      }),
+    const binding = TaskBinding.safeParse({
+      runtimeProject: item.projectId,
+      threadId: item.threadId,
+      runtimeRunId: item.latestRunId,
+      worktree,
+    })
+    if (!binding.success || (thread.status !== 'failed' && error !== null))
+      return { status: 'unknown' }
+    if (thread.status === 'failed' || thread.status === 'cancelled') {
+      if (!this.git) return { status: 'unknown' }
+      try {
+        // A failed turn can leave a clean worktree, but must still prove its identity and HEAD.
+        this.git.verify(sha, binding.data.worktree, 'optional')
+        return { status: 'failed' }
+      } catch {
+        return { status: 'unknown' }
+      }
     }
+    if (thread.status !== 'completed') return { status: 'unknown' }
+    return { status: 'completed', binding: binding.data }
   }
 }
 
@@ -138,18 +150,21 @@ export function isolatedT3(signal: AbortSignal) {
     realpathSync('/fixture/bin/codex') !== '/m0/fixture-codex.mjs'
   )
     throw new Error('Expected isolated peer')
-  return new T3Task((...args) => {
-    signal.throwIfAborted()
-    return execFileSync(
-      '/runtime/t3',
-      args[0] === '--version' ? args : [...args, '--base-dir', '/fixture/state'],
-      {
-        cwd: '/fixture',
-        encoding: 'utf8',
-        timeout: 15000,
-        maxBuffer: 512000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    )
-  })
+  return new T3Task(
+    (...args) => {
+      signal.throwIfAborted()
+      return execFileSync(
+        '/runtime/t3',
+        args[0] === '--version' ? args : [...args, '--base-dir', '/fixture/state'],
+        {
+          cwd: '/fixture',
+          encoding: 'utf8',
+          timeout: 15000,
+          maxBuffer: 512000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+    },
+    new ToyRepository('/fixture', signal),
+  )
 }

@@ -1,5 +1,26 @@
 import { AxeBuilder } from '@axe-core/playwright'
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
+
+async function holdDecision(tab: Page, choice: string, dropResponse: boolean) {
+  await tab.evaluate((drop) => {
+    const send = window.fetch
+    window.fetch = async (...args) => {
+      if (args[1]?.method !== 'POST') return send(...args)
+      await new Promise<void>((resolve) => {
+        window.addEventListener('release-review', () => resolve(), { once: true })
+        document.documentElement.dataset.held = 'yes'
+      })
+      const result = await send(...args)
+      if (!drop) return result
+      if (result.ok) document.documentElement.dataset.lost = 'yes'
+      throw new TypeError('Response lost')
+    }
+  }, dropResponse)
+  const action = tab.getByRole('button', { name: choice, exact: true })
+  await expect(action).toBeEnabled()
+  await action.press('Enter')
+  await expect(tab.locator('html')).toHaveAttribute('data-held', 'yes')
+}
 
 test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => {
   const mobile = info.project.name === 'mobile'
@@ -20,7 +41,9 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
   await stream
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const status = page.getByRole('status')
+  await expect(button('Registra progetto')).toBeEnabled()
   await button('Registra progetto').press('Enter')
+  await expect(button('Avvia task')).toBeEnabled()
   await button('Avvia task').press('Enter')
   await expect(status).toHaveText('In attesa di decisione')
   await expect(page.getByText('Test superato')).toBeVisible()
@@ -32,6 +55,22 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
     expect.stringMatching(/^[a-f0-9]{40}$/),
     expect.stringMatching(/^[a-f0-9]{64}$/),
   ])
+  if (mobile)
+    await page.addInitScript(() => {
+      window.EventSource = class extends EventSource {
+        constructor(url: string | URL, init?: EventSourceInit) {
+          super(url, init)
+          window.addEventListener(
+            'disconnect-stream',
+            () => {
+              this.close()
+              this.dispatchEvent(new Event('error'))
+            },
+            { once: true },
+          )
+        }
+      }
+    })
   await page.reload()
   await expect(button('Approva risultato')).toBeEnabled()
   await expect(page.locator('.task-meta code')).toHaveText(hashes)
@@ -50,24 +89,30 @@ test('task isolato, SSE, revisione e risposta persa', async ({ page }, info) => 
   }
   if (process.env.CAPTURE === '1')
     await page.screenshot({ path: info.outputPath('task-review.png'), fullPage: true })
-  // Let Chrome send its own same-origin metadata. Drop only the confirmed response.
-  await page.evaluate(() => {
-    const send = window.fetch
-    window.fetch = async (...args) => {
-      const result = await send(...args)
-      if (args[1]?.method === 'POST' && result.ok) {
-        document.documentElement.dataset.lost = 'yes'
-        throw new TypeError('Response lost')
-      }
-      return result
-    }
-  })
-  await button(mobile ? 'Rifiuta' : 'Approva risultato').press('Enter')
-  await expect(status).toHaveText('Conferma non disponibile')
-  await expect(page.locator('html')).toHaveAttribute('data-lost', 'yes')
-  await button('Riapri sessione').click()
-  await expect(status).toHaveText(mobile ? 'Risultato rifiutato' : 'Risultato approvato')
-  await expect(page.getByRole('listitem')).toHaveCount(6)
+  if (mobile) await page.setViewportSize({ width: 320, height: 568 })
+  // Both tabs use the same gate. Lose the first POST response, then confirm by replay.
+  const second = await page.context().newPage()
+  await second.goto(base + '/task')
+  const choice = mobile ? 'Rifiuta' : 'Approva risultato'
+  const outcome = mobile ? 'Risultato rifiutato' : 'Risultato approvato'
+  await holdDecision(page, choice, false)
+  if (mobile) await page.evaluate(() => window.dispatchEvent(new Event('disconnect-stream')))
+  await holdDecision(second, choice, true)
+  const theme = second.getByRole('button', { name: 'Usa tema chiaro' })
+  await theme.focus()
+  await second.evaluate(() => window.dispatchEvent(new Event('release-review')))
+  await expect(second.getByRole('status')).toHaveText('Conferma non disponibile')
+  await expect(second.locator('html')).toHaveAttribute('data-lost', 'yes')
+  await expect(theme).toBeFocused()
+  await page.evaluate(() => window.dispatchEvent(new Event('release-review')))
+  await expect(status).toHaveText(outcome)
+  await expect(status).toBeFocused()
+  await expect(status).toBeInViewport({ ratio: 1 })
+  await expect(status).toHaveCSS('outline-style', 'solid')
   await expect(button('Approva risultato')).toHaveCount(0)
+  await second.getByRole('button', { name: 'Riapri sessione' }).click()
+  await expect(second.getByRole('status')).toHaveText(outcome)
+  await expect(second.getByRole('listitem')).toHaveCount(6)
+  await second.close()
   expect(errors).toEqual([])
 })

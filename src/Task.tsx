@@ -104,13 +104,24 @@ function useTask() {
       setBusy(false)
     }
   }
-  return { view, send, busy, online, error }
+  // The POST can confirm a terminal state while the event stream is disconnected.
+  return { view, send, busy, online: online || (view !== undefined && ended(view)), error }
 }
 
 export default function Task() {
   const { view, send, busy, online, error } = useTask()
   const events = view?.events ?? []
   const last = events.at(-1)
+  const confirmation = useRef<HTMLDivElement>(null)
+  const decisionSent = useRef(false)
+  useEffect(() => {
+    if (!decisionSent.current || busy) return
+    if (!error && last?.status !== 'approved' && last?.status !== 'rejected') return
+    decisionSent.current = false
+    if (document.activeElement !== document.body) return
+    confirmation.current?.focus({ preventScroll: true })
+    confirmation.current?.scrollIntoView({ block: 'center' })
+  }, [busy, error, last?.status])
   const registration = events.find((e) => e.status === 'registered')
   const review = events.find((e) => e.status === 'awaiting_approval')
   const [now, setNow] = useState(Date.now)
@@ -145,7 +156,7 @@ export default function Task() {
             <h1>Genera la prova di esecuzione</h1>
             <p>Un file in un worktree isolato. Il repository originale resta invariato.</p>
           </div>
-          <div role="status" className="task-status">
+          <div ref={confirmation} tabIndex={-1} role="status" className="task-status">
             {error
               ? 'Conferma non disponibile'
               : busy
@@ -269,15 +280,16 @@ export default function Task() {
                             key={choice}
                             disabled={!ready}
                             variant={choice === 'approve' ? 'accent' : 'outline'}
-                            onClick={() =>
-                              send({
+                            onClick={() => {
+                              decisionSent.current = true
+                              void send({
                                 ...taskScope,
                                 op: 'decide',
                                 key: 'review-' + last.gate.id,
                                 gate: last.gate,
                                 choice,
                               })
-                            }
+                            }}
                           >
                             {choice === 'approve' ? 'Approva risultato' : 'Rifiuta'}
                           </Button>

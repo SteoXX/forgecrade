@@ -22,7 +22,7 @@ if [ -n "${2:-}" ]; then
   command -v jq >/dev/null || { echo "Missing jq in $PATH" >&2; exit 1; }
 fi
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
-  if (major < 22 || (major === 22 && minor < 12)) throw Error("Node >=22.12 required")'
+  if (major < 22 || (major === 22 && minor < 13)) throw Error("Node >=22.13 required")'
 ip -V >/dev/null
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "${2:-}" = '--contract' ]; then

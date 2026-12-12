@@ -25,6 +25,10 @@
   color: var(--active);
   font-weight: 550;
 }
+.task-status:focus {
+  outline: 3px solid var(--blue);
+  outline-offset: 4px;
+}
 .task .fixture-detail {
   padding: clamp(24px, 3vw, 40px);
 }

@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
+import { promisify } from 'node:util'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -18,6 +23,7 @@ import { ToyPeer, ToyRepository, T3Task } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { TaskService } from '../task.js'
 import { createServer } from '../server.js'
+import { waitFor } from './task-barrier.js'
 import { taskPath } from '../task-routes.js'
 
 const register = { ...taskScope, key: 'register-toy', op: 'register' }
@@ -320,10 +326,10 @@ test('session, origin, CSRF, strict commands and durable SSE replay at the gatew
   assert.equal((await replay('3')).body, stream.body)
 })
 
-test('ambiguous T3 identities, pending questions and changed run never pass the adapter', () => {
+function threadFixture(sha: string, status: 'completed' | 'failed' | 'cancelled') {
   const flags =
     'FLAGS\n  --base-dir string\n  --json\n  --project string\n  --branch string\n  --title string\n  --provider string\n  --model string\n  --worktree string'
-  const sha = 'a'.repeat(40)
+  const name = 'factory-m2-task-a'
   const item = {
     title: 'forgecrade M2 ' + sha,
     projectId: 'toy',
@@ -334,20 +340,33 @@ test('ambiguous T3 identities, pending questions and changed run never pass the 
     ...item,
     branch: taskScope.branch,
     providerInstanceId: 'codex',
-    worktreePath: '/fixture/state/worktrees/repo/factory-m2-task-a',
+    worktreePath: '/fixture/state/worktrees/repo/' + name,
     runCount: 1,
     pendingRequestCount: 0,
-    status: 'completed',
+    status,
   }
-  let list = [item]
-  let detail: object = thread
-  const runtime = new T3Task((...args) => {
+  const responses: { list: (typeof item)[]; detail: object; sends: number } = {
+    list: [item],
+    detail: thread,
+    sends: 0,
+  }
+  const cli = (...args: string[]) => {
     if (args[0] === '--version') return 't3 v0.1.16'
     if (args.includes('--help')) return flags
-    if (args[1] === 'list') return JSON.stringify(list)
+    if (args[1] === 'start') {
+      responses.sends++
+      return ''
+    }
+    if (args[1] === 'list') return JSON.stringify(responses.list)
     assert.equal(args[1], 'show')
-    return JSON.stringify({ thread: detail, error: null })
-  })
+    return JSON.stringify({ thread: responses.detail, error: null })
+  }
+  return { item, thread, name, cli, responses }
+}
+test('ambiguous T3 identities, pending questions and changed run never pass the adapter', () => {
+  const sha = 'a'.repeat(40)
+  const { item, thread, cli, responses } = threadFixture(sha, 'completed')
+  const runtime = new T3Task(cli)
   assert.equal(runtime.inspect(sha).status, 'completed')
   for (const delta of [
     { projectId: 'wrong' },
@@ -355,15 +374,15 @@ test('ambiguous T3 identities, pending questions and changed run never pass the 
     { latestRunId: 'other' },
     { status: 'running' },
   ]) {
-    detail = { ...thread, ...delta }
+    responses.detail = { ...thread, ...delta }
     assert.equal(runtime.inspect(sha).status, 'unknown')
   }
   for (const delta of [{ pendingRequestCount: 1 }, { runCount: 2 }, { branch: 'main' }]) {
-    detail = { ...thread, ...delta }
+    responses.detail = { ...thread, ...delta }
     assert.throws(() => runtime.inspect(sha))
   }
-  detail = thread
-  list = [item, item]
+  responses.detail = thread
+  responses.list = [item, item]
   assert.throws(() => runtime.inspect(sha))
 })
 
@@ -385,3 +404,111 @@ test('interruption after receipt and before tests resumes a read-only check once
   assert.deepEqual(f.reopen().recover(), recovered)
   assert.equal(checks, 1)
 })
+
+test('two processes reconcile a late pause in one recovery without resubmitting', async (t) => {
+  const f = fixture(t)
+  const start = f.start()
+  const send = f.peer.submit.bind(f.peer)
+  const inspect = f.peer.inspect.bind(f.peer)
+  let exit: Promise<unknown[]> | undefined
+  let submissions = 0
+  let reads = 0
+  let modified: bigint | undefined
+  f.peer.submit = (sha) => {
+    submissions++
+    const worker = spawn(
+      process.execPath,
+      [fileURLToPath(new URL('./paused-observer.js', import.meta.url)), f.root],
+      { cwd: f.root, signal: t.signal, stdio: ['ignore', 'ignore', 'inherit'], timeout: 20000 },
+    )
+    exit = once(worker, 'exit')
+    waitFor(f.root, 'missing')
+    send(sha)
+  }
+  f.peer.inspect = (sha) => {
+    const snapshot = inspect(sha)
+    if (++reads === 1 && snapshot.status === 'completed') {
+      modified = statSync(join(f.git.trees, snapshot.binding.worktree, 'evidence.txt'), {
+        bigint: true,
+      }).mtimeNs
+      writeFileSync(join(f.root, 'completed'), '', { flag: 'wx' })
+      waitFor(f.root, 'paused')
+    }
+    return snapshot
+  }
+  const result = f.open().recover()
+  assert.ok(exit)
+  assert.deepEqual(await exit, [0, null])
+  assert.deepEqual(
+    result.events.map((event) => event.status),
+    ['registered', 'queued', 'dispatched', 'paused', 'testing', 'awaiting_approval'],
+  )
+  assert.equal(submissions, 1)
+  assert.equal(reads, 3) // first observation, one fresh observation and the final evidence check
+  const trees = readdirSync(f.git.trees)
+  assert.equal(trees.length, 1)
+  assert.equal(
+    statSync(join(f.git.trees, trees[0] ?? '', 'evidence.txt'), { bigint: true }).mtimeNs,
+    modified,
+  )
+  assert.deepEqual(f.reopen().command(start), result)
+})
+
+for (const status of ['failed', 'cancelled'] as const) {
+  test(
+    'T3 ' + status + ' requires the exact worktree and SHA even without an artifact',
+    async (t) => {
+      const f = fixture(t)
+      const sha = f.git.provision()
+      const { thread, name, cli, responses } = threadFixture(sha, status)
+      const runtime = new T3Task(cli, f.git)
+      const service = new TaskService(f.store.journal, f.git, runtime)
+      service.command(register)
+      service.command({ ...taskScope, op: 'start', baseSha: sha, key: 'start-toy' })
+      const paused = service.recover()
+      assert.equal(paused.events.at(-1)?.status, 'paused')
+      const tree = f.git.createFixtureTree(sha, name)
+      for (const delta of [
+        { worktreePath: '/fixture/state/worktrees/repo/not-a-task' },
+        { latestRunId: 'other' },
+        { projectId: 'other' },
+        { threadId: 'wrong' },
+      ]) {
+        responses.detail = { ...thread, ...delta }
+        assert.deepEqual(service.recover(), paused)
+      }
+      responses.detail = thread
+      const git = (...args: string[]) =>
+        promisify(execFile)(
+          'git',
+          [
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=fixture@example.invalid',
+            ...args,
+          ],
+          {
+            cwd: tree,
+            signal: t.signal,
+            env: {
+              PATH: '/usr/bin:/bin',
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_NOSYSTEM: '1',
+            },
+            timeout: 5000,
+          },
+        )
+      await git('commit', '--allow-empty', '-qm', 'changed revision')
+      assert.deepEqual(service.recover(), paused)
+      await git('update-ref', 'HEAD', sha)
+      assert.equal(existsSync(join(tree, 'evidence.txt')), false)
+      const failed = service.recover()
+      assert.equal(failed.events.at(-1)?.status, 'failed')
+      assert.deepEqual(service.recover(), failed)
+      assert.equal(responses.sends, 1)
+    },
+  )
+}

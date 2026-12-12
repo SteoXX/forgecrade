@@ -103,9 +103,16 @@ export class TaskService {
         this.journal.advance(view.events.length, () => ({ status: 'invalidated' }))
       return this.read()
     }
-    if (last?.status === 'dispatched' || last?.status === 'paused') {
+    // A competing observer may have paused on an earlier, missing receipt.
+    // Retry the observation once against the new sequence, never the dispatch.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const state = view.events.at(-1)?.status
+      if (state !== 'dispatched' && state !== 'paused') {
+        if (attempt > 0) return view
+        break
+      }
       const snapshot = this.#inspect(sha)
-      if (snapshot.status === 'unknown' && last.status === 'paused') return view
+      if (snapshot.status === 'unknown' && state === 'paused') return this.read()
       const updated = this.journal.advance(view.events.length, (): Transition => {
         switch (snapshot.status) {
           case 'unknown':
@@ -116,8 +123,12 @@ export class TaskService {
             return { status: 'testing', binding: snapshot.binding }
         }
       })
-      if (!updated) return this.read()
-      view = updated
+      if (updated) {
+        view = updated
+        break
+      }
+      view = this.read()
+      if (attempt === 1) return view
     }
     const testing = view.events.at(-1)
     if (testing?.status === 'testing') {
