@@ -40,11 +40,16 @@ export function transaction<T>(db: DatabaseSync, mode: 'IMMEDIATE' | 'DEFERRED',
   }
 }
 
+export function schemaVersion(db: DatabaseSync) {
+  const version = db.prepare('PRAGMA user_version').get()?.user_version
+  if (typeof version !== 'number' || version < 0 || version > migrations.length)
+    throw new Error('Unsupported schema')
+  return version
+}
+
 export function migrate(db: DatabaseSync) {
   return transaction(db, 'IMMEDIATE', () => {
-    const version = db.prepare('PRAGMA user_version').get()?.user_version
-    if (typeof version !== 'number' || version < 0 || version > migrations.length)
-      throw new Error('Unsupported schema')
+    const version = schemaVersion(db)
     for (const sql of migrations.slice(version)) db.exec(sql)
     if (version !== migrations.length) db.exec('PRAGMA user_version=' + migrations.length)
     return migrations.length

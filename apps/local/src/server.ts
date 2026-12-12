@@ -43,7 +43,17 @@ export function createServer(read: ReadProject, scope: ProjectId, port: number) 
     if (!/^[a-zA-Z0-9_-]+\.(js|css|woff2?)$/.test(file)) return reply.callNotFound()
     return reply.sendFile('assets/' + file)
   })
-  for (const name of ['mark.svg', 'factory.webp', 'factory-small.webp']) {
+  for (const name of [
+    'mark.svg',
+    'factory.webp',
+    'factory-small.webp',
+    'licenses/bundle.json',
+    'licenses/ibm-plex-mono.txt',
+    'licenses/newsreader.txt',
+    'licenses/geist.txt',
+    'licenses/shadcn.txt',
+    'licenses/tailwindcss.txt',
+  ]) {
     app.get('/' + name, (_request, reply) => reply.sendFile(name))
   }
   for (const path of ['/', '/app']) {

@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import type { Projection } from '@forgecrade/contracts'
@@ -79,4 +80,47 @@ test('scope mismatch and internal errors never disclose records or diagnostics',
     assert.equal(result.statusCode, 500)
     assert.deepEqual(result.json(), { code: 'unavailable' })
   }
+})
+
+test('only known licenses are served and bundled JS notices include Zod', async (t) => {
+  const { app } = await browser(t)
+  for (const file of ['geist', 'ibm-plex-mono', 'newsreader', 'shadcn', 'tailwindcss']) {
+    const response = await app.inject({ url: '/licenses/' + file + '.txt', headers: { host } })
+    assert.equal(response.statusCode, 200)
+    assert.match(response.body, /Copyright/i)
+  }
+  const response = await app.inject({ url: '/licenses/bundle.json', headers: { host } })
+  assert.equal(response.statusCode, 200)
+  const notices = z
+    .array(
+      z.object({
+        name: z.string().min(1),
+        version: z.string().min(1),
+        identifier: z.string().min(1),
+        text: z.string().trim().min(1),
+      }),
+    )
+    .parse(response.json())
+  for (const name of [
+    'zod',
+    'react',
+    'react-dom',
+    'lucide-react',
+    '@radix-ui/react-dialog',
+    'tailwind-merge',
+  ]) {
+    assert.ok(
+      notices.some((notice) => notice.name === name),
+      name,
+    )
+  }
+  const zod = notices.find((notice) => notice.name === 'zod')
+  assert.ok(zod)
+  assert.equal(zod.identifier, 'MIT')
+  assert.match(zod.text, /Colin McDonnell/)
+  assert.match(zod.text, /Permission is hereby granted/)
+  assert.equal(
+    (await app.inject({ url: '/licenses/other.txt', headers: { host } })).statusCode,
+    404,
+  )
 })

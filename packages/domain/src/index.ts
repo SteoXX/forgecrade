@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { Run, type Binding, type Decision, type EventKind, type Start } from '@forgecrade/contracts'
+import {
+  Run,
+  canReconcile,
+  approvalLifetimeMs,
+  type Binding,
+  type Decision,
+  type EventKind,
+  type Start,
+} from '@forgecrade/contracts'
 
 export class Conflict extends Error {}
 export type Observation =
@@ -37,7 +45,7 @@ export function dispatch(run: Run): Change {
 }
 
 export function observe(run: Run, observation: Observation, now: number): Change | null {
-  if (run.status !== 'running' && run.status !== 'paused') throw new Conflict('Not reconcilable')
+  if (!canReconcile(run.status)) throw new Conflict('Not reconcilable')
   if (
     observation.kind === 'uncertain' ||
     (run.binding &&
@@ -52,7 +60,7 @@ export function observe(run: Run, observation: Observation, now: number): Change
     return next(run, 'observed', {
       binding,
       status: 'awaiting_approval',
-      approval: { id: randomUUID(), action: 'record-result', expiresAt: now + 15 * 60 * 1000 },
+      approval: { id: randomUUID(), action: 'record-result', expiresAt: now + approvalLifetimeMs },
     })
   }
   return next(run, 'observed', { binding, status })
@@ -68,6 +76,7 @@ export function decide(run: Run, command: Decision, now: number): Change {
     command.baseSha !== run.baseSha ||
     command.approvalId !== pending.id ||
     command.action !== pending.action ||
+    now < pending.expiresAt - approvalLifetimeMs ||
     now >= pending.expiresAt
   ) {
     throw new Conflict('Stale or mismatched approval')

@@ -39,10 +39,10 @@ pnpm test
 pnpm screenshots
 ```
 
-`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173 e 4174. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate sono scritte sotto `docs/evidence/ui/` e restano locali.
+`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173 e 4174. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
 
 Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). L’adapter e il provider sintetico sono in [m0/](m0/). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
 
 ## Risorse visive
 
-L’illustrazione della linea di produzione è stata generata per il prototipo e salvata in due formati WebP locali. Il marchio è un SVG originale. Le fonti dei caratteri sono Geist, Newsreader e IBM Plex Mono distribuiti tramite Fontsource. Gli avvisi dei caratteri e di shadcn/ui sono in [public/licenses](public/licenses/).
+L’illustrazione della linea di produzione è stata generata per il prototipo e salvata in due formati WebP locali. Il marchio è un SVG originale. Le fonti dei caratteri sono Geist, Newsreader e IBM Plex Mono distribuiti tramite Fontsource. Il server locale espone gli [avvisi dei caratteri, di shadcn/ui e di Tailwind CSS](public/licenses/) su rotte esplicite sotto `/licenses/`, con gli stessi nomi dei file. Vite genera `/licenses/bundle.json` a ogni build con i testi di licenza delle dipendenze JavaScript incluse nel client, tra cui Zod.

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { Decision, Projection, Start, type Run } from '@forgecrade/contracts'
+import { Binding, Decision, Projection, Start, type Run } from '@forgecrade/contracts'
 import { Conflict, dispatch } from '@forgecrade/domain'
 import { FixturePeer, ThreadReader } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
@@ -186,6 +186,9 @@ test('decision is bounded by project, revision, request, actor, action and expir
     assert.throws(() => f.store.decide({ ...decision, ...delta }))
   }
   assert.equal(f.store.project(project).events.length, 3)
+  f.advance(999)
+  assert.throws(() => f.store.decide(decision), Conflict)
+  f.advance(1000)
   const approved = f.store.decide(decision)
   assert.equal(approved.status, 'completed')
   f.reopen()
@@ -205,7 +208,7 @@ test('refusal, peer failure and cancellation are terminal, stale observations ca
   const run = service.start(input)
   const refused = f.store.decide({ ...choice(run), choice: 'reject' })
   assert.equal(refused.status, 'cancelled')
-  assert.deepEqual(f.store.reconcile(run, { kind: 'uncertain' }), refused)
+  assert.deepEqual(f.store.reconcile(run, { kind: 'uncertain' }), { current: refused, stale: true })
   assert.throws(() => f.store.reconcile(refused, { kind: 'uncertain' }), Conflict)
   for (const [id, status] of [
     ['049', 'failed'],
@@ -216,6 +219,10 @@ test('refusal, peer failure and cancellation are terminal, stale observations ca
     assert.equal(result.status, status)
     assert.deepEqual(service.start(command), result)
   }
+  assert.deepEqual(
+    f.store.project(project).runs.map((r) => r.status),
+    ['cancelled', 'failed', 'cancelled'],
+  )
 })
 test('capability mismatch, missing, ambiguous or inconsistent snapshots never authorize a new run', (t) => {
   const f = fixture(t)
@@ -254,7 +261,7 @@ test('capability mismatch, missing, ambiguous or inconsistent snapshots never au
       kind: 'observed',
       status: 'completed',
       binding: { ...active.binding, runtimeRunId: 'other' },
-    }).status,
+    }).current.status,
     'paused',
   )
   assert.equal(f.reopen().start(input).status, 'running')
@@ -307,4 +314,223 @@ test('reject inconsistent projections and incomplete audit history', (t) => {
       events: snapshot.events.map((e) => ({ ...e, projectId: 'lumen-demo' })),
     }),
   )
+})
+
+test('a concurrent pause during the single peer write is reconciled before start returns', (t) => {
+  const f = fixture(t)
+  const other = new Store(f.path, () => 1000)
+  t.after(() => other.close())
+  const peer = new FixturePeer(f.peers)
+  const observer = new FixtureService(other, peer)
+  const writer = new FixtureService(f.store, peer)
+  const send = peer.submit.bind(peer)
+  const list = peer.list.bind(peer)
+  const inspected: number[] = []
+  peer.list = (run) => {
+    inspected.push(run.version)
+    return list(run)
+  }
+  let duringWrite: Run | undefined
+  let attempts = 0
+  let writes = 0
+  peer.submit = (run, scenario) => {
+    attempts++
+    // B sees A's dispatch marker before the effect exists. No timing assumptions.
+    duringWrite = observer.start(input)
+    send(run, scenario)
+    writes++
+  }
+  const recovered = writer.start(input)
+  assert.equal(duringWrite?.status, 'paused')
+  // B sees version 2 first. A re-reads on version 3 after its stale observation.
+  assert.deepEqual(inspected, [2, 2, 3])
+  assert.equal(recovered.status, 'awaiting_approval')
+  assert.equal(attempts, 1)
+  assert.equal(writes, 1)
+  assert.deepEqual(other.get(project, input.runId), recovered)
+  assert.deepEqual(
+    other.project(project).events.map((e) => e.kind),
+    ['observed', 'uncertain', 'dispatched', 'requested'],
+  )
+  assert.deepEqual(observer.start(input), recovered)
+  assert.deepEqual(inspected, [2, 2, 3])
+  assert.equal(attempts, 1)
+  assert.equal(readdirSync(f.peers).length, 1)
+})
+
+test('a second version conflict returns the durable run without a third peer read', (t) => {
+  const f = fixture(t)
+  const initial = f.open().start(input, 'running')
+  const other = new Store(f.path, () => 1000)
+  t.after(() => other.close())
+  const peer = new FixturePeer(f.peers)
+  const list = peer.list.bind(peer)
+  const observer = new FixtureService(other, new FixturePeer(f.peers))
+  const versions: number[] = []
+  peer.list = (run) => {
+    versions.push(run.version)
+    if (versions.length === 1) other.reconcile(run, { kind: 'uncertain' })
+    if (versions.length === 2) observer.refresh(run)
+    return list(run)
+  }
+  const current = new FixtureService(f.store, peer).refresh(initial)
+  assert.deepEqual(versions, [3, 4])
+  assert.equal(current.version, 5)
+  assert.equal(current.status, 'running')
+  assert.deepEqual(other.project(project).runs, [current])
+  assert.equal(readdirSync(f.peers).length, 1)
+})
+
+test('CLI capabilities require whole options, not similar names', (t) => {
+  const f = fixture(t)
+  const peer = new FixturePeer(f.peers)
+  const profile = peer.probe()
+  peer.probe = () => ({
+    ...profile,
+    listHelp: '[--project=DIR] --json, -j',
+    showHelp: '  --json\n',
+  })
+  assert.doesNotThrow(() => new ThreadReader(peer))
+  for (const delta of [
+    { listHelp: '--project-dir --json' },
+    { listHelp: '--project --jsonl' },
+    { showHelp: '--jsonl' },
+  ]) {
+    peer.probe = () => ({ ...profile, ...delta })
+    assert.throws(() => new ThreadReader(peer))
+  }
+})
+
+test('duplicate thread IDs with conflicting metadata block reconciliation before detail lookup', (t) => {
+  const f = fixture(t)
+  const peer = new FixturePeer(f.peers)
+  const run = f.open().start(input, 'running')
+  const [row] = peer.list(run)
+  assert.ok(row)
+  let reads = 0
+  const show = peer.show.bind(peer)
+  peer.show = (id, active) => {
+    reads++
+    return show(id, active)
+  }
+  const reader = new ThreadReader(peer)
+  for (const delta of [{ title: 'other' }, { projectId: 'lumen-demo' }]) {
+    peer.list = () => [row, { ...row, ...delta, latestRunId: 'different-run' }]
+    assert.deepEqual(reader.inspect(run), { kind: 'uncertain' })
+  }
+  const paused = new FixtureService(f.store, peer).refresh(run)
+  assert.equal(paused.status, 'paused')
+  assert.equal(reads, 0)
+})
+
+test('a future schema preserves the original journal mode and database bytes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'forgecrade-future-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const path = join(dir, 'future.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec('PRAGMA journal_mode=DELETE; PRAGMA user_version=999')
+  db.close()
+  const original = readFileSync(path)
+  assert.throws(() => new Store(path), /Unsupported schema/)
+  assert.deepEqual(readFileSync(path), original)
+  const reopened = new DatabaseSync(path, { readOnly: true })
+  try {
+    assert.equal(reopened.prepare('PRAGMA journal_mode').get()?.journal_mode, 'delete')
+  } finally {
+    reopened.close()
+  }
+})
+
+test('binding IDs accept provider identifiers but reject punctuation-only or whitespace values', () => {
+  const valid = {
+    threadId: 'mcp:4cd71d69-09d2-47a6-ae62-a49587ba0335',
+    runtimeRunId: 'mcp:thread:mcp%3A4cd71d69-09d2-47a6-ae62-a49587ba0335:attempt:1',
+  }
+  assert.deepEqual(Binding.parse(valid), valid)
+  for (const field of [
+    { threadId: 'mcp:' + '-'.repeat(36) },
+    { threadId: 'mcp:' + '0'.repeat(36) },
+    { runtimeRunId: '   ' },
+    { runtimeRunId: '---' },
+    { runtimeRunId: 'run:%3' },
+    { runtimeRunId: 'run:two words' },
+  ]) {
+    assert.throws(() => Binding.parse({ ...valid, ...field }))
+  }
+})
+
+test('audit checks chronology and actors, allowing gaps in the global sequence across projects', (t) => {
+  const f = fixture(t)
+  const run = f.store.request(input)
+  f.store.request({ ...input, projectId: 'lumen-demo' })
+  const claimed = f.store.claim(run)
+  assert.ok(claimed)
+  const snapshot = f.store.project(project)
+  assert.deepEqual(
+    snapshot.events.map((e) => e.sequence),
+    [3, 1],
+  )
+  for (const [index, patch] of [
+    [0, { kind: 'requested' }],
+    [0, { kind: 'observed' }],
+    [0, { actor: 'local-reviewer' }],
+    [0, { approvalId: '12345678-0000-4000-8000-0123456789ab' }],
+    [1, { kind: 'approved' }],
+    [1, { status: 'running' }],
+    [1, { sequence: 3 }],
+    [1, { kind: 'dispatched', status: 'running' }],
+  ] as const) {
+    const events = snapshot.events.map((event, i) => (i === index ? { ...event, ...patch } : event))
+    assert.throws(() => Projection.parse({ ...snapshot, events }))
+  }
+  const withBinding = {
+    ...claimed,
+    binding: { threadId: 'mcp:4cd71d69-09d2-47a6-ae62-a49587ba0335', runtimeRunId: 'run-1' },
+  }
+  assert.throws(() => Projection.parse({ ...snapshot, runs: [withBinding] }))
+})
+
+test('approval audit must match the pending request, actor, decision and terminal status', (t) => {
+  const f = fixture(t)
+  const result = f.open().start(input)
+  const { approval } = result
+  assert.ok(approval)
+  const pending = f.store.project(project)
+  assert.throws(() =>
+    Projection.parse({
+      ...pending,
+      runs: [{ ...result, approval: { ...approval, expiresAt: approval.expiresAt + 1 } }],
+    }),
+  )
+  const another = '12345678-0000-4000-8000-0123456789ab'
+  for (const id of [null, another]) {
+    assert.throws(() =>
+      Projection.parse({
+        ...pending,
+        events: pending.events.map((e, i) => (i === 0 ? { ...e, approvalId: id } : e)),
+      }),
+    )
+  }
+  f.store.decide(choice(result))
+  const final = f.store.project(project)
+  for (const patch of [
+    { approvalId: null },
+    { approvalId: another },
+    { kind: 'observed' },
+    { kind: 'rejected' },
+    { actor: 'fixture' },
+    { at: 999 },
+    { at: approval.expiresAt },
+  ]) {
+    const events = final.events.map((e, i) => (i === 0 ? { ...e, ...patch } : e))
+    assert.throws(() => Projection.parse({ ...final, events }))
+  }
+  for (const patch of [
+    { kind: 'observed', status: 'failed', approvalId: null },
+    { kind: 'uncertain', status: 'paused', approvalId: null },
+  ]) {
+    const events = final.events.map((e, i) => (i === 1 ? { ...e, ...patch } : e))
+    assert.throws(() => Projection.parse({ ...final, events }))
+  }
+  assert.deepEqual(Projection.parse(final), final)
 })

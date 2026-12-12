@@ -2,7 +2,7 @@
 
 ## M1 · Candidato in revisione
 
-La [guida M1](M1.md) descrive i pacchetti, la CLI locale e la console di sola lettura. La fixture usa SQLite e un peer sintetico. Il lettore è stato verificato separatamente sulle risposte pubbliche di T3 v0.1.16 prima e dopo un riavvio controllato. La suite locale comprende 14 test Node M1, 5 controlli del banco di prova M0 e 24 test Playwright. La CI è predisposta e non è stata eseguita sul remoto per questo candidato. Nessuna autorizzazione a inferenza reale o uso di repository esterni.
+La [guida M1](M1.md) descrive i pacchetti, la CLI locale e la console di sola lettura. La fixture usa SQLite e un peer sintetico. Il lettore è stato verificato separatamente sulle risposte pubbliche di T3 v0.1.16 prima e dopo un riavvio controllato. La suite locale comprende 23 test Node M1, 5 controlli del banco di prova M0 e 24 test Playwright. Le prove del candidato locale sono distinte dai controlli CI della PR. Nessuna autorizzazione a inferenza reale o uso di repository esterni.
 
 ## M0 · Integrata
 

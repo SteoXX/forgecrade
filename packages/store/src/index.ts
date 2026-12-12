@@ -10,7 +10,7 @@ import {
   type Change,
   type Observation,
 } from '@forgecrade/domain'
-import { migrate, transaction } from './migrations.js'
+import { migrate, schemaVersion, transaction } from './migrations.js'
 
 function decode(value: unknown): Run {
   if (typeof value !== 'string') throw new Error('Invalid stored record')
@@ -26,9 +26,10 @@ export class Store {
   ) {
     this.#db = new DatabaseSync(path)
     try {
-      this.#db.exec(
-        'PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL',
-      )
+      this.#db.exec('PRAGMA busy_timeout=3000')
+      // WAL persists on disk. Reject unknown versions before changing the journal.
+      schemaVersion(this.#db)
+      this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL')
       this.version = migrate(this.#db)
     } catch (error) {
       this.#db.close()
@@ -147,14 +148,14 @@ export class Store {
       return this.#save(dispatch(current), current, this.clock())
     })
   }
-  reconcile(run: Run, observation: Observation): Run {
+  reconcile(run: Run, observation: Observation): { current: Run; stale: boolean } {
     return transaction(this.#db, 'IMMEDIATE', () => {
       const current = this.get(run.projectId, run.runId)
       if (!current) throw new Conflict('Unknown run')
-      if (current.version !== run.version) return current
+      if (current.version !== run.version) return { current, stale: true }
       const now = this.clock()
       const change = observe(current, observation, now)
-      return change ? this.#save(change, current, now) : current
+      return { current: change ? this.#save(change, current, now) : current, stale: false }
     })
   }
 }

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { Run } from '@forgecrade/contracts'
+import { Run, fixtureProject, fixtureRun } from '@forgecrade/contracts'
 import { ThreadReader } from '@forgecrade/runtime'
 import { z } from 'zod'
 
@@ -19,8 +19,8 @@ function verify(directory: string) {
   const json = (name: string): unknown => JSON.parse(read(name))
   const before = baseline.parse(json('before.json'))
   const run = Run.parse({
-    projectId: 'atlas-demo',
-    runId: 'run-048',
+    projectId: fixtureProject,
+    runId: fixtureRun,
     baseSha: before.base,
     task: 'export-orders',
     status: 'running',

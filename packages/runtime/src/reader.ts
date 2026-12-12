@@ -9,10 +9,16 @@ export interface Reader {
   worktreeHead(path: string, run: Run): unknown
 }
 
+function supports(...options: string[]) {
+  return z.string().refine((help) => {
+    const tokens = new Set(help.split(/[\s,|[\]]+/).map((token) => token.split('=', 1)[0]))
+    return options.every((option) => tokens.has(option))
+  })
+}
 const profile = z.object({
   version: z.literal('t3 v0.1.16'),
-  listHelp: z.string().includes('--json').includes('--project'),
-  showHelp: z.string().includes('--json'),
+  listHelp: supports('--json', '--project'),
+  showHelp: supports('--json'),
 })
 const row = z.object({
   title: z.string(),
@@ -51,10 +57,12 @@ export class ThreadReader {
   inspect(run: Run, expected = identity(run)): Observation {
     const uncertain = { kind: 'uncertain' } as const
     try {
-      const matches = z
-        .array(row)
-        .parse(this.reader.list(run))
-        .filter((item) => item.projectId === expected.projectId && item.title === expected.title)
+      const listing = z.array(row).parse(this.reader.list(run))
+      // Filtering first could hide conflicting metadata for the very same thread.
+      if (new Set(listing.map((item) => item.threadId)).size !== listing.length) return uncertain
+      const matches = listing.filter(
+        (item) => item.projectId === expected.projectId && item.title === expected.title,
+      )
       const [match, duplicate] = matches
       if (!match || duplicate) return uncertain
       const { thread, error } = detail.parse(this.reader.show(match.threadId, run))

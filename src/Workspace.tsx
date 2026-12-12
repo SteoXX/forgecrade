@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Projection, type Audit, type Run, type Status } from '@forgecrade/contracts'
+import {
+  fixtureProject,
+  Projection,
+  type Audit,
+  type Run,
+  type Status,
+} from '@forgecrade/contracts'
 import {
   ArrowUpRight,
   CircleAlert,
@@ -141,7 +147,7 @@ export default function Workspace() {
     const controller = new AbortController()
     pending.current = controller
     try {
-      const response = await fetch('/api/projects/atlas-demo', {
+      const response = await fetch('/api/projects/' + fixtureProject, {
         cache: 'no-store',
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
       })
@@ -151,7 +157,7 @@ export default function Workspace() {
       }
       if (!response.ok) throw new Error()
       const projection = Projection.parse(await response.json())
-      if (projection.projectId !== 'atlas-demo') throw new Error()
+      if (projection.projectId !== fixtureProject) throw new Error()
       if (!controller.signal.aborted) {
         setNow(Date.now())
         setData(projection)
@@ -195,7 +201,7 @@ export default function Workspace() {
             </div>
             <h1>Stato delle run</h1>
             <p>
-              Progetto <strong>atlas-demo</strong> · Fixture sintetica, nessun provider reale.
+              Progetto <strong>{fixtureProject}</strong> · Fixture sintetica, nessun provider reale.
             </p>
           </div>
           <div className="fixture-connection">

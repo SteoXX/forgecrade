@@ -1,4 +1,10 @@
-import type { ProjectId, Run, Start } from '@forgecrade/contracts'
+import {
+  canReconcile,
+  fixtureProject as project,
+  fixtureRun,
+  type Run,
+  type Start,
+} from '@forgecrade/contracts'
 import { type FixturePeer, ThreadReader, type Scenario } from '@forgecrade/runtime'
 import type { Store } from '@forgecrade/store'
 
@@ -22,14 +28,20 @@ export class FixtureService {
     return this.refresh(claimed)
   }
   refresh(run: Run) {
-    if (run.status !== 'running' && run.status !== 'paused') return run
-    return this.store.reconcile(run, this.reader.inspect(run))
+    let current = run
+    // At most one fresh peer read after a version conflict. Never replay submit.
+    for (let attempt = 0; attempt < 2 && canReconcile(current.status); attempt++) {
+      const result = this.store.reconcile(current, this.reader.inspect(current))
+      current = result.current
+      if (!result.stale) break
+    }
+    return current
   }
 }
 
-export const project: ProjectId = 'atlas-demo'
+export { project }
 const samples: [string, Start['task'], Scenario][] = [
-  ['run-048', 'export-orders', 'receipt-lost'],
+  [fixtureRun, 'export-orders', 'receipt-lost'],
   ['run-047', 'theme-tokens', 'interrupted'],
   ['run-046', 'verify-cache', 'failed'],
 ]
