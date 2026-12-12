@@ -54,7 +54,15 @@ export function createServer(
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return reply.code(405).send({ code: 'read_only' })
   })
-  app.setErrorHandler((_error, _request, reply) => reply.code(500).send({ code: 'unavailable' }))
+  app.setErrorHandler((error, _request, reply) => {
+    if (
+      error instanceof Error &&
+      'statusCode' in error &&
+      (error.statusCode === 400 || error.statusCode === 413)
+    )
+      return reply.code(error.statusCode).send({ code: 'invalid_request' })
+    return reply.code(500).send({ code: 'unavailable' })
+  })
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ code: 'not_found' }))
   app.register(fastifyStatic, { root, serve: false })
   app.get<{ Params: { file: string } }>('/assets/:file', (request, reply) => {

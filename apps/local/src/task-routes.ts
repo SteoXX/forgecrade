@@ -18,8 +18,7 @@ export function taskRoutes(app: FastifyInstance, service: TaskService, cookie: s
   app.addHook('onRequest', async (req, reply) => {
     if (!req.headers.cookie?.split(/;\s*/).includes(cookie))
       return reply.code(401).send({ code: 'session_required' })
-    if (req.url.includes('?'))
-      return reply.code(400).send({ code: 'invalid_query' })
+    if (req.url.includes('?')) return reply.code(400).send({ code: 'invalid_query' })
   })
   app.get(taskPath, async () => TaskView.parse(service.read()))
   app.post(taskPath, async (req, reply) => {

@@ -280,6 +280,14 @@ test('session, origin, CSRF, strict commands and durable SSE replay at the gatew
   ]) {
     assert.ok([401, 403].includes((await post(register, change)).statusCode))
   }
+  for (const [payload, status] of [
+    ['{', 400],
+    ['x'.repeat(1025), 413],
+  ] as const) {
+    const invalid = await app.inject({ method: 'POST', url: taskPath, headers, payload })
+    assert.equal(invalid.statusCode, status)
+    assert.deepEqual(invalid.json(), { code: 'invalid_request' })
+  }
   assert.equal((await post({ ...register, command: 'other' })).statusCode, 400)
   assert.equal((await post({ ...register, projectId: 'other' })).statusCode, 400)
   assert.equal(f.open().read().events.length, 0)
