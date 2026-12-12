@@ -137,7 +137,7 @@ test('beta locale · catture, registro e decisione vincolata', async ({ page }, 
   await expect(status).toHaveText(mobile ? 'Integrazione rifiutata' : 'Fattura integrata')
   expect(writes).toBe(1)
   release()
-  await expect(competing.getByRole('alert')).toContainText('Decisione respinta')
+  await expect(competing.getByRole('alert')).toContainText('Richiesta in conflitto')
   await expect(competing.locator('.inspector [aria-live]')).toHaveText(
     mobile ? 'Integrazione rifiutata' : 'Fattura integrata',
   )

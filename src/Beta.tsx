@@ -278,7 +278,7 @@ const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
 export default function Beta() {
-  const { data, now, state, refresh, decide, conflict } = useDashboard()
+  const { data, now, state, refresh, decide, notice } = useDashboard()
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -327,9 +327,9 @@ export default function Beta() {
             </Button>
           </div>
         </div>
-        {conflict && (
+        {notice && (
           <p role="alert" className="warning mb-4">
-            Decisione respinta. Verifica lo stato aggiornato prima di procedere.
+            {notice}
           </p>
         )}
         {!data ? (

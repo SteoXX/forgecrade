@@ -7,7 +7,7 @@ type Connection = 'loading' | 'online' | 'offline' | 'expired' | 'sending' | 'un
 export function useDashboard() {
   const [data, setData] = useState<Dashboard>()
   const [state, setState] = useState<Connection>('loading')
-  const [conflict, setConflict] = useState(false)
+  const [notice, setNotice] = useState('')
   const [now, setNow] = useState(Date.now)
   const pending = useRef<AbortController | null>(null)
   const suspended = useRef(false)
@@ -19,7 +19,7 @@ export function useDashboard() {
     const timeout = setTimeout(() => controller.abort(), 12000)
     let uncertain = Boolean(decision)
     if (decision) {
-      setConflict(false)
+      setNotice('')
       setState('sending')
     }
     try {
@@ -34,7 +34,16 @@ export function useDashboard() {
       if (pending.current !== controller) return
       if (decision && response.status === 409) {
         uncertain = false
-        setConflict(true)
+        const failure: unknown = await response.json()
+        if (pending.current !== controller) return
+        setNotice(
+          failure &&
+            typeof failure === 'object' &&
+            'code' in failure &&
+            failure.code === 'invalidated'
+            ? 'Integrazione invalidata. Controlla nel log se la decisione era già stata registrata.'
+            : 'Richiesta in conflitto. Verifica lo stato aggiornato prima di procedere.',
+        )
         response = await fetch(endpoint, { signal: controller.signal })
         if (pending.current !== controller) return
       }
@@ -73,7 +82,7 @@ export function useDashboard() {
   }, [request])
   return {
     data,
-    conflict,
+    notice,
     state,
     now,
     decide: request,
