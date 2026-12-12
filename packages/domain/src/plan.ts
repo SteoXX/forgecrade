@@ -7,6 +7,7 @@ import {
   type Job,
   type ModuleId,
   type PlanEvent,
+  type PlanLimits,
   type Review,
   type IntegrationDecision,
 } from '@forgecrade/contracts'
@@ -55,12 +56,22 @@ export function council(review: Review) {
 }
 
 type Seed = Extract<PlanEvent, { kind: 'planned' }>
+export const leaseMs = 8_000
+export const defaultLimits: PlanLimits = { concurrency: 2, turns: 8, durationMs: 300_000 }
 export interface Plan {
+  paused: boolean
+  turns: number
+  lease?: { token: number; pid: number; expiresAt: number }
+  hold?: 'uncertain' | 'interrupted' | 'expired'
+  limit?: 'duration' | 'turns'
   seed: Seed
   reviews: Review[]
   pending: Job[]
   status:
     | 'running'
+    | 'cancelling'
+    | 'cancelled'
+    | 'budget_exhausted'
     | 'reserved'
     | 'exhausted'
     | 'awaiting_approval'
@@ -101,7 +112,7 @@ export function nextWave(plan: Plan) {
         attempt: 1,
         parents: parents.length ? parents : [plan.seed.baseSha],
       })
-    if (jobs.length === plan.seed.graph.limit) break
+    if (jobs.length === (plan.seed.limits?.concurrency ?? plan.seed.graph.limit)) break
   }
   return jobs
 }
@@ -128,24 +139,85 @@ export function requestIntegration(plan: Plan, id: string, at: number): Integrat
   })
 }
 
+export function overLimit(plan: Plan, at: number, jobs = 0) {
+  const limits = plan.seed.limits ?? defaultLimits
+  if (at - plan.seed.at >= limits.durationMs) return 'duration'
+  if (plan.turns + jobs > limits.turns) return 'turns'
+  return undefined
+}
+
 export function replayPlan(events: PlanEvent[]): Plan {
   const seed = events[0]
   requirePlan(seed?.kind === 'planned' && same(validateGraph(seed.graph), invoiceGraph))
-  const plan: Plan = { seed, reviews: [], pending: [], status: 'running' }
+  const controls = new Set<string>()
+  const plan: Plan = { paused: false, turns: 0, seed, reviews: [], pending: [], status: 'running' }
   let at = seed.at
-  for (const event of events.slice(1)) {
+  for (const [index, event] of events.entries()) {
+    if (!index) continue
     requirePlan(event.at >= at)
     at = event.at
     switch (event.kind) {
       case 'planned':
         throw new Conflict('Duplicate plan')
+      case 'controlled': {
+        const { run, key, action } = event.command
+        requirePlan(run === seed.run && !controls.has(key))
+        controls.add(key)
+        requirePlan(['running', 'reserved', 'awaiting_approval'].includes(plan.status))
+        if (action === 'cancel') {
+          plan.status = plan.lease ? 'cancelling' : 'cancelled'
+          plan.paused = false
+        } else {
+          requirePlan(plan.paused === (action === 'resume'))
+          plan.paused = action === 'pause'
+        }
+        break
+      }
+      case 'heartbeat':
+        requirePlan(
+          plan.status === 'reserved' &&
+            plan.lease?.token === event.token &&
+            at < plan.lease.expiresAt &&
+            !overLimit(plan, at),
+        )
+        plan.lease.expiresAt = at + leaseMs
+        break
+      case 'stopped':
+        requirePlan(plan.lease?.token === event.token)
+        if (event.reason === 'cancel') {
+          requirePlan(plan.status === 'cancelling')
+          plan.status = 'cancelled'
+        } else {
+          requirePlan(plan.status === 'reserved')
+          if (event.reason === 'expired') requirePlan(at >= plan.lease.expiresAt)
+          plan.hold = event.reason
+        }
+        delete plan.lease
+        break
+      case 'limited':
+        requirePlan(!plan.lease && (plan.status === 'running' || plan.status === 'reserved'))
+        requirePlan(
+          overLimit(plan, at, plan.status === 'running' ? nextWave(plan).length : 0) ===
+            event.reason,
+        )
+        plan.status = 'budget_exhausted'
+        plan.limit = event.reason
+        break
       case 'reserved':
-        requirePlan(plan.status === 'running' && same(event.jobs, nextWave(plan)))
+        requirePlan(plan.status === 'running' && !plan.paused && same(event.jobs, nextWave(plan)))
+        if (event.lease) {
+          requirePlan(!overLimit(plan, at, event.jobs.length))
+          requirePlan(event.lease.token === index + 1)
+          plan.lease = { ...event.lease, expiresAt: at + leaseMs }
+        } else requirePlan(!seed.limits)
+        plan.turns += event.jobs.length
         plan.pending = [...event.jobs]
         plan.status = 'reserved'
         break
       case 'reviewed':
         requirePlan(plan.status === 'reserved' && plan.pending.length === event.reviews.length)
+        delete plan.lease
+        delete plan.hold
         for (const review of event.reviews) {
           const { task, attempt, parents } = review
           requirePlan(same(plan.pending.shift(), { task, attempt, parents }))
@@ -162,6 +234,8 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'requested':
         requirePlan(
           plan.status === 'running' &&
+            !plan.paused &&
+            (!seed.limits || !overLimit(plan, at)) &&
             same(event.gate, requestIntegration(plan, event.gate.id, at)),
         )
         plan.gate = event.gate
@@ -170,6 +244,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'decided':
         requirePlan(
           plan.status === 'awaiting_approval' &&
+            !plan.paused &&
             same(plan.gate, event.decision.gate) &&
             at < event.decision.gate.expiresAt,
         )
@@ -178,6 +253,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
         break
       case 'invalidated':
         requirePlan(['running', 'reserved', 'awaiting_approval', 'approved'].includes(plan.status))
+        delete plan.lease
         plan.status = 'invalidated'
         break
       case 'integrated':

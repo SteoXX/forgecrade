@@ -1,6 +1,10 @@
 # Forgecrade · Stato delle milestone
 
-## M3 · Candidato locale
+## M4 · Candidato locale
+
+La [guida M4](M4.md) documenta lease, limiti, pausa, cancellazione e ripristino SQLite. Il banco Linux ha verificato la ripresa del planner sintetico dopo arresto durante il calcolo e dopo uno o due commit. Con riscontri parziali il lavoro resta sospeso. Il ripristino confronta gli stati M1, M2 e M3 su copie temporanee. La verifica riguarda un singolo host e non estende le prove T3 precedenti.
+
+## M3 · Integrata
 
 La [guida M3](M3.md) descrive il piano a quattro moduli, i worker sintetici e la decisione sul riferimento Git privato della fixture. Il conflitto preserva entrambe le versioni. Il percorso M3 non avvia T3.
 

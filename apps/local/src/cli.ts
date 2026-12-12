@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Decision } from '@forgecrade/contracts'
+import { replayPlan } from '@forgecrade/domain'
 import { Planner } from './plan.js'
 import { TaskService } from './task.js'
 import { InvoiceRepository, FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
@@ -17,6 +18,10 @@ async function main() {
     ![
       'plan',
       'plan-decision',
+      'plan-control',
+      'plan-start',
+      'plan-audit',
+      'backup-check',
       'migrate',
       'seed',
       'inspect',
@@ -40,15 +45,34 @@ async function main() {
   }
   let listening = false
   try {
-    if (command === 'plan' || command === 'plan-decision') {
+    if (command === 'backup-check') {
+      const backup = store.backup()
+      try {
+        console.log(JSON.stringify(backup.restore()))
+      } finally {
+        backup.dispose()
+      }
+      return
+    }
+    const print = (value: unknown) =>
+      console.log(JSON.stringify(value, (key, v) => (key === 'pid' ? undefined : v)))
+    if (command === 'plan-audit') {
+      const events = store.plans.events()
+      if (events.length) replayPlan(events)
+      print(events.map((event, i) => ({ sequence: i + 1, ...event })))
+      return
+    }
+    if (command === 'plan' || command.startsWith('plan-')) {
       const root = join(directory, 'invoice')
       mkdirSync(root, { recursive: true, mode: 0o700 })
       const planner = new Planner(store.plans, new InvoiceRepository(root))
-      const plan =
-        command === 'plan'
-          ? await planner.run()
-          : planner.decide(JSON.parse(readFileSync(0, 'utf8')))
-      console.log(JSON.stringify(plan))
+      if (command === 'plan') print(await planner.run())
+      else {
+        const input: unknown = JSON.parse(readFileSync(0, 'utf8'))
+        if (command === 'plan-start') print(await planner.run('standard', input))
+        else if (command === 'plan-control') print(planner.control(input))
+        else print(planner.decide(input))
+      }
       return
     }
     if (command === 'migrate') {

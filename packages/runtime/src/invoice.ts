@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
@@ -126,27 +126,44 @@ export class InvoiceRepository {
     )
     return oid(local('rev-parse', 'HEAD'))
   }
-  prepare(job: Job) {
+  prepare(job: Job, check?: () => void) {
     this.signal?.throwIfAborted()
     const path = this.#path(job)
     const input = this.#input(job)
     ensure(!existsSync(path))
+    check?.()
     this.#git('worktree', 'add', '-q', '--detach', path, input)
     ensure(this.#head(job) === input && this.#clean(job))
   }
-  async compute(plan: Plan, job: Job) {
-    const path = this.#path(job)
+  async compute(plan: Plan, job: Job, interrupt?: AbortSignal, check?: () => void) {
+    const path = directory(this.#path(job))
+    const read = (id: 'net' | 'tax') => {
+      const file = join(path, id + '.txt')
+      const info = lstatSync(file)
+      ensure(info.isFile() && info.nlink === 1 && info.size <= 4)
+      const content = readFileSync(file, 'utf8')
+      ensure(/^\d{1,3}\n$/.test(content))
+      return Number(content)
+    }
+    const net = job.task === 'total' || job.task === 'summary' ? read('net') : 0
+    const tax = job.task === 'total' ? read('tax') : 0
     const defect =
       job.attempt === 1 ? 'initial' : plan.seed.scenario === 'exhausted' ? 'persistent' : 'none'
     this.signal?.throwIfAborted()
+    interrupt?.throwIfAborted()
+    check?.()
     const worker = new Worker(new URL('./invoice-worker.js', import.meta.url), {
-      env,
+      env: {},
+      resourceLimits: { maxOldGenerationSizeMb: 32, stackSizeMb: 2 },
       execArgv: [],
-      workerData: { path: directory(path), task: job.task, defect },
+      workerData: { net, tax, task: job.task, defect },
     })
     try {
       const timeout = AbortSignal.timeout(5000)
-      const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout
+      const signals = [timeout]
+      if (this.signal) signals.push(this.signal)
+      if (interrupt) signals.push(interrupt)
+      const signal = AbortSignal.any(signals)
       const [value] = await once(worker, 'message', { signal })
       if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 999)
         throw new Error('Invalid result')
@@ -155,7 +172,7 @@ export class InvoiceRepository {
       await worker.terminate()
     }
   }
-  commit(plan: Plan, job: Job, value: string) {
+  commit(plan: Plan, job: Job, value: string, check?: () => void) {
     this.signal?.throwIfAborted()
     const input = this.#input(job)
     ensure(this.#head(job) === input && this.#clean(job) && /^\d{1,3}\n$/.test(value))
@@ -165,13 +182,16 @@ export class InvoiceRepository {
     const previous = job.attempt === 2 ? this.#git('show', input + ':' + file) + '\n' : undefined
     if (previous !== undefined) regular(output, previous)
     const message = plan.seed.run + ' ' + name(job)
+    check?.()
     if (previous === value) {
       // A receipt distinguishes a completed no-op from a checkout awaiting its worker.
       git(path, ['commit', '--allow-empty', '-qm', message])
       return
     }
     writeFileSync(output, value, { flag: job.attempt === 1 ? 'wx' : 'w', mode: 0o644 })
+    check?.()
     git(path, ['add', '--', file])
+    check?.()
     git(path, ['commit', '-qm', message])
   }
   #scopeVote(job: Job, sha: string, file: string, changed: string, mode: string) {

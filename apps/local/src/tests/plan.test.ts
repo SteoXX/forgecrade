@@ -225,7 +225,7 @@ test('uncertain partial wave never resends, forks or starts dependents', async (
   assert.equal(f.cmd('worktree', 'list', '--porcelain'), before)
   assert.deepEqual(
     f.journal.events().map((e) => e.kind),
-    ['planned', 'reserved'],
+    ['planned', 'reserved', 'stopped'],
   )
   assert.equal(f.git.target(), undefined)
 })
