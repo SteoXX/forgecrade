@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, statSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { execFileSync, spawnSync } from 'node:child_process'
+import {
+  lstatSync,
+  readdirSync,
+  chmodSync,
+  mkdtempSync,
+  renameSync,
+  statSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -40,8 +51,37 @@ function fixture(t: TestContext) {
       env: { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
     }).trim()
   }
+  function inventory() {
+    // All original fixture files (including loose/packed objects, refs, reflogs,
+    // indexes and worktrees). The SQLite journal is outside these directories.
+    const files = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .flatMap((entry) =>
+        readdirSync(join(root, entry.name), { recursive: true, encoding: 'utf8' }).map((file) =>
+          join(entry.name, file),
+        ),
+      )
+      .sort()
+      .flatMap((file) => {
+        const info = lstatSync(join(root, file), { bigint: true })
+        if (!info.isFile()) return []
+        const { dev, ino, nlink, size, mtimeNs, ctimeNs } = info
+        return [{ file, dev, ino, nlink, size, mtimeNs, ctimeNs }]
+      })
+    return {
+      files,
+      objects: cmd(
+        'cat-file',
+        '--batch-all-objects',
+        '--batch-check=%(objectname) %(objecttype) %(objectsize)',
+      ),
+      refs: cmd('for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+      worktrees: cmd('worktree', 'list', '--porcelain'),
+    }
+  }
   return {
     ...open(),
+    inventory,
     root,
     git,
     open,
@@ -50,6 +90,22 @@ function fixture(t: TestContext) {
       time += approvalLifetimeMs
     },
   }
+}
+function interruptDecision(
+  root: string,
+  decision: ReturnType<typeof approve>,
+  point: 'before-ref' | 'after-ref',
+) {
+  const child = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('./kill-plan.js', import.meta.url)), root, point],
+    {
+      env: { PATH: '/usr/bin:/bin' },
+      input: JSON.stringify(decision),
+      timeout: 20000,
+    },
+  )
+  assert.equal(child.signal, 'SIGKILL')
 }
 function approve(plan: Plan) {
   assert.equal(plan.status, 'awaiting_approval')
@@ -225,7 +281,7 @@ test('uncertain partial wave never resends, forks or starts dependents', async (
   assert.equal(f.cmd('worktree', 'list', '--porcelain'), before)
   assert.deepEqual(
     f.journal.events().map((e) => e.kind),
-    ['planned', 'reserved'],
+    ['planned', 'reserved', 'stopped'],
   )
   assert.equal(f.git.target(), undefined)
 })
@@ -256,15 +312,8 @@ test('lost reviews recovered from exact commits without repeating a worker', asy
 test('lost confirmation after ref creation reconciles without writing twice', async (t) => {
   const f = fixture(t)
   const decision = approve(await f.planner.run())
-  const integrate = f.git.integrate.bind(f.git)
-  let calls = 0
-  f.git.integrate = (plan, now, owner) => {
-    if (owner) calls++
-    const result = integrate(plan, now, owner)
-    if (owner) throw new Error('Lost result')
-    return result
-  }
-  assert.throws(() => f.planner.decide(decision), /Lost result/)
+  interruptDecision(f.root, decision, 'after-ref')
+  const integrate = t.mock.method(f.git, 'integrate')
   const published = f.git.target()
   assert.ok(published)
   const ref = join(f.git.toy.repo, '.git', destination)
@@ -273,6 +322,8 @@ test('lost confirmation after ref creation reconciles without writing twice', as
   writeFileSync(file, 'edited after publication\n')
   assert.equal(f.journal.events().at(-1)?.kind, 'decided')
   f.expire()
+  const original = f.inventory()
+  const compute = t.mock.method(f.git, 'compute')
   const result = await f.open().planner.run()
   assert.equal(result.status, 'integrated')
   assert.equal(result.integratedSha, published)
@@ -282,8 +333,63 @@ test('lost confirmation after ref creation reconciles without writing twice', as
   assert.equal(readFileSync(file, 'utf8'), 'edited after publication\n')
   assert.equal(f.journal.events().filter((e) => e.kind === 'integrated').length, 1)
   assert.deepEqual(f.planner.decide(decision), result)
-  assert.equal(calls, 1)
+  assert.deepEqual(
+    integrate.mock.calls.map((call) => call.arguments[2]),
+    [false],
+  )
+  assert.equal(compute.mock.callCount(), 0)
+  assert.deepEqual(f.inventory(), original)
 })
+
+for (const [kind, suffix] of [
+  ['commit', ''],
+  ['tree', '^{tree}'],
+  ['blob', ':total.txt'],
+] as const) {
+  test('published snapshot stays pending until Git can read its ' + kind, async (t) => {
+    const f = fixture(t)
+    const decision = approve(await f.planner.run())
+    interruptDecision(f.root, decision, 'after-ref')
+    const published = f.git.target()
+    assert.ok(published)
+    const id = f.cmd('rev-parse', published + suffix)
+    assert.equal(f.cmd('cat-file', '-t', id), kind)
+    const object = join(f.git.toy.repo, '.git', 'objects', id.slice(0, 2), id.slice(2))
+    const saved = join(f.root, 'saved-object')
+    const events = f.journal.events()
+    assert.equal(events.at(-1)?.kind, 'decided')
+    const compute = t.mock.method(f.git, 'compute')
+    f.expire()
+    renameSync(object, saved)
+    try {
+      const missing = f.inventory()
+      assert.equal(f.git.target(), published)
+      const pending = await f.open().planner.run()
+      assert.equal(pending.status, 'approved')
+      assert.deepEqual(pending.decision, decision)
+      assert.deepEqual(f.planner.decide(decision), pending)
+      assert.deepEqual(f.journal.events(), events)
+      assert.deepEqual(f.inventory(), missing)
+    } finally {
+      renameSync(saved, object)
+    }
+    const restored = f.inventory()
+    const result = await f.open().planner.run()
+    assert.equal(result.status, 'integrated')
+    assert.equal(result.integratedSha, published)
+    assert.deepEqual(f.planner.decide(decision), result)
+    assert.deepEqual(await f.open().planner.run(), result)
+    assert.deepEqual(
+      f.journal
+        .events()
+        .slice(events.length)
+        .map((e) => e.kind),
+      ['integrated'],
+    )
+    assert.equal(compute.mock.callCount(), 0)
+    assert.deepEqual(f.inventory(), restored)
+  })
+}
 
 for (const [condition, expected] of [
   ['intact', 'approved'],
@@ -294,27 +400,92 @@ for (const [condition, expected] of [
     const f = fixture(t)
     const scenario = condition === 'conflict' ? 'conflict' : 'standard'
     const decision = approve(await f.planner.run(scenario))
-    const integrate = f.git.integrate.bind(f.git)
-    let owners = 0
-    f.git.integrate = (plan, now, owner) => {
-      if (owner) {
-        owners++
-        throw new Error('Interrupted')
-      }
-      return integrate(plan, now, owner)
-    }
-    assert.throws(() => f.planner.decide(decision), /Interrupted/)
+    const before = f.inventory()
+    interruptDecision(f.root, decision, 'before-ref')
+    assert.deepEqual(f.inventory(), before)
+    const integrate = t.mock.method(f.git, 'integrate')
     assert.equal(f.journal.events().at(-1)?.kind, 'decided')
     assert.equal(f.git.target(), undefined)
     if (condition === 'drift') writeFileSync(join(f.root, 'net-1', 'net.txt'), 'changed\n')
+    const original = f.inventory()
+    const compute = t.mock.method(f.git, 'compute')
     const recovered = await f.open().planner.run(scenario)
     assert.equal(recovered.status, expected)
     assert.deepEqual(f.planner.decide(decision), recovered)
-    assert.equal(owners, 1)
+    assert.deepEqual(
+      integrate.mock.calls.map((call) => call.arguments[2]),
+      condition === 'intact' ? [false, false] : [false],
+    )
+    assert.equal(compute.mock.callCount(), 0)
+    assert.deepEqual(f.inventory(), original)
     assert.equal(f.git.target(), undefined)
     assert.equal(f.git.toy.original(), decision.gate.baseSha)
     assert.equal(f.journal.events().filter((e) => e.kind === 'decided').length, 1)
   })
+}
+
+test('recovery preserves conflict objects created before a lost receipt', async (t) => {
+  const f = fixture(t)
+  const decision = approve(await f.planner.run('conflict'))
+  const integrate = f.git.integrate.bind(f.git)
+  f.git.integrate = (...args) => {
+    assert.equal(integrate(...args), 'conflict')
+    throw new Error('Lost conflict result')
+  }
+  assert.throws(() => f.planner.decide(decision), /Lost conflict result/)
+  f.git.integrate = integrate
+  const original = f.inventory()
+  const compute = t.mock.method(f.git, 'compute')
+  const recovered = await f.open().planner.run('conflict')
+  assert.equal(recovered.status, 'conflict')
+  assert.equal(f.git.target(), undefined)
+  assert.equal(compute.mock.callCount(), 0)
+  assert.deepEqual(f.inventory(), original)
+})
+
+for (const reachable of [true, false]) {
+  test(
+    'reconstruction limits apply to approved history only, oversized object reachable = ' +
+      reachable,
+    async (t) => {
+      const f = fixture(t)
+      f.git.provision()
+      const amend = (message: string) =>
+        f.cmd(
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          'commit',
+          '--amend',
+          '-qm',
+          message,
+        )
+      amend('x'.repeat(4097))
+      if (!reachable) amend('seed')
+      const decision = approve(await f.planner.run())
+      interruptDecision(f.root, decision, 'after-ref')
+      // Also cover a local pack and an unrelated object retained in the reflog.
+      f.cmd('repack', '-a')
+      const original = f.inventory()
+      const compute = t.mock.method(f.git, 'compute')
+      const recovery = f.open().planner.run()
+      if (reachable) {
+        await assert.rejects(recovery, /Unverified synthetic checkout/)
+        assert.equal(f.journal.events().at(-1)?.kind, 'decided')
+      } else {
+        const result = await recovery
+        assert.equal(result.status, 'integrated')
+        assert.equal(result.integratedSha, f.git.target())
+      }
+      assert.equal(compute.mock.callCount(), 0)
+      assert.deepEqual(f.inventory(), original)
+      assert.equal(
+        readdirSync(f.root).some((entry) => entry.startsWith('.reconcile-')),
+        false,
+      )
+    },
+  )
 }
 
 test('rejection is final across connections and cannot be changed to approval', async (t) => {
@@ -360,8 +531,10 @@ test('expiry between durable approval and execution prevents ref creation', asyn
     f.expire()
     return integrate(...args)
   }
+  const original = f.inventory()
   assert.equal(f.planner.decide(decision).status, 'invalidated')
   assert.equal(f.git.target(), undefined)
+  assert.deepEqual(f.inventory(), original)
   assert.deepEqual(
     f.journal
       .events()

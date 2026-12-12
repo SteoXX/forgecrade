@@ -2,7 +2,7 @@ import { z } from './shared.js'
 
 const sha = z.string().regex(/^[0-9a-f]{40}$/)
 const time = z.int().nonnegative().max(8_640_000_000_000_000)
-const moduleId = z.enum(['net', 'tax', 'total', 'summary'])
+export const moduleId = z.enum(['net', 'tax', 'total', 'summary'])
 export type ModuleId = z.infer<typeof moduleId>
 export const Graph = z.strictObject({
   limit: z.int().min(1).max(2),
@@ -49,6 +49,21 @@ export const IntegrationDecision = z.strictObject({
   choice: z.enum(['approve', 'reject']),
 })
 export type IntegrationDecision = z.infer<typeof IntegrationDecision>
+export const PlanLimits = z.strictObject({
+  concurrency: z.int().min(1).max(2),
+  turns: z.int().min(1).max(8),
+  durationMs: z.int().min(1).max(900_000),
+})
+export type PlanLimits = z.infer<typeof PlanLimits>
+export const PlanControl = z.strictObject({
+  run: z.uuid(),
+  key: z.uuid(),
+  actor: z.literal('local-reviewer'),
+  action: z.enum(['pause', 'resume', 'cancel']),
+})
+export type PlanControl = z.infer<typeof PlanControl>
+const token = z.int().positive()
+const lease = z.strictObject({ token, pid: z.int().positive().max(4194304) })
 const event = z.strictObject({ at: time })
 export const PlanEvent = z.discriminatedUnion('kind', [
   event.extend({
@@ -57,8 +72,21 @@ export const PlanEvent = z.discriminatedUnion('kind', [
     baseSha: sha,
     scenario: Scenario,
     graph: Graph,
+    limits: PlanLimits.optional(),
   }),
-  event.extend({ kind: z.literal('reserved'), jobs: z.array(job).min(1).max(2) }),
+  event.extend({
+    kind: z.literal('reserved'),
+    jobs: z.array(job).min(1).max(2),
+    lease: lease.optional(),
+  }),
+  event.extend({ kind: z.literal('heartbeat'), token }),
+  event.extend({ kind: z.literal('controlled'), command: PlanControl }),
+  event.extend({
+    kind: z.literal('stopped'),
+    token,
+    reason: z.enum(['uncertain', 'expired', 'interrupted', 'cancel']),
+  }),
+  event.extend({ kind: z.literal('limited'), reason: z.enum(['turns', 'duration']) }),
   event.extend({ kind: z.literal('reviewed'), reviews: z.array(Review).min(1).max(2) }),
   event.extend({ kind: z.literal('requested'), gate: IntegrationGate }),
   event.extend({ kind: z.literal('decided'), decision: IntegrationDecision }),
@@ -67,3 +95,55 @@ export const PlanEvent = z.discriminatedUnion('kind', [
   event.extend({ kind: z.literal('integrated'), sha }),
 ])
 export type PlanEvent = z.infer<typeof PlanEvent>
+
+export const PlanStatus = z.enum([
+  'running',
+  'cancelling',
+  'cancelled',
+  'budget_exhausted',
+  'reserved',
+  'exhausted',
+  'awaiting_approval',
+  'approved',
+  'rejected',
+  'invalidated',
+  'conflict',
+  'integrated',
+])
+const activeLease = lease.extend({ expiresAt: time })
+const state = z.strictObject({
+  paused: z.boolean(),
+  turns: z.int().min(0).max(8),
+  lease: activeLease.optional(),
+  hold: z.enum(['uncertain', 'interrupted', 'expired']).optional(),
+  limit: z.enum(['duration', 'turns']).optional(),
+  seed: PlanEvent.options[0],
+  reviews: z.array(Review).max(8),
+  pending: z.array(job).max(2),
+  status: PlanStatus,
+  gate: IntegrationGate.optional(),
+  decision: IntegrationDecision.optional(),
+  integratedSha: sha.optional(),
+})
+export type PlanState = z.infer<typeof state>
+export const PlanSnapshot = z.discriminatedUnion('status', [
+  state.extend({ status: z.literal('cancelling'), lease: activeLease }),
+  state.extend({ status: z.literal('reserved') }),
+  state.extend({
+    status: PlanStatus.exclude(['reserved', 'cancelling']),
+    lease: z.never().optional(),
+  }),
+])
+export type PlanSnapshot = z.infer<typeof PlanSnapshot>
+export const PlanOutput = PlanSnapshot.transform((plan) => {
+  const { lease, ...rest } = plan
+  return lease ? { ...rest, lease: { token: lease.token, expiresAt: lease.expiresAt } } : rest
+})
+export const PlanAudit = z.array(PlanEvent).transform((events) =>
+  events.map((event, index) => {
+    const sequence = index + 1
+    if (event.kind === 'reserved' && event.lease)
+      return { ...event, sequence, lease: { token: event.lease.token } }
+    return { ...event, sequence }
+  }),
+)

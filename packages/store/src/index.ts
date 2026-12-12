@@ -1,10 +1,12 @@
+import { temporaryBackup } from './backup.js'
+import { decode, projection } from './projection.js'
 import { PlanJournal } from './plan.js'
 export { PlanJournal } from './plan.js'
 import { Journal } from './journal.js'
 export { Journal, digest } from './journal.js'
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { Decision, ProjectId, Projection, Run, Start } from '@forgecrade/contracts'
+import { Decision, ProjectId, type Projection, type Run, Start } from '@forgecrade/contracts'
 import {
   Conflict,
   decide,
@@ -16,18 +18,13 @@ import {
 } from '@forgecrade/domain'
 import { migrate, schemaVersion, transaction } from './migrations.js'
 
-function decode(value: unknown): Run {
-  if (typeof value !== 'string') throw new Error('Invalid stored record')
-  return Run.parse(JSON.parse(value))
-}
-
 export class Store {
   readonly #db: DatabaseSync
   readonly version: number
   readonly journal: Journal
   readonly plans: PlanJournal
   constructor(
-    path: string,
+    private readonly path: string,
     private readonly clock: () => number = Date.now,
   ) {
     this.#db = new DatabaseSync(path)
@@ -54,25 +51,10 @@ export class Store {
   }
   project(scope: ProjectId): Projection {
     const project = ProjectId.parse(scope)
-    return transaction(this.#db, 'DEFERRED', () => this.#projection(project))
+    return transaction(this.#db, 'DEFERRED', () => projection(this.#db, project))
   }
-  #projection(project: ProjectId) {
-    const runs = this.#db
-      .prepare('SELECT body FROM runs WHERE project=? ORDER BY id DESC')
-      .all(project)
-    const events = this.#db
-      .prepare(
-        `SELECT sequence,project AS projectId,run AS runId,version,at,
-        kind,status,sha AS baseSha,actor,approval AS approvalId
-        FROM audit WHERE project=? ORDER BY sequence DESC`,
-      )
-      .all(project)
-    return Projection.parse({
-      source: 'synthetic-fixture',
-      projectId: project,
-      runs: runs.map((r) => decode(r.body)),
-      events,
-    })
+  backup() {
+    return temporaryBackup(this.#db, this.path)
   }
   #save(change: Change, previous: Run | null, at: number) {
     const { run, kind } = change
@@ -120,7 +102,7 @@ export class Store {
     return transaction(this.#db, 'IMMEDIATE', () => {
       const prior = this.get(projectId, runId)
       // Validate the issuance event, expiry and full history under the same write lock.
-      if (op === 'decision') this.#projection(projectId)
+      if (op === 'decision') projection(this.#db, projectId)
       const receipt = this.#db
         .prepare('SELECT hash,run FROM operations WHERE project=? AND key=?')
         .get(projectId, key)

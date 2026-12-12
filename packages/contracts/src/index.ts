@@ -171,3 +171,30 @@ export const Projection = z
   })
 export type Projection = z.infer<typeof Projection>
 export * from './plan.js'
+
+import { PlanStatus } from './plan.js'
+import { TaskEvent } from './slice.js'
+const receiptHash = z.string().regex(/^[0-9a-f]{64}$/)
+export const OperationReceipts = z.array(
+  z.strictObject({ project: ProjectId, key, run: runId, hash: receiptHash }),
+)
+export const TaskReceipts = z.array(
+  z.union([
+    z.strictObject({ key: z.null(), hash: z.null() }),
+    z.strictObject({ key: z.string().regex(/^[a-z0-9-]{3,64}$/), hash: receiptHash }),
+  ]),
+)
+export const BackupSummary = z.strictObject({
+  version: z.int().positive(),
+  fingerprint: receiptHash,
+  runs: z.array(z.strictObject({ project: ProjectId, run: runId, status: Status })),
+  task: z.enum(TaskEvent.options.map((option) => option.shape.status.value)).nullable(),
+  plan: z
+    .strictObject({
+      run: z.uuid(),
+      status: PlanStatus,
+      paused: z.boolean(),
+      turns: z.int().min(0).max(8),
+    })
+    .nullable(),
+})

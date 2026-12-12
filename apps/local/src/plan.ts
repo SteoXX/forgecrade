@@ -1,19 +1,38 @@
 import { randomUUID } from 'node:crypto'
-import { IntegrationDecision, Scenario, type PlanEvent, type Review } from '@forgecrade/contracts'
+import {
+  IntegrationDecision,
+  Scenario,
+  PlanControl,
+  PlanLimits,
+  type PlanEvent,
+  type Review,
+} from '@forgecrade/contracts'
 import {
   Conflict,
+  defaultLimits,
+  leaseMs,
+  limitReason,
   invoiceGraph,
+  leaseExpired,
   nextWave,
   requestIntegration,
   same,
   type Plan,
 } from '@forgecrade/domain'
-import type { InvoiceRepository } from '@forgecrade/runtime'
+import { localOwner, type InvoiceRepository } from '@forgecrade/runtime'
 import type { PlanJournal } from '@forgecrade/store'
 
 type Repository = Pick<
   InvoiceRepository,
-  'provision' | 'verify' | 'target' | 'prepare' | 'compute' | 'commit' | 'review' | 'integrate'
+  | 'assertIdle'
+  | 'provision'
+  | 'verify'
+  | 'target'
+  | 'prepare'
+  | 'compute'
+  | 'commit'
+  | 'review'
+  | 'integrate'
 >
 
 function required(plan: Plan | undefined) {
@@ -25,13 +44,35 @@ export class Planner {
   constructor(
     private readonly journal: PlanJournal,
     private readonly git: Repository,
+    private readonly owner = localOwner,
   ) {}
 
-  async run(input: unknown = 'standard'): Promise<Plan> {
+  control(raw: unknown) {
+    const command = PlanControl.parse(raw)
+    const result = this.journal.change((plan, now) => {
+      if (!plan || plan.seed.run !== command.run) throw new Conflict('Wrong run')
+      const prior = this.journal
+        .events()
+        .find((e) => e.kind === 'controlled' && e.command.key === command.key)
+      if (prior?.kind === 'controlled') {
+        if (!same(prior.command, command)) throw new Conflict('Key conflict')
+        return null
+      }
+      return { kind: 'controlled', at: now(), command }
+    })
+    return required(result.plan)
+  }
+
+  async run(input: unknown = 'standard', policy?: unknown): Promise<Plan> {
     const scenario = Scenario.parse(input)
+    const limits = PlanLimits.parse(policy === undefined ? defaultLimits : policy)
     const initial = this.journal.change((plan, now) => {
       if (plan) {
-        if (plan.seed.scenario !== scenario) throw new Conflict('Existing run')
+        if (
+          plan.seed.scenario !== scenario ||
+          (policy !== undefined && !same(plan.seed.limits, limits))
+        )
+          throw new Conflict('Existing run')
         return null
       }
       return {
@@ -41,49 +82,128 @@ export class Planner {
         run: randomUUID(),
         baseSha: this.git.provision(),
         scenario,
+        limits,
       }
     })
     let plan = required(initial.plan)
     if (plan.status === 'approved') return this.#settle()
-    if (plan.status === 'reserved') plan = this.#collect(initial.version)
-    while (plan.status === 'running') {
-      const claim = this.journal.change((current, now) => {
-        if (current?.status !== 'running') return null
+    if (plan.lease) {
+      // Expiry revokes write permission. Only confirmed process exit proves its threads stopped.
+      if (!this.owner.exited(plan.lease.pid)) return plan
+      plan = this.#stop(plan.lease.token, 'interrupted')
+    }
+    if (plan.status === 'reserved') plan = this.#collect()
+    while (plan.status === 'running' && !plan.paused) {
+      const claim = this.journal.change((current, now, version) => {
+        if (current?.status !== 'running' || current.paused) return null
         if (!this.#valid(current)) return { kind: 'invalidated', at: now() }
         const jobs = nextWave(current)
         const at = now()
+        const reason = limitReason(current, at, jobs.length)
+        if (reason) return { kind: 'limited', reason, at }
         return jobs.length
-          ? { kind: 'reserved', jobs, at }
+          ? { kind: 'reserved', jobs, at, lease: { token: version + 1, pid: this.owner.pid } }
           : { kind: 'requested', at, gate: requestIntegration(current, randomUUID(), at) }
       })
       const wave = required(claim.plan)
-      if (!claim.appended || wave.status !== 'reserved') return wave
-      // Only the process that appended this reservation may create or write worktrees.
-      // No lease takeover: an uncertain effect blocks this wave until proven complete.
-      try {
-        this.journal.change((_, __, version) => {
-          if (version !== claim.version) throw new Conflict('Lost reservation')
-          for (const job of wave.pending) this.git.prepare(job)
-          return null
-        })
-        const values = await Promise.allSettled(
-          wave.pending.map((job) => this.git.compute(wave, job)),
-        )
-        this.journal.change((current, now, version) => {
-          if (!current || version !== claim.version) return null
-          if (!this.#valid(current)) return { kind: 'invalidated', at: now() }
-          for (const [i, result] of values.entries()) {
-            const job = current.pending[i]
-            if (job && result.status === 'fulfilled') this.git.commit(current, job, result.value)
-          }
-          return null
-        })
-      } catch {
-        // A worker may already have committed. Inspect the worktrees without retrying.
-      }
-      plan = this.#collect(claim.version)
+      if (!claim.appended || !wave.lease) return wave
+      plan = await this.#execute(wave.lease.token)
     }
     return plan
+  }
+
+  #stop(token: number, fallback: 'uncertain' | 'interrupted') {
+    return required(
+      this.journal.change((plan, now) => {
+        if (plan?.lease?.token !== token) return null
+        this.git.assertIdle()
+        const at = now()
+        const reason =
+          plan.status === 'cancelling'
+            ? 'cancel'
+            : at >= plan.lease.expiresAt
+              ? 'expired'
+              : fallback
+        return { kind: 'stopped', token, at, reason }
+      }).plan,
+    )
+  }
+
+  async #execute(token: number) {
+    const controller = new AbortController()
+    const active = (plan: Plan | undefined, at: number): plan is Plan =>
+      plan?.status === 'reserved' &&
+      plan.lease?.token === token &&
+      at < plan.lease.expiresAt &&
+      !limitReason(plan, at) &&
+      !controller.signal.aborted
+    // The IMMEDIATE lock excludes concurrent controls. Recheck elapsed time after Git reads.
+    const guard = (plan: Plan, now: () => number) => () => {
+      if (!active(plan, now())) throw new Conflict('Lost worker lease')
+    }
+    const timer = setInterval(() => {
+      try {
+        this.journal.change((plan, now) => {
+          const at = now()
+          if (!active(plan, at) || !plan.lease) {
+            controller.abort()
+            return null
+          }
+          return plan.lease.expiresAt - at <= leaseMs / 2 ? { kind: 'heartbeat', at, token } : null
+        })
+      } catch {
+        controller.abort()
+      }
+    }, 50)
+    const workers: Promise<string>[] = []
+    try {
+      this.journal.change((plan, now) => {
+        if (!active(plan, now())) return null
+        for (const job of plan.pending) {
+          if (!active(plan, now())) return null
+          this.git.prepare(job, guard(plan, now))
+        }
+        for (const job of plan.pending) {
+          if (!active(plan, now())) break
+          workers.push(this.git.compute(plan, job, controller.signal, guard(plan, now)))
+        }
+        return null
+      })
+      const values = await Promise.allSettled(workers)
+      this.journal.change((plan, now) => {
+        if (!active(plan, now())) return null
+        if (!this.#valid(plan)) return this.#invalidate(plan, now())
+        for (const [i, result] of values.entries()) {
+          if (!active(plan, now())) break
+          const job = plan.pending[i]
+          if (job && result.status === 'fulfilled')
+            this.git.commit(plan, job, result.value, guard(plan, now))
+        }
+        return null
+      })
+    } catch {
+      controller.abort()
+      await Promise.allSettled(workers)
+    } finally {
+      clearInterval(timer)
+    }
+    const result = this.#collect(token)
+    if (result.lease?.token !== token) return result
+    const stopped = this.#stop(token, 'uncertain')
+    return stopped.status === 'reserved' ? this.#checkDuration() : stopped
+  }
+
+  #checkDuration() {
+    return required(
+      this.journal.change((plan, now) => {
+        if (plan?.status !== 'reserved' || plan.lease) return null
+        const at = now()
+        return limitReason(plan, at) ? { kind: 'limited', reason: 'duration', at } : null
+      }).plan,
+    )
+  }
+  #invalidate(plan: Plan, at: number): PlanEvent | null {
+    return leaseExpired(plan, at) ? null : { kind: 'invalidated', at }
   }
   #valid(plan: Plan) {
     try {
@@ -93,10 +213,11 @@ export class Planner {
       return false
     }
   }
-  #collect(expected: number) {
-    const snapshot = this.journal.change((plan, now, version) => {
-      if (!plan || version !== expected || plan.status !== 'reserved') return null
-      if (!this.#valid(plan)) return { kind: 'invalidated', at: now() }
+  #collect(token?: number) {
+    const snapshot = this.journal.change((plan, now) => {
+      if (plan?.status !== 'reserved' || plan.lease?.token !== token) return null
+      if (leaseExpired(plan, now())) return null
+      if (!this.#valid(plan)) return this.#invalidate(plan, now())
       const reviews: Review[] = []
       for (const job of plan.pending) {
         try {
@@ -105,21 +226,22 @@ export class Planner {
           // A missing result must not hide a conclusive veto from another worker.
         }
       }
+      const at = now()
+      if (leaseExpired(plan, at)) return null
       if (reviews.length !== plan.pending.length) {
-        return reviews.some((review) => !review.scope.pass)
-          ? { kind: 'invalidated', at: now() }
-          : null
+        return reviews.some((review) => !review.scope.pass) ? { kind: 'invalidated', at } : null
       }
-      return { kind: 'reviewed', reviews, at: now() }
+      return { kind: 'reviewed', reviews, at }
     })
-    return required(snapshot.plan)
+    const result = required(snapshot.plan)
+    return result.status === 'reserved' && !result.lease ? this.#checkDuration() : result
   }
 
   decide(raw: unknown) {
     const decision = IntegrationDecision.parse(raw)
     const result = this.journal.change((plan, now) => {
       if (plan?.decision && same(plan.decision, decision)) return null
-      if (plan?.status !== 'awaiting_approval' || !same(plan.gate, decision.gate))
+      if (plan?.status !== 'awaiting_approval' || plan.paused || !same(plan.gate, decision.gate))
         throw new Conflict('Stale decision')
       const valid = this.#valid(plan)
       const at = now()
@@ -133,6 +255,7 @@ export class Planner {
   #settle(ownerVersion?: number) {
     const snapshot = this.journal.change((plan, now, version): PlanEvent | null => {
       if (plan?.status !== 'approved') return null
+      this.git.assertIdle()
       const result = this.git.integrate(plan, now, version === ownerVersion)
       if (!result) return null
       const at = now()

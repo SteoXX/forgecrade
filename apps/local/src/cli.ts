@@ -2,12 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Decision } from '@forgecrade/contracts'
+import { Decision, PlanOutput, PlanAudit, PlanControl } from '@forgecrade/contracts'
+import { replayPlan } from '@forgecrade/domain'
 import { Planner } from './plan.js'
 import { TaskService } from './task.js'
 import { InvoiceRepository, FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
-import { createServer } from './server.js'
 import { FixtureService, project, seed } from './service.js'
 
 async function main() {
@@ -17,6 +17,10 @@ async function main() {
     ![
       'plan',
       'plan-decision',
+      'plan-control',
+      'plan-start',
+      'plan-audit',
+      'backup-check',
       'migrate',
       'seed',
       'inspect',
@@ -28,6 +32,9 @@ async function main() {
   ) {
     throw new Error('Unsupported command')
   }
+  // Read the full control request before contending for SQLite's writer lock.
+  const control =
+    command === 'plan-control' ? PlanControl.parse(JSON.parse(readFileSync(0, 'utf8'))) : undefined
   const temporary = command === 'preview' || command === 'preview-mobile'
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
@@ -40,15 +47,33 @@ async function main() {
   }
   let listening = false
   try {
-    if (command === 'plan' || command === 'plan-decision') {
+    if (command === 'backup-check') {
+      const backup = store.backup()
+      try {
+        console.log(JSON.stringify(backup.restore()))
+      } finally {
+        backup.dispose()
+      }
+      return
+    }
+    const print = (value: unknown) => console.log(JSON.stringify(PlanOutput.parse(value)))
+    if (command === 'plan-audit') {
+      const events = store.plans.events()
+      if (events.length) replayPlan(events)
+      console.log(JSON.stringify(PlanAudit.parse(events)))
+      return
+    }
+    if (command === 'plan' || command.startsWith('plan-')) {
       const root = join(directory, 'invoice')
       mkdirSync(root, { recursive: true, mode: 0o700 })
       const planner = new Planner(store.plans, new InvoiceRepository(root))
-      const plan =
-        command === 'plan'
-          ? await planner.run()
-          : planner.decide(JSON.parse(readFileSync(0, 'utf8')))
-      console.log(JSON.stringify(plan))
+      if (control) print(planner.control(control))
+      else if (command === 'plan') print(await planner.run())
+      else {
+        const input: unknown = JSON.parse(readFileSync(0, 'utf8'))
+        if (command === 'plan-start') print(await planner.run('standard', input))
+        else print(planner.decide(input))
+      }
       return
     }
     if (command === 'migrate') {
@@ -73,6 +98,7 @@ async function main() {
     const git = new ToyRepository(taskRoot)
     const task = new TaskService(store.journal, git, new ToyPeer(git))
     task.recover()
+    const { createServer } = await import('./server.js')
     const app = createServer((id) => store.project(id), project, port, task)
     app.addHook('onClose', async () => cleanup())
     await app.listen({ host: '127.0.0.1', port })
@@ -87,7 +113,26 @@ async function main() {
     if (!listening) cleanup()
   }
 }
-main().catch(() => {
+main().catch((error: unknown) => {
+  if (
+    process.argv[2] === 'plan-control' &&
+    error instanceof Error &&
+    'code' in error &&
+    error.code === 'ERR_SQLITE_ERROR' &&
+    'errcode' in error &&
+    typeof error.errcode === 'number' &&
+    (error.errcode & 255) === 5
+  ) {
+    console.error(
+      JSON.stringify({
+        code: 'SQLITE_BUSY',
+        message:
+          'Control not confirmed. Wait for the writer to finish and retry the identical request with the same UUID.',
+      }),
+    )
+    process.exitCode = 75
+    return
+  }
   console.error('Local operation rejected or unavailable. Check command, state and runtime.')
   process.exitCode = 1
 })

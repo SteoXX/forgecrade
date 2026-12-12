@@ -1,5 +1,9 @@
 # Forgecrade
 
+## Durabilità locale M4
+
+La [guida M4](docs/M4.md) descrive come sospendere, riprendere e annullare un piano sintetico, verificare i limiti e controllare il ripristino SQLite su copie temporanee. Include il banco Linux isolato per le prove di arresto e riavvio.
+
 ## Planner locale M3
 
 La [guida M3](docs/M3.md) mostra come eseguire il piano su quattro moduli sintetici, esaminare le revisioni e decidere sull’integrazione in un riferimento Git privato della fixture. La CLI usa worker thread Node e Git locale.

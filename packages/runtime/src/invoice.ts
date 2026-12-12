@@ -1,5 +1,15 @@
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
@@ -11,11 +21,13 @@ import {
   type Review,
 } from '@forgecrade/contracts'
 import { requestIntegration, same, type Plan } from '@forgecrade/domain'
+import { withFixtureLock } from './fixture-lock.js'
 import { directory, ensure, env, gitOptions, regular, ToyRepository } from './toy.js'
 
 const fixtureEnv = {
   ...env,
   GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_NO_LAZY_FETCH: '1',
   GIT_AUTHOR_NAME: 'Fixture',
   GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
   GIT_COMMITTER_NAME: 'Fixture',
@@ -23,22 +35,47 @@ const fixtureEnv = {
   GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
   GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
 }
-function git(cwd: string, args: string[], input?: string, allowed = [0]) {
+const gitBufferBytes = 65536
+const maxObjectBytes = 4096
+const snapshotFiles = ['README.md', 'net.txt', 'summary.txt', 'tax.txt', 'total.txt']
+function gitBytes(
+  cwd: string,
+  args: string[],
+  input?: string | Buffer,
+  allowed = [0],
+  lock?: number,
+) {
   const result = spawnSync('git', [...gitOptions, ...args], {
     cwd: directory(cwd),
     env: fixtureEnv,
     input,
-    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    encoding: 'utf8',
+    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe', lock ?? 'ignore'],
     timeout: 5000,
-    maxBuffer: 65536,
+    maxBuffer: gitBufferBytes,
   })
   ensure(!result.error && result.status !== null && allowed.includes(result.status))
-  return { code: result.status, out: result.stdout.trimEnd() }
+  return { code: result.status, out: result.stdout }
+}
+function git(cwd: string, args: string[], input?: string, allowed = [0], lock?: number) {
+  const { code, out } = gitBytes(cwd, args, input, allowed, lock)
+  return { code, out: out.toString('utf8').trimEnd() }
 }
 function oid(value: string) {
   ensure(/^[0-9a-f]{40}$/.test(value))
   return value
+}
+function objectId(type: string, body: Buffer | string) {
+  return createHash('sha1')
+    .update(type + ' ' + Buffer.byteLength(body) + '\0')
+    .update(body)
+    .digest('hex')
+}
+function objectHeader(row: string) {
+  const match = /^([0-9a-f]{40}) (commit|tree|blob) ([0-9]+)$/.exec(row)
+  if (!match) throw new Error('Invalid fixture object')
+  const size = Number(match[3])
+  ensure(size <= maxObjectBytes)
+  return { id: match[1], type: match[2], size }
 }
 function moduleFile(plan: Plan, task: ModuleId) {
   return (plan.seed.scenario === 'conflict' && task === 'summary' ? 'total' : task) + '.txt'
@@ -51,6 +88,8 @@ function name(job: Job) {
 const expected = { net: 100, tax: 22, total: 122, summary: 200 }
 
 class SymbolicDestination extends Error {}
+class ExpiredGate extends Error {}
+type RunGit = (args: string[], allowed?: number[]) => ReturnType<typeof git>
 
 export class InvoiceRepository {
   readonly toy: ToyRepository
@@ -61,7 +100,17 @@ export class InvoiceRepository {
     this.toy = new ToyRepository(root)
   }
   provision() {
-    const base = this.toy.provision()
+    // Publish only a complete seed. A crash can strand a private staging
+    // directory, never a partial repo at the canonical fixture location.
+    if (!existsSync(this.toy.repo)) {
+      const stage = mkdtempSync(join(this.root, '.seed-'))
+      const seed = new ToyRepository(stage, this.signal)
+      seed.assertReady(seed.provision())
+      ensure(!existsSync(this.toy.repo))
+      renameSync(seed.repo, this.toy.repo)
+      rmdirSync(stage)
+    }
+    const base = this.toy.original()
     this.toy.assertReady(base)
     ensure(!this.target())
     return base
@@ -85,23 +134,55 @@ export class InvoiceRepository {
     )
     return result.code === 1 ? undefined : oid(result.out)
   }
-  #merge(parents: string[], message: string) {
+  assertIdle() {
+    withFixtureLock(this.root, () => true, this.signal)
+  }
+  #write(cwd: string, args: string[], check?: () => void, input?: string, allowed = [0]) {
+    return withFixtureLock(
+      this.root,
+      (fd) => {
+        check?.()
+        return git(cwd, args, input, allowed, fd)
+      },
+      this.signal,
+    )
+  }
+  #merge(parents: string[], message: string, run: RunGit) {
     const [left, right] = parents
     if (!left || !right || parents.length !== 2) throw new Error('Invalid inputs')
-    const result = git(
-      this.toy.repo,
-      ['merge-tree', '--write-tree', oid(left), oid(right)],
-      undefined,
-      [0, 1],
-    )
+    const result = run(['merge-tree', '--write-tree', oid(left), oid(right)], [0, 1])
     if (result.code === 1) return null
-    return oid(this.#git('commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message))
+    return oid(run(['commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message]).out)
   }
-  #input(job: Job) {
+  #input(job: Job, check?: () => void) {
     if (job.parents.length === 1 && job.parents[0]) return oid(job.parents[0])
-    const sha = this.#merge(job.parents, 'Pinned dependencies')
+    const sha = this.#merge(job.parents, 'Pinned dependencies', (args, allowed) =>
+      this.#write(this.toy.repo, args, check, undefined, allowed),
+    )
     if (!sha) throw new Error('Incompatible dependencies')
     return sha
+  }
+  // Only total has two inputs. Their flat trees differ solely by adding
+  // net.txt and tax.txt. Verify their exact union without recreating Git objects.
+  #verifyInput(job: Job, input: string) {
+    const [left, right] = job.parents
+    if (!right) return ensure(left === input)
+    ensure(job.task === 'total' && job.attempt === 1 && !!left)
+    const entries = (sha: string) => this.#git('ls-tree', oid(sha)).split('\n')
+    const union = [...new Set(job.parents.flatMap(entries))].sort()
+    ensure(union.length === 3 && same(entries(input).sort(), union))
+    const tree = oid(this.#git('rev-parse', input + '^{tree}'))
+    const stamp = 'Fixture <fixture@example.invalid> 946684800 +0000'
+    const body = [
+      'tree ' + tree,
+      ...job.parents.map((sha) => 'parent ' + sha),
+      'author ' + stamp,
+      'committer ' + stamp,
+      '',
+      'Pinned dependencies',
+      '',
+    ].join('\n')
+    ensure(objectId('commit', body) === input)
   }
   #path(job: Job) {
     return join(this.root, name(job))
@@ -126,27 +207,43 @@ export class InvoiceRepository {
     )
     return oid(local('rev-parse', 'HEAD'))
   }
-  prepare(job: Job) {
+  prepare(job: Job, check?: () => void) {
     this.signal?.throwIfAborted()
     const path = this.#path(job)
-    const input = this.#input(job)
+    const input = this.#input(job, check)
     ensure(!existsSync(path))
-    this.#git('worktree', 'add', '-q', '--detach', path, input)
+    this.#write(this.toy.repo, ['worktree', 'add', '-q', '--detach', path, input], check)
     ensure(this.#head(job) === input && this.#clean(job))
   }
-  async compute(plan: Plan, job: Job) {
-    const path = this.#path(job)
+  async compute(plan: Plan, job: Job, interrupt?: AbortSignal, check?: () => void) {
+    const path = directory(this.#path(job))
+    const read = (id: 'net' | 'tax') => {
+      const file = join(path, id + '.txt')
+      const info = lstatSync(file)
+      ensure(info.isFile() && info.nlink === 1 && info.size <= 4)
+      const content = readFileSync(file, 'utf8')
+      ensure(/^\d{1,3}\n$/.test(content))
+      return Number(content)
+    }
+    const net = job.task === 'total' || job.task === 'summary' ? read('net') : 0
+    const tax = job.task === 'total' ? read('tax') : 0
     const defect =
       job.attempt === 1 ? 'initial' : plan.seed.scenario === 'exhausted' ? 'persistent' : 'none'
     this.signal?.throwIfAborted()
+    interrupt?.throwIfAborted()
+    check?.()
     const worker = new Worker(new URL('./invoice-worker.js', import.meta.url), {
-      env,
+      env: {},
+      resourceLimits: { maxOldGenerationSizeMb: 32, stackSizeMb: 2 },
       execArgv: [],
-      workerData: { path: directory(path), task: job.task, defect },
+      workerData: { net, tax, task: job.task, defect },
     })
     try {
       const timeout = AbortSignal.timeout(5000)
-      const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout
+      const signals = [timeout]
+      if (this.signal) signals.push(this.signal)
+      if (interrupt) signals.push(interrupt)
+      const signal = AbortSignal.any(signals)
       const [value] = await once(worker, 'message', { signal })
       if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 999)
         throw new Error('Invalid result')
@@ -155,24 +252,26 @@ export class InvoiceRepository {
       await worker.terminate()
     }
   }
-  commit(plan: Plan, job: Job, value: string) {
+  commit(plan: Plan, job: Job, value: string, check?: () => void) {
     this.signal?.throwIfAborted()
-    const input = this.#input(job)
-    ensure(this.#head(job) === input && this.#clean(job) && /^\d{1,3}\n$/.test(value))
+    const input = this.#head(job)
+    this.#verifyInput(job, input)
+    ensure(this.#clean(job) && /^\d{1,3}\n$/.test(value))
     const path = this.#path(job)
     const file = moduleFile(plan, job.task)
     const output = join(path, file)
     const previous = job.attempt === 2 ? this.#git('show', input + ':' + file) + '\n' : undefined
     if (previous !== undefined) regular(output, previous)
     const message = plan.seed.run + ' ' + name(job)
+    check?.()
     if (previous === value) {
       // A receipt distinguishes a completed no-op from a checkout awaiting its worker.
-      git(path, ['commit', '--allow-empty', '-qm', message])
+      this.#write(path, ['commit', '--allow-empty', '-qm', message], check)
       return
     }
     writeFileSync(output, value, { flag: job.attempt === 1 ? 'wx' : 'w', mode: 0o644 })
-    git(path, ['add', '--', file])
-    git(path, ['commit', '-qm', message])
+    this.#write(path, ['add', '--', file], check)
+    this.#write(path, ['commit', '-qm', message], check)
   }
   #scopeVote(job: Job, sha: string, file: string, changed: string, mode: string) {
     const allowed = changed === file + '\0' || (job.attempt === 2 && changed === '')
@@ -197,11 +296,9 @@ export class InvoiceRepository {
   // Authenticate the attempt before classifying a missing or misnamed output as a veto.
   review(plan: Plan, job: Job): Review {
     const sha = this.#head(job)
-    const input = this.#input(job)
-    ensure(
-      this.#git('show', '-s', '--format=%P', sha) === input &&
-        this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job),
-    )
+    const input = oid(this.#git('show', '-s', '--format=%P', sha))
+    this.#verifyInput(job, input)
+    ensure(this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job))
     const file = moduleFile(plan, job.task)
     const mode = this.#git('ls-tree', sha, '--', file).slice(0, 6)
     // A rename must expose both the deleted input and the new path. Keep names NUL-delimited.
@@ -227,7 +324,7 @@ export class InvoiceRepository {
       ensure(same(this.review(plan, { task, attempt, parents }), review))
     }
   }
-  #candidate(plan: Plan) {
+  #candidate(plan: Plan, run: RunGit) {
     const decision = plan.decision
     if (plan.status !== 'approved' || decision?.choice !== 'approve')
       throw new Error('Approval required')
@@ -238,21 +335,122 @@ export class InvoiceRepository {
     const result = this.#merge(
       tips.map((tip) => tip.sha),
       decision.gate.id,
+      run,
     )
     if (result) {
-      ensure(
-        this.#git('ls-tree', '-r', '--name-only', result) ===
-          'README.md\nnet.txt\nsummary.txt\ntax.txt\ntotal.txt',
-      )
+      ensure(run(['ls-tree', '-r', '--name-only', result]).out === snapshotFiles.join('\n'))
       for (const source of sources) {
-        this.#git('merge-base', '--is-ancestor', source.sha, result)
+        run(['merge-base', '--is-ancestor', source.sha, result])
         ensure(
-          this.#git('show', result + ':' + moduleFile(plan, source.task)) ===
+          run(['show', result + ':' + moduleFile(plan, source.task)]).out ===
             String(expected[source.task]),
         )
       }
     }
     return result
+  }
+  #localObjects() {
+    const objects = directory(join(this.toy.repo, '.git', 'objects'))
+    const info = directory(join(objects, 'info'))
+    ensure(!lstatSync(join(info, 'alternates'), { throwIfNoEntry: false }))
+  }
+  // The invoice has at most eight attempts, one dependency merge and one seed.
+  // Limit traversal and validate the uncompressed sizes before creating a pack.
+  #approvedObjects(plan: Plan) {
+    const gate = plan.decision?.gate
+    if (!gate) throw new Error('Approval required')
+    this.#localObjects()
+    this.signal?.throwIfAborted()
+    const ids = this.#git(
+      'rev-list',
+      '--objects',
+      '--no-object-names',
+      '--max-count=11',
+      ...gate.sources.map((source) => oid(source.sha)),
+      '--',
+    )
+      .split('\n')
+      .map(oid)
+    ensure(ids.length <= 32 && ids.includes(gate.baseSha))
+    ensure(plan.reviews.every((review) => ids.includes(review.sha)))
+    const input = ids.join('\n') + '\n'
+    this.signal?.throwIfAborted()
+    const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
+    ensure(rows.length === ids.length)
+    let bytes = 0
+    let commits = 0
+    for (const [index, row] of rows.entries()) {
+      const { id, type, size } = objectHeader(row)
+      ensure(id === ids[index])
+      bytes += size
+      if (type === 'commit') commits++
+    }
+    // No additional history beyond the seed, reviews and pinned dependency merge.
+    ensure(commits === plan.reviews.length + 2 && commits <= 10 && bytes <= gitBufferBytes)
+    return input
+  }
+
+  // Even an existing object can be freshened by Git during reconstruction.
+  // Transfer only the checked list, with no shared inodes or object lookup paths.
+  #reconstruct(plan: Plan) {
+    const input = this.#approvedObjects(plan)
+    this.signal?.throwIfAborted()
+    const pack = gitBytes(
+      this.toy.repo,
+      ['pack-objects', '--stdout', '--no-reuse-object', '--window=0', '--threads=1'],
+      input,
+    ).out
+    const scratch = mkdtempSync(join(this.root, '.reconcile-'))
+    try {
+      const run: RunGit = (args, allowed) => {
+        this.signal?.throwIfAborted()
+        return git(scratch, args, undefined, allowed)
+      }
+      run(['init', '--bare', '--template=', '--object-format=sha1', '-q'])
+      this.signal?.throwIfAborted()
+      gitBytes(
+        scratch,
+        ['index-pack', '--stdin', '--strict', '--threads=1', '--max-input-size=' + gitBufferBytes],
+        pack,
+      )
+      return this.#candidate(plan, run)
+    } finally {
+      rmSync(scratch, { recursive: true })
+    }
+  }
+  // Read the original commit, root tree and all five blobs without checkout
+  // filters. Verify each batch header again before hashing its raw bytes.
+  #readableSnapshot(sha: string) {
+    try {
+      this.#localObjects()
+      const specs = [oid(sha), sha + '^{tree}', ...snapshotFiles.map((file) => sha + ':' + file)]
+      const input = specs.join('\n') + '\n'
+      this.signal?.throwIfAborted()
+      const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
+      ensure(rows.length === specs.length)
+      const objects = rows.map((row, i) => {
+        const { id, type: actual, size } = objectHeader(row)
+        const type = i === 0 ? 'commit' : i === 1 ? 'tree' : 'blob'
+        ensure(actual === type)
+        ensure(i !== 0 || id === sha)
+        return { id, type, size, header: Buffer.from(row + '\n') }
+      })
+      this.signal?.throwIfAborted()
+      const { out } = gitBytes(this.toy.repo, ['cat-file', '--batch'], input)
+      let offset = 0
+      for (const { id, type, size, header } of objects) {
+        ensure(out.subarray(offset, offset + header.length).equals(header))
+        offset += header.length
+        ensure(objectId(type, out.subarray(offset, offset + size)) === id)
+        offset += size
+        ensure(out[offset] === 10)
+        offset++
+      }
+      return offset === out.length
+    } catch {
+      this.signal?.throwIfAborted()
+      return false
+    }
   }
   integrate(plan: Plan, now: () => number, owner: boolean) {
     const gate = plan.gate
@@ -274,30 +472,46 @@ export class InvoiceRepository {
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {
       if (owner) return 'invalidated'
-      return current === this.#candidate(plan) ? current : 'invalidated'
+      try {
+        if (current !== this.#reconstruct(plan)) return 'invalidated'
+      } catch (error) {
+        // A missing blob can also interrupt traversal of the approved sources.
+        if (!this.#readableSnapshot(current)) return null
+        throw error
+      }
+      return this.#readableSnapshot(current) && this.target() === current ? current : null
     }
     try {
       this.verify(plan)
     } catch {
       return 'invalidated'
     }
-    const sha = this.#candidate(plan)
-    if (!sha) return 'conflict'
-    if (!owner) return null
-    this.signal?.throwIfAborted()
-    if (now() >= gate.expiresAt) return 'invalidated'
-    git(
-      this.toy.repo,
-      ['update-ref', '--no-deref', '--stdin'],
-      'verify refs/heads/main ' +
-        oid(plan.seed.baseSha) +
-        '\ncreate ' +
-        destination +
-        ' ' +
-        oid(sha) +
-        '\n',
-    )
-    ensure(this.target() === sha)
-    return sha
+    if (!owner) return this.#reconstruct(plan) ? null : 'conflict'
+    const check = () => {
+      this.signal?.throwIfAborted()
+      if (now() >= gate.expiresAt) throw new ExpiredGate()
+    }
+    try {
+      const sha = this.#candidate(plan, (args, allowed) =>
+        this.#write(this.toy.repo, args, check, undefined, allowed),
+      )
+      if (!sha) return 'conflict'
+      this.#write(
+        this.toy.repo,
+        ['update-ref', '--no-deref', '--stdin'],
+        check,
+        'verify refs/heads/main ' +
+          oid(plan.seed.baseSha) +
+          '\ncreate ' +
+          destination +
+          ' ' +
+          oid(sha) +
+          '\n',
+      )
+      return this.#readableSnapshot(sha) && this.target() === sha ? sha : null
+    } catch (error) {
+      if (error instanceof ExpiredGate) return 'invalidated'
+      throw error
+    }
   }
 }
