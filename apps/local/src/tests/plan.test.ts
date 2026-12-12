@@ -285,19 +285,37 @@ test('lost confirmation after ref creation reconciles without writing twice', as
   assert.equal(calls, 1)
 })
 
-test('interruption before ref creation leaves an uncertain approval paused', async (t) => {
-  const f = fixture(t)
-  const decision = approve(await f.planner.run())
-  const integrate = f.git.integrate.bind(f.git)
-  f.git.integrate = () => {
-    throw new Error('Interrupted')
-  }
-  assert.throws(() => f.planner.decide(decision))
-  f.git.integrate = integrate
-  assert.equal((await f.open().planner.run()).status, 'approved')
-  assert.equal(f.planner.decide(decision).status, 'approved')
-  assert.equal(f.git.target(), undefined)
-})
+for (const [condition, expected] of [
+  ['intact', 'approved'],
+  ['drift', 'invalidated'],
+  ['conflict', 'conflict'],
+] as const) {
+  test('recovery without a reference after interruption: ' + condition, async (t) => {
+    const f = fixture(t)
+    const scenario = condition === 'conflict' ? 'conflict' : 'standard'
+    const decision = approve(await f.planner.run(scenario))
+    const integrate = f.git.integrate.bind(f.git)
+    let owners = 0
+    f.git.integrate = (plan, now, owner) => {
+      if (owner) {
+        owners++
+        throw new Error('Interrupted')
+      }
+      return integrate(plan, now, owner)
+    }
+    assert.throws(() => f.planner.decide(decision), /Interrupted/)
+    assert.equal(f.journal.events().at(-1)?.kind, 'decided')
+    assert.equal(f.git.target(), undefined)
+    if (condition === 'drift') writeFileSync(join(f.root, 'net-1', 'net.txt'), 'changed\n')
+    const recovered = await f.open().planner.run(scenario)
+    assert.equal(recovered.status, expected)
+    assert.deepEqual(f.planner.decide(decision), recovered)
+    assert.equal(owners, 1)
+    assert.equal(f.git.target(), undefined)
+    assert.equal(f.git.toy.original(), decision.gate.baseSha)
+    assert.equal(f.journal.events().filter((e) => e.kind === 'decided').length, 1)
+  })
+}
 
 test('rejection is final across connections and cannot be changed to approval', async (t) => {
   const f = fixture(t)
@@ -541,4 +559,66 @@ test('an incomplete wave cannot conceal a confirmed scope violation', async (t) 
   assert.equal(plan.gate, undefined)
   assert.equal(f.git.target(), undefined)
   assert.deepEqual(await f.open().planner.run(), plan)
+})
+
+test('renaming an input to the expected output vetoes the attempt before a fix or gate', async (t) => {
+  const f = fixture(t)
+  const commit = f.git.commit.bind(f.git)
+  f.git.commit = (plan, job, value) => {
+    commit(plan, job, value)
+    if (job.task !== 'summary') return
+    const tree = join(f.root, 'summary-1')
+    f.cmd('-C', tree, 'mv', '-f', 'net.txt', 'summary.txt')
+    f.cmd(
+      '-C',
+      tree,
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '--amend',
+      '--no-edit',
+      '-q',
+    )
+  }
+  const plan = await f.planner.run()
+  const vote = plan.reviews.find((r) => r.task === 'summary')
+  assert.ok(vote)
+  assert.equal(
+    f.cmd('diff', '--find-renames', '--name-status', vote.sha + '^', vote.sha),
+    'R100\tnet.txt\tsummary.txt',
+  )
+  assert.equal(vote.scope.pass, false)
+  assert.equal(plan.status, 'invalidated')
+  assert.equal(plan.gate, undefined)
+  assert.equal(f.git.target(), undefined)
+  assert.deepEqual(await f.open().planner.run(), plan)
+})
+
+test('recovery invalidates a symbolic destination even when it resolves to the approved SHA', async (t) => {
+  const f = fixture(t)
+  const decision = approve(await f.planner.run())
+  const integrate = f.git.integrate.bind(f.git)
+  f.git.integrate = (...args) => {
+    integrate(...args)
+    throw new Error('Lost result')
+  }
+  assert.throws(() => f.planner.decide(decision), /Lost result/)
+  f.git.integrate = integrate
+  const sha = f.git.target()
+  assert.ok(sha)
+  const alias = 'refs/forgecrade/private/other'
+  f.cmd('update-ref', alias, sha)
+  f.cmd('symbolic-ref', destination, alias)
+  const ref = join(f.git.toy.repo, '.git', destination)
+  const before = statSync(ref, { bigint: true })
+  const recovered = await f.open().planner.run()
+  assert.equal(recovered.status, 'invalidated')
+  assert.deepEqual(f.planner.decide(decision), recovered)
+  assert.equal(f.journal.events().at(-1)?.kind, 'invalidated')
+  assert.equal(f.cmd('symbolic-ref', '--no-recurse', destination), alias)
+  assert.equal(f.cmd('rev-parse', destination), sha)
+  const after = statSync(ref, { bigint: true })
+  assert.deepEqual([after.ino, after.ctimeNs], [before.ino, before.ctimeNs])
 })

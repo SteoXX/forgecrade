@@ -50,6 +50,8 @@ function name(job: Job) {
 // Independent acceptance values for the synthetic invoice.
 const expected = { net: 100, tax: 22, total: 122, summary: 200 }
 
+class SymbolicDestination extends Error {}
+
 export class InvoiceRepository {
   readonly toy: ToyRepository
   constructor(
@@ -68,7 +70,13 @@ export class InvoiceRepository {
     return git(this.toy.repo, args).out
   }
   target() {
-    ensure(git(this.toy.repo, ['symbolic-ref', '-q', destination], undefined, [0, 1]).code === 1)
+    const symbolic = git(
+      this.toy.repo,
+      ['symbolic-ref', '--no-recurse', '-q', destination],
+      undefined,
+      [0, 1],
+    )
+    if (symbolic.code === 0) throw new SymbolicDestination()
     const result = git(
       this.toy.repo,
       ['rev-parse', '--quiet', '--verify', destination],
@@ -167,7 +175,7 @@ export class InvoiceRepository {
     git(path, ['commit', '-qm', message])
   }
   #scopeVote(job: Job, sha: string, file: string, changed: string, mode: string) {
-    const allowed = changed === file || (job.attempt === 2 && changed === '')
+    const allowed = changed === file + '\0' || (job.attempt === 2 && changed === '')
     if (!allowed || mode !== '100644' || !this.#clean(job)) return { sha, pass: false }
     const content = this.#git('show', sha + ':' + file)
     if (!/^\d{1,3}$/.test(content)) return { sha, pass: false }
@@ -196,7 +204,17 @@ export class InvoiceRepository {
     )
     const file = moduleFile(plan, job.task)
     const mode = this.#git('ls-tree', sha, '--', file).slice(0, 6)
-    const changed = this.#git('diff', '--no-ext-diff', '--name-only', input, sha, '--')
+    // A rename must expose both the deleted input and the new path. Keep names NUL-delimited.
+    const changed = this.#git(
+      'diff',
+      '--no-ext-diff',
+      '--no-renames',
+      '--name-only',
+      '-z',
+      input,
+      sha,
+      '--',
+    )
     const scope = this.#scopeVote(job, sha, file, changed, mode)
     const arithmetic = this.#arithmeticVote(sha, file, job.task, mode)
     const review = { ...job, sha, scope, arithmetic }
@@ -246,7 +264,13 @@ export class InvoiceRepository {
       !same(requestIntegration(plan, gate.id, gate.expiresAt - approvalLifetimeMs), gate)
     )
       throw new Error('Approval required')
-    const current = this.target()
+    let current: string | undefined
+    try {
+      current = this.target()
+    } catch (error) {
+      if (error instanceof SymbolicDestination) return 'invalidated'
+      throw error
+    }
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {
       if (owner) return 'invalidated'
