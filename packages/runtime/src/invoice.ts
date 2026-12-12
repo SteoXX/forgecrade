@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  renameSync,
+  rmdirSync,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
@@ -63,7 +71,17 @@ export class InvoiceRepository {
     this.toy = new ToyRepository(root)
   }
   provision() {
-    const base = this.toy.provision()
+    // Publish only a complete seed. A crash can strand a private staging
+    // directory, never a partial repo at the canonical fixture location.
+    if (!existsSync(this.toy.repo)) {
+      const stage = mkdtempSync(join(this.root, '.seed-'))
+      const seed = new ToyRepository(stage, this.signal)
+      seed.assertReady(seed.provision())
+      ensure(!existsSync(this.toy.repo))
+      renameSync(seed.repo, this.toy.repo)
+      rmdirSync(stage)
+    }
+    const base = this.toy.original()
     this.toy.assertReady(base)
     ensure(!this.target())
     return base
@@ -88,13 +106,17 @@ export class InvoiceRepository {
     return result.code === 1 ? undefined : oid(result.out)
   }
   assertIdle() {
-    withFixtureLock(this.root, () => true)
+    withFixtureLock(this.root, () => true, this.signal)
   }
   #write(cwd: string, args: string[], check?: () => void, input?: string, allowed = [0]) {
-    return withFixtureLock(this.root, (fd) => {
-      check?.()
-      return git(cwd, args, input, allowed, fd)
-    })
+    return withFixtureLock(
+      this.root,
+      (fd) => {
+        check?.()
+        return git(cwd, args, input, allowed, fd)
+      },
+      this.signal,
+    )
   }
   #merge(parents: string[], message: string, check?: () => void) {
     const [left, right] = parents

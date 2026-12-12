@@ -243,6 +243,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
         plan.status = event.decision.choice === 'approve' ? 'approved' : 'rejected'
         break
       case 'invalidated':
+        requirePlan(!leaseExpired(plan, at))
         requirePlan(['running', 'reserved', 'awaiting_approval', 'approved'].includes(plan.status))
         delete plan.lease
         plan.status = 'invalidated'

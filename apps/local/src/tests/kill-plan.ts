@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { InvoiceRepository } from '@forgecrade/runtime'
+import { InvoiceRepository, ToyRepository } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { Planner } from '../plan.js'
 
@@ -10,6 +10,13 @@ const git = new InvoiceRepository(root)
 function stop(): never {
   process.kill(process.pid, 'SIGKILL')
   throw new Error('Expected process exit')
+}
+if (point === 'seed') {
+  const provision = ToyRepository.prototype.provision
+  ToyRepository.prototype.provision = function () {
+    provision.call(this)
+    return stop()
+  }
 }
 if (point === 'before') git.prepare = stop
 const change = store.plans.change.bind(store.plans)

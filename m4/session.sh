@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 test "$PWD" = /fixture
-test -z "$(ip -o link show up)"
+links=$(ip -o link show up)
+test -z "$links"
 test ! -e /home
 test ! -w /fixture
 test -w /fixture/.forgecrade

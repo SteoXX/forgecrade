@@ -2,7 +2,7 @@ import { z } from './shared.js'
 
 const sha = z.string().regex(/^[0-9a-f]{40}$/)
 const time = z.int().nonnegative().max(8_640_000_000_000_000)
-const moduleId = z.enum(['net', 'tax', 'total', 'summary'])
+export const moduleId = z.enum(['net', 'tax', 'total', 'summary'])
 export type ModuleId = z.infer<typeof moduleId>
 export const Graph = z.strictObject({
   limit: z.int().min(1).max(2),

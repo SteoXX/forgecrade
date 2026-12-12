@@ -59,7 +59,7 @@ function setup(t: TestContext, realTime = false) {
   }
 }
 
-for (const point of ['before', 'computing', 'partial', 'complete', 'reviewed']) {
+for (const point of ['seed', 'before', 'computing', 'partial', 'complete', 'reviewed']) {
   const recoverable = point === 'complete' || point === 'reviewed'
   const written = recoverable || point === 'partial'
   test('SIGKILL and restart at checkpoint ' + point, async (t) => {
@@ -74,6 +74,12 @@ for (const point of ['before', 'computing', 'partial', 'complete', 'reviewed']) 
       },
     )
     assert.equal(child.signal, 'SIGKILL')
+    if (point === 'seed') {
+      assert.deepEqual(f.store.plans.events(), [])
+      assert.equal(existsSync(f.git.toy.repo), false)
+      assert.equal((await f.open().planner.run()).status, 'awaiting_approval')
+      return
+    }
     assert.equal(f.state().status, point === 'reviewed' ? 'running' : 'reserved')
     if (point !== 'reviewed') assert.equal(f.state().lease?.pid, child.pid)
     assert.ok(!JSON.stringify(PlanAudit.parse(f.store.plans.events())).includes('"pid"'))
@@ -348,4 +354,31 @@ test('an unfinished M3 plan does not inherit a retroactive deadline', async (t) 
   }))
   f.advance(defaultLimits.durationMs + 1)
   assert.equal((await f.planner.run()).status, 'awaiting_approval')
+})
+
+test('an expired owner cannot invalidate a reservation after a delayed verification', async (t) => {
+  const f = setup(t)
+  const verify = f.git.verify.bind(f.git)
+  f.git.verify = (plan) => {
+    if (plan.lease) {
+      f.advance(leaseMs)
+      throw new Error('Unconfirmed')
+    }
+    verify(plan)
+  }
+  const plan = await f.planner.run()
+  assert.equal(plan.hold, 'expired')
+  const history = f.store.plans.events().slice(0, 2)
+  assert.throws(
+    () => replayPlan([...history, { kind: 'invalidated', at: 1000 + leaseMs }]),
+    Conflict,
+  )
+})
+
+test('interruption before acquiring a Git lock prevents the callback', (t) => {
+  const f = setup(t)
+  const signal = AbortSignal.abort()
+  assert.throws(() => withFixtureLock(f.root, () => assert.fail('unexpected callback'), signal), {
+    name: 'AbortError',
+  })
 })

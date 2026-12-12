@@ -172,7 +172,7 @@ export class Planner {
       const values = await Promise.allSettled(workers)
       this.journal.change((plan, now) => {
         if (!active(plan, now())) return null
-        if (!this.#valid(plan)) return { kind: 'invalidated', at: now() }
+        if (!this.#valid(plan)) return this.#invalidate(plan, now())
         for (const [i, result] of values.entries()) {
           if (!active(plan, now())) break
           const job = plan.pending[i]
@@ -202,6 +202,9 @@ export class Planner {
       }).plan,
     )
   }
+  #invalidate(plan: Plan, at: number): PlanEvent | null {
+    return leaseExpired(plan, at) ? null : { kind: 'invalidated', at }
+  }
   #valid(plan: Plan) {
     try {
       this.git.verify(plan)
@@ -214,7 +217,7 @@ export class Planner {
     const snapshot = this.journal.change((plan, now) => {
       if (plan?.status !== 'reserved' || plan.lease?.token !== token) return null
       if (leaseExpired(plan, now())) return null
-      if (!this.#valid(plan)) return { kind: 'invalidated', at: now() }
+      if (!this.#valid(plan)) return this.#invalidate(plan, now())
       const reviews: Review[] = []
       for (const job of plan.pending) {
         try {
@@ -226,9 +229,7 @@ export class Planner {
       const at = now()
       if (leaseExpired(plan, at)) return null
       if (reviews.length !== plan.pending.length) {
-        return reviews.some((review) => !review.scope.pass)
-          ? { kind: 'invalidated', at: now() }
-          : null
+        return reviews.some((review) => !review.scope.pass) ? { kind: 'invalidated', at } : null
       }
       return { kind: 'reviewed', reviews, at }
     })
