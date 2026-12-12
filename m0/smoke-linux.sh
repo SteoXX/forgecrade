@@ -2,11 +2,11 @@
 set -eu
 
 case "${2:-}" in
-  ''|--labs|--extended|--contract) ;;
-  *) echo 'Expected --labs, --extended or --contract' >&2; exit 2 ;;
+  ''|--labs|--extended|--contract|--task) ;;
+  *) echo 'Expected --labs, --extended, --contract or --task' >&2; exit 2 ;;
 esac
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo 'Usage: sh m0/smoke-linux.sh /absolute/path/to/t3-0.1.16-linux-x64.tar.gz [--labs|--extended|--contract]' >&2
+  echo 'Usage: sh m0/smoke-linux.sh /absolute/path/to/t3-0.1.16-linux-x64.tar.gz [--labs|--extended|--contract|--task]' >&2
   exit 2
 fi
 # Only these system directories are mounted in the sandbox. Check the same tools
@@ -22,7 +22,7 @@ if [ -n "${2:-}" ]; then
   command -v jq >/dev/null || { echo "Missing jq in $PATH" >&2; exit 1; }
 fi
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
-  if (major < 22 || (major === 22 && minor < 12)) throw Error("Node >=22.12 required")'
+  if (major < 22 || (major === 22 && minor < 13)) throw Error("Node >=22.13 required")'
 ip -V >/dev/null
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "${2:-}" = '--contract' ]; then
@@ -41,6 +41,17 @@ tar -xzf "$tmp/release.tar.gz" -C "$tmp/runtime" --strip-components=1 --no-same-
 cp "$root/m0/smoke-session.sh" "$root/m0/smoke-extended.sh" "$root/m0/fixture-workflow.ts" "$tmp/scripts/"
 chmod +x "$tmp/scripts/fixture-codex.mjs"
 ln -s /m0/fixture-codex.mjs "$tmp/fixture/bin/codex"
+if [ "${2:-}" = '--task' ]; then
+  modules="$tmp/scripts/node_modules"
+  mkdir -p "$modules/@forgecrade"
+  for name in contracts domain store runtime; do
+    mkdir "$modules/@forgecrade/$name"
+    cp -R "$root/packages/$name/dist" "$root/packages/$name/package.json" "$modules/@forgecrade/$name/"
+  done
+  cp -RL "$root/apps/local/node_modules/zod" "$modules/zod"
+  cp "$root/apps/local/dist/smoke-task.js" "$root/apps/local/dist/task.js" "$tmp/scripts/"
+  printf '%s\n' '{"type":"module"}' >"$tmp/scripts/package.json"
+fi
 timeout 100 unshare --user --map-root-user --net sh -c '
   set -eu
   ip link set lo up

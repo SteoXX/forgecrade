@@ -1,6 +1,6 @@
 # Forgecrade
 
-## Console locale M1
+## Task locale M2 e console M1
 
 La [guida M1](docs/M1.md) descrive il workspace pnpm, le decisioni locali e le prove di recupero. Con Node.js 22.22.1 e pnpm 11.25.0 esegui
 
@@ -9,7 +9,9 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm run local
 ```
 
-Apri [http://127.0.0.1:4317/workspace](http://127.0.0.1:4317/workspace) per leggere lo stato e gli eventi della fixture sintetica persistiti in SQLite. L'API è in sola lettura. Il servizio non avvia agenti reali. Con `pnpm check` esegui lint, formattazione, build e test.
+Apri [Task locale](http://127.0.0.1:4317/task) per registrare il progetto sintetico, eseguire un task in un worktree Git e decidere sul diff verificato. Il browser usa un peer simulato. La [guida M2](docs/M2.md) descrive anche la prova separata con T3 reale in isolamento.
+
+Apri [http://127.0.0.1:4317/workspace](http://127.0.0.1:4317/workspace) per leggere lo stato e gli eventi della fixture sintetica persistiti in SQLite. L'API M1 è in sola lettura. Il servizio non avvia agenti reali. Con `pnpm check` esegui lint, formattazione, build e test.
 
 ## Demo M0
 
@@ -39,7 +41,7 @@ pnpm test
 pnpm screenshots
 ```
 
-`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173 e 4174. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
+`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173, 4174 e 4175. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
 
 Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). L’adapter e il provider sintetico sono in [m0/](m0/). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
 

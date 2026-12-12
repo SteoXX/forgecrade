@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Decision } from '@forgecrade/contracts'
-import { FixturePeer } from '@forgecrade/runtime'
+import { TaskService } from './task.js'
+import { FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { createServer } from './server.js'
 import { FixtureService, project, seed } from './service.js'
@@ -12,11 +13,13 @@ async function main() {
   const command = process.argv[2]
   if (
     !command ||
-    !['migrate', 'seed', 'inspect', 'decision', 'serve', 'preview'].includes(command)
+    !['migrate', 'seed', 'inspect', 'decision', 'serve', 'preview', 'preview-mobile'].includes(
+      command,
+    )
   ) {
     throw new Error('Unsupported command')
   }
-  const temporary = command === 'preview'
+  const temporary = command === 'preview' || command === 'preview-mobile'
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
     : fileURLToPath(new URL('../../../.forgecrade/', import.meta.url))
@@ -44,8 +47,13 @@ async function main() {
       console.log(JSON.stringify(store.project(project)))
       return
     }
-    const port = temporary ? 4174 : 4317
-    const app = createServer((id) => store.project(id), project, port)
+    const port = command === 'preview-mobile' ? 4175 : temporary ? 4174 : 4317
+    const taskRoot = join(directory, 'toy')
+    mkdirSync(taskRoot, { recursive: true, mode: 0o700 })
+    const git = new ToyRepository(taskRoot)
+    const task = new TaskService(store.journal, git, new ToyPeer(git))
+    task.recover()
+    const app = createServer((id) => store.project(id), project, port, task)
     app.addHook('onClose', async () => cleanup())
     await app.listen({ host: '127.0.0.1', port })
     listening = true

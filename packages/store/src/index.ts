@@ -1,3 +1,5 @@
+import { Journal } from './journal.js'
+export { Journal, digest } from './journal.js'
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { Decision, ProjectId, Projection, Run, Start } from '@forgecrade/contracts'
@@ -20,6 +22,7 @@ function decode(value: unknown): Run {
 export class Store {
   readonly #db: DatabaseSync
   readonly version: number
+  readonly journal: Journal
   constructor(
     path: string,
     private readonly clock: () => number = Date.now,
@@ -31,6 +34,7 @@ export class Store {
       schemaVersion(this.#db)
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL')
       this.version = migrate(this.#db)
+      this.journal = new Journal(this.#db, clock)
     } catch (error) {
       this.#db.close()
       throw error
@@ -46,23 +50,24 @@ export class Store {
   }
   project(scope: ProjectId): Projection {
     const project = ProjectId.parse(scope)
-    return transaction(this.#db, 'DEFERRED', () => {
-      const runs = this.#db
-        .prepare('SELECT body FROM runs WHERE project=? ORDER BY id DESC')
-        .all(project)
-      const events = this.#db
-        .prepare(
-          `SELECT sequence,project AS projectId,run AS runId,version,at,
+    return transaction(this.#db, 'DEFERRED', () => this.#projection(project))
+  }
+  #projection(project: ProjectId) {
+    const runs = this.#db
+      .prepare('SELECT body FROM runs WHERE project=? ORDER BY id DESC')
+      .all(project)
+    const events = this.#db
+      .prepare(
+        `SELECT sequence,project AS projectId,run AS runId,version,at,
         kind,status,sha AS baseSha,actor,approval AS approvalId
         FROM audit WHERE project=? ORDER BY sequence DESC`,
-        )
-        .all(project)
-      return Projection.parse({
-        source: 'synthetic-fixture',
-        projectId: project,
-        runs: runs.map((r) => decode(r.body)),
-        events,
-      })
+      )
+      .all(project)
+    return Projection.parse({
+      source: 'synthetic-fixture',
+      projectId: project,
+      runs: runs.map((r) => decode(r.body)),
+      events,
     })
   }
   #save(change: Change, previous: Run | null, at: number) {
@@ -110,6 +115,8 @@ export class Store {
       .digest('hex')
     return transaction(this.#db, 'IMMEDIATE', () => {
       const prior = this.get(projectId, runId)
+      // Validate the issuance event, expiry and full history under the same write lock.
+      if (op === 'decision') this.#projection(projectId)
       const receipt = this.#db
         .prepare('SELECT hash,run FROM operations WHERE project=? AND key=?')
         .get(projectId, key)

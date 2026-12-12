@@ -82,6 +82,7 @@ for await (const line of lines) {
         const extendedTask = extendedMatch?.[1]
         if (
           !extendedTask &&
+          !/^\/fixture\/state\/worktrees\/repo\/factory-m2-task-[a-f0-9]+$/.test(cwd) &&
           !/^\/fixture\/state\/worktrees\/repo\/factory-m0-task-[a-f0-9]+$/.test(cwd)
         ) {
           throw new Error('Expected the canonical isolated fixture worktree')
@@ -180,7 +181,10 @@ for await (const line of lines) {
           })
         } else {
           appendFileSync('/fixture/provider-attempts.log', threadId + '\n')
-          writeFileSync(join(cwd, 'evidence.txt'), fixtureEvidence, {
+          const evidence = cwd.includes('/factory-m2-task-')
+            ? 'forgecrade · synthetic M2 fixture\n'
+            : fixtureEvidence
+          writeFileSync(join(cwd, 'evidence.txt'), evidence, {
             flag: 'wx',
           })
         }

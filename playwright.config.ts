@@ -22,6 +22,12 @@ export default defineConfig({
       reuseExistingServer: false,
       gracefulShutdown: { signal: 'SIGTERM', timeout: 4000 },
     },
+    {
+      command: 'node apps/local/dist/cli.js preview-mobile',
+      url: 'http://127.0.0.1:4175/',
+      reuseExistingServer: false,
+      gracefulShutdown: { signal: 'SIGTERM', timeout: 4000 },
+    },
   ],
   projects: [
     { name: 'desktop', use: { viewport: { width: 1440, height: 900 } } },

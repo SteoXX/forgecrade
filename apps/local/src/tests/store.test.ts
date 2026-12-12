@@ -62,7 +62,7 @@ function choice(run: Run) {
 }
 test('real migrations repeat without dropping data, future schema refuses writes', (t) => {
   const f = fixture(t)
-  assert.equal(f.store.version, 2)
+  assert.equal(f.store.version, 3)
   const requested = f.store.request(input)
   f.reopen()
   assert.deepEqual(f.store.request({ ...input }), requested)
@@ -387,14 +387,17 @@ test('CLI capabilities require whole options, not similar names', (t) => {
   const profile = peer.probe()
   peer.probe = () => ({
     ...profile,
-    listHelp: '[--project=DIR] --json, -j',
-    showHelp: '  --json\n',
+    listHelp: 'FLAGS\n  --project string    Project id\n  --json    Print JSON',
+    showHelp: 'FLAGS\n  --json    Print JSON\n',
   })
   assert.doesNotThrow(() => new ThreadReader(peer))
   for (const delta of [
     { listHelp: '--project-dir --json' },
     { listHelp: '--project --jsonl' },
-    { showHelp: '--jsonl' },
+    { showHelp: 'FLAGS\n  --jsonl' },
+    { showHelp: 'DESCRIPTION\n  --json is unavailable' },
+    { listHelp: 'FLAGS\n  --project string    Use --json for output.' },
+    { listHelp: 'FLAGS\n  --json    Output\n             --project string' },
   ]) {
     peer.probe = () => ({ ...profile, ...delta })
     assert.throws(() => new ThreadReader(peer))
@@ -533,4 +536,22 @@ test('approval audit must match the pending request, actor, decision and termina
     assert.throws(() => Projection.parse({ ...final, events }))
   }
   assert.deepEqual(Projection.parse(final), final)
+})
+
+test('decision checks the stored deadline against the audit inside the write transaction', (t) => {
+  const f = fixture(t)
+  const run = f.open().start(input)
+  assert.ok(run.approval)
+  f.advance(run.approval.expiresAt)
+  const db = new DatabaseSync(f.path)
+  try {
+    db.exec(
+      "UPDATE runs SET body=json_set(body,'$.approval.expiresAt',json_extract(body,'$.approval.expiresAt')+1)",
+    )
+    assert.throws(() => f.store.decide(choice(run)))
+    assert.equal(db.prepare('SELECT count(*) AS n FROM audit').get()?.n, 3)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM operations').get()?.n, 1)
+  } finally {
+    db.close()
+  }
 })

@@ -9,10 +9,16 @@ export interface Reader {
   worktreeHead(path: string, run: Run): unknown
 }
 
-function supports(...options: string[]) {
+export function supports(...options: string[]) {
   return z.string().refine((help) => {
-    const tokens = new Set(help.split(/[\s,|[\]]+/).map((token) => token.split('=', 1)[0]))
-    return options.every((option) => tokens.has(option))
+    const declarations = new Set<string>()
+    let flags = false
+    for (const line of help.split(/\r?\n/)) {
+      if (/^\S/.test(line)) flags = line === 'FLAGS'
+      const name = flags && /^ {2}(--[a-z][a-z0-9-]*)(?=\s|$)/.exec(line)?.[1]
+      if (name) declarations.add(name)
+    }
+    return options.every((option) => declarations.has(option))
   })
 }
 const profile = z.object({

@@ -1,8 +1,6 @@
-import { z } from 'zod'
-
-// Keep browser validation compatible with the local gateway's script policy.
-z.config({ jitless: true })
-
+import { Binding, approvalLifetimeMs, z } from './shared.js'
+export { Binding, approvalLifetimeMs } from './shared.js'
+export * from './slice.js'
 // Two synthetic scopes for isolation tests. The HTTP gateway serves a single scope.
 export const fixtureProject = 'atlas-demo'
 export const fixtureRun = 'run-048'
@@ -38,16 +36,6 @@ export type Status = z.infer<typeof Status>
 export function canReconcile(status: Status) {
   return status === 'running' || status === 'paused'
 }
-export const approvalLifetimeMs = 15 * 60 * 1000
-export const Binding = z.strictObject({
-  threadId: z.string().regex(/^mcp:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/),
-  // T3 may embed a percent-encoded thread identifier in the run ID. Keep it opaque.
-  runtimeRunId: z
-    .string()
-    .max(128)
-    .regex(/^[A-Za-z0-9](?:[A-Za-z0-9._:-]|%[0-9a-fA-F]{2})*$/),
-})
-export type Binding = z.infer<typeof Binding>
 export const Run = z
   .strictObject({
     ...context,
