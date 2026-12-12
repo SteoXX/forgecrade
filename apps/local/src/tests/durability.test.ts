@@ -59,7 +59,7 @@ function setup(t: TestContext, realTime = false) {
   }
 }
 
-for (const point of ['seed', 'before', 'computing', 'partial', 'complete', 'reviewed']) {
+for (const point of ['seed', 'before', 'worker-result', 'partial', 'complete', 'reviewed']) {
   const recoverable = point === 'complete' || point === 'reviewed'
   const written = recoverable || point === 'partial'
   test('SIGKILL and restart at checkpoint ' + point, async (t) => {

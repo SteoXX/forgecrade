@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   renameSync,
   rmdirSync,
+  rmSync,
   existsSync,
   lstatSync,
   readFileSync,
@@ -61,6 +62,8 @@ function name(job: Job) {
 const expected = { net: 100, tax: 22, total: 122, summary: 200 }
 
 class SymbolicDestination extends Error {}
+class ExpiredGate extends Error {}
+type RunGit = (args: string[], allowed?: number[]) => ReturnType<typeof git>
 
 export class InvoiceRepository {
   readonly toy: ToyRepository
@@ -118,28 +121,18 @@ export class InvoiceRepository {
       this.signal,
     )
   }
-  #merge(parents: string[], message: string, check?: () => void) {
+  #merge(parents: string[], message: string, run: RunGit) {
     const [left, right] = parents
     if (!left || !right || parents.length !== 2) throw new Error('Invalid inputs')
-    const result = this.#write(
-      this.toy.repo,
-      ['merge-tree', '--write-tree', oid(left), oid(right)],
-      check,
-      undefined,
-      [0, 1],
-    )
+    const result = run(['merge-tree', '--write-tree', oid(left), oid(right)], [0, 1])
     if (result.code === 1) return null
-    return oid(
-      this.#write(
-        this.toy.repo,
-        ['commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message],
-        check,
-      ).out,
-    )
+    return oid(run(['commit-tree', oid(result.out), '-p', left, '-p', right, '-m', message]).out)
   }
   #input(job: Job, check?: () => void) {
     if (job.parents.length === 1 && job.parents[0]) return oid(job.parents[0])
-    const sha = this.#merge(job.parents, 'Pinned dependencies', check)
+    const sha = this.#merge(job.parents, 'Pinned dependencies', (args, allowed) =>
+      this.#write(this.toy.repo, args, check, undefined, allowed),
+    )
     if (!sha) throw new Error('Incompatible dependencies')
     return sha
   }
@@ -308,7 +301,7 @@ export class InvoiceRepository {
       ensure(same(this.review(plan, { task, attempt, parents }), review))
     }
   }
-  #candidate(plan: Plan) {
+  #candidate(plan: Plan, run: RunGit) {
     const decision = plan.decision
     if (plan.status !== 'approved' || decision?.choice !== 'approve')
       throw new Error('Approval required')
@@ -319,21 +312,43 @@ export class InvoiceRepository {
     const result = this.#merge(
       tips.map((tip) => tip.sha),
       decision.gate.id,
+      run,
     )
     if (result) {
       ensure(
-        this.#git('ls-tree', '-r', '--name-only', result) ===
+        run(['ls-tree', '-r', '--name-only', result]).out ===
           'README.md\nnet.txt\nsummary.txt\ntax.txt\ntotal.txt',
       )
       for (const source of sources) {
-        this.#git('merge-base', '--is-ancestor', source.sha, result)
+        run(['merge-base', '--is-ancestor', source.sha, result])
         ensure(
-          this.#git('show', result + ':' + moduleFile(plan, source.task)) ===
+          run(['show', result + ':' + moduleFile(plan, source.task)]).out ===
             String(expected[source.task]),
         )
       }
     }
     return result
+  }
+  // Git's merge-tree writes even when it reports a conflict. Recovery can read
+  // the source objects as alternates, but all candidate objects belong to scratch.
+  #reconstruct(plan: Plan) {
+    const objects = directory(join(this.toy.repo, '.git', 'objects'))
+    ensure(!/[\r\n]/.test(objects))
+    const scratch = mkdtempSync(join(this.root, '.reconcile-'))
+    try {
+      const run: RunGit = (args, allowed) => {
+        this.signal?.throwIfAborted()
+        return git(scratch, args, undefined, allowed)
+      }
+      run(['init', '--bare', '--template=', '--object-format=sha1', '-q'])
+      writeFileSync(join(scratch, 'objects/info/alternates'), objects + '\n', {
+        flag: 'wx',
+        mode: 0o600,
+      })
+      return this.#candidate(plan, run)
+    } finally {
+      rmSync(scratch, { recursive: true })
+    }
   }
   integrate(plan: Plan, now: () => number, owner: boolean) {
     const gate = plan.gate
@@ -355,31 +370,40 @@ export class InvoiceRepository {
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {
       if (owner) return 'invalidated'
-      return current === this.#candidate(plan) ? current : 'invalidated'
+      return current === this.#reconstruct(plan) ? current : 'invalidated'
     }
     try {
       this.verify(plan)
     } catch {
       return 'invalidated'
     }
-    const sha = this.#candidate(plan)
-    if (!sha) return 'conflict'
-    if (!owner) return null
-    this.signal?.throwIfAborted()
-    if (now() >= gate.expiresAt) return 'invalidated'
-    this.#write(
-      this.toy.repo,
-      ['update-ref', '--no-deref', '--stdin'],
-      () => ensure(now() < gate.expiresAt),
-      'verify refs/heads/main ' +
-        oid(plan.seed.baseSha) +
-        '\ncreate ' +
-        destination +
-        ' ' +
-        oid(sha) +
-        '\n',
-    )
-    ensure(this.target() === sha)
-    return sha
+    if (!owner) return this.#reconstruct(plan) ? null : 'conflict'
+    const check = () => {
+      this.signal?.throwIfAborted()
+      if (now() >= gate.expiresAt) throw new ExpiredGate()
+    }
+    try {
+      const sha = this.#candidate(plan, (args, allowed) =>
+        this.#write(this.toy.repo, args, check, undefined, allowed),
+      )
+      if (!sha) return 'conflict'
+      this.#write(
+        this.toy.repo,
+        ['update-ref', '--no-deref', '--stdin'],
+        check,
+        'verify refs/heads/main ' +
+          oid(plan.seed.baseSha) +
+          '\ncreate ' +
+          destination +
+          ' ' +
+          oid(sha) +
+          '\n',
+      )
+      ensure(this.target() === sha)
+      return sha
+    } catch (error) {
+      if (error instanceof ExpiredGate) return 'invalidated'
+      throw error
+    }
   }
 }

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Decision, PlanOutput, PlanAudit } from '@forgecrade/contracts'
+import { Decision, PlanOutput, PlanAudit, PlanControl } from '@forgecrade/contracts'
 import { replayPlan } from '@forgecrade/domain'
 import { Planner } from './plan.js'
 import { TaskService } from './task.js'
@@ -32,6 +32,9 @@ async function main() {
   ) {
     throw new Error('Unsupported command')
   }
+  // Read the full control request before contending for SQLite's writer lock.
+  const control =
+    command === 'plan-control' ? PlanControl.parse(JSON.parse(readFileSync(0, 'utf8'))) : undefined
   const temporary = command === 'preview' || command === 'preview-mobile'
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
@@ -64,11 +67,11 @@ async function main() {
       const root = join(directory, 'invoice')
       mkdirSync(root, { recursive: true, mode: 0o700 })
       const planner = new Planner(store.plans, new InvoiceRepository(root))
-      if (command === 'plan') print(await planner.run())
+      if (control) print(planner.control(control))
+      else if (command === 'plan') print(await planner.run())
       else {
         const input: unknown = JSON.parse(readFileSync(0, 'utf8'))
         if (command === 'plan-start') print(await planner.run('standard', input))
-        else if (command === 'plan-control') print(planner.control(input))
         else print(planner.decide(input))
       }
       return
@@ -110,7 +113,26 @@ async function main() {
     if (!listening) cleanup()
   }
 }
-main().catch(() => {
+main().catch((error: unknown) => {
+  if (
+    process.argv[2] === 'plan-control' &&
+    error instanceof Error &&
+    'code' in error &&
+    error.code === 'ERR_SQLITE_ERROR' &&
+    'errcode' in error &&
+    typeof error.errcode === 'number' &&
+    (error.errcode & 255) === 5
+  ) {
+    console.error(
+      JSON.stringify({
+        code: 'SQLITE_BUSY',
+        message:
+          'Control not confirmed. Wait for the writer to finish and retry the identical request with the same UUID.',
+      }),
+    )
+    process.exitCode = 75
+    return
+  }
   console.error('Local operation rejected or unavailable. Check command, state and runtime.')
   process.exitCode = 1
 })
