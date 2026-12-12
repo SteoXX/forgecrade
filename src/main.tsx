@@ -11,7 +11,16 @@ function Prototype() {
   return (
     <Theme.Provider value={{ dark, toggle: () => setDark((x) => !x) }}>
       <div data-theme={dark ? 'dark' : 'light'} className="shell">
-        <a href="#main" className="skip">
+        <a
+          href="#main"
+          className="skip"
+          onClick={(event) => {
+            event.preventDefault()
+            const main = document.getElementById('main')
+            main?.focus({ preventScroll: true })
+            main?.scrollIntoView({ block: 'start' })
+          }}
+        >
           Vai al contenuto
         </a>
         <Suspense

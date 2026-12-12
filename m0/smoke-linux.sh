@@ -9,6 +9,21 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   echo 'Usage: sh m0/smoke-linux.sh /absolute/path/to/t3-0.1.16-linux-x64.tar.gz [--labs|--extended]' >&2
   exit 2
 fi
+# Only these system directories are mounted in the sandbox. Check the same tools
+# here so a host-only Node installation cannot mask a missing runtime.
+export PATH=/usr/bin:/usr/sbin
+for tool in node ip unshare bwrap git curl; do
+  command -v "$tool" >/dev/null || {
+    echo "Missing $tool in $PATH for the Linux fixture" >&2
+    exit 1
+  }
+done
+if [ -n "${2:-}" ]; then
+  command -v jq >/dev/null || { echo "Missing jq in $PATH" >&2; exit 1; }
+fi
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
+  if (major < 22 || (major === 22 && minor < 12)) throw Error("Node >=22.12 required")'
+ip -V >/dev/null
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -32,6 +47,6 @@ timeout 100 unshare --user --map-root-user --net sh -c '
     --ro-bind "$1/runtime" /runtime --bind "$1/fixture" /fixture \
     --ro-bind "$1/scripts" /m0 \
     --tmpfs /tmp --dev /dev --proc /proc --clearenv \
-    --setenv HOME /fixture --setenv PATH /fixture/bin:/usr/bin \
+    --setenv HOME /fixture --setenv PATH /fixture/bin:/usr/bin:/usr/sbin \
     --setenv XDG_RUNTIME_DIR /fixture/xdg --chdir /fixture /bin/sh /m0/smoke-session.sh "${2:-}"
 ' sh "$tmp" "${2:-}"

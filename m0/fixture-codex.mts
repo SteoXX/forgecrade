@@ -147,7 +147,7 @@ for await (const line of lines) {
         const { cwd, extendedTask } = scope
         const turn = newTurn()
         if (extendedTask === 'fault') {
-          writeFileSync(join(checkpointsDir, 'fault'), threadId + '\n', {
+          writeFileSync(join(checkpointsDir, 'fault'), cwd, {
             flag: 'wx',
           })
           throw new Error('M0 synthetic provider failure')

@@ -616,6 +616,10 @@ a.run-row:hover {
 .decision {
   padding: 24px;
 }
+.decision > :is(h2, button):focus {
+  outline: 3px solid var(--blue);
+  outline-offset: 3px;
+}
 .decision > svg.lucide {
   width: 36px;
   height: 36px;

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
   ChevronDown,
@@ -27,6 +27,16 @@ export default function RunDetail({
 }) {
   const [tab, setTab] = useState('Timeline')
   const [file, setFile] = useState('')
+  const action = useRef<HTMLButtonElement>(null)
+  const confirmation = useRef<HTMLHeadingElement>(null)
+  const previousStatus = useRef(run.status)
+  useLayoutEffect(() => {
+    if (previousStatus.current === run.status) return
+    previousStatus.current = run.status
+    const target = action.current ?? confirmation.current
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'center', behavior: 'instant' })
+  }, [run.status])
   const entries = timeline(run)
   const files = [
     { name: 'brief.md', content: run.task },
@@ -132,7 +142,7 @@ export default function RunDetail({
         </section>
         <aside className="panel decision">
           {run.status === 'done' ? <CircleCheck /> : <ShieldCheck />}
-          <h2>
+          <h2 ref={confirmation} tabIndex={-1}>
             {run.status === 'paused'
               ? 'Revisione sospesa'
               : run.status === 'review'
@@ -158,6 +168,7 @@ export default function RunDetail({
           </dl>
           {ready(run) && (
             <Button
+              ref={action}
               variant="accent"
               className="w-full"
               onClick={run.status === 'paused' ? resume : review}

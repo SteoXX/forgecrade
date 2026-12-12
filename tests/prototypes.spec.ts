@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type Locator, type Page } from '@playwright/test'
 import { AxeBuilder } from '@axe-core/playwright'
 import { mkdir } from 'node:fs/promises'
 
@@ -255,4 +255,82 @@ test('creazione da una coda vuota e titolo lungo', async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
     true,
   )
+})
+
+test('salta al contenuto senza perdere la route né aggiungere cronologia', async ({ page }) => {
+  await page.goto('/app#queue')
+  await ready(page)
+  const skip = page.getByRole('link', { name: 'Vai al contenuto' })
+  const main = page.getByRole('main')
+  await page.keyboard.press('Tab')
+  await expect(skip).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(main).toBeFocused()
+  await expect(page).toHaveURL(/#queue$/)
+  await page.keyboard.press('Tab')
+  await expect(button(page, 'Nuova run')).toBeFocused()
+  await page.getByRole('link', { name: /#048 Esportazione/ }).press('Enter')
+  await expect(page).toHaveURL(/#run-048$/)
+  await skip.press('Enter')
+  await expect(main).toBeFocused()
+  await expect(page).toHaveURL(/#run-048$/)
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.back')).toBeFocused()
+  await page.goBack()
+  await expect(page).toHaveURL(/#queue$/)
+  await expect(page.getByRole('heading', { name: 'Coda' })).toBeVisible()
+  await page.goForward()
+  await expect(page).toHaveURL(/#run-048$/)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Esportazione ordini in CSV' })).toBeVisible()
+  await page.goto('/')
+  await ready(page)
+  await skip.press('Enter')
+  await expect(main).toBeFocused()
+  await expect(page).toHaveURL(/\/$/)
+})
+
+test('focus visibile dopo ogni decisione anche con viewport bassa', async ({ page }) => {
+  async function expectVisibleFocus(target: Locator) {
+    await expect(target).toBeFocused()
+    await expect(target).toBeInViewport({ ratio: 1 })
+    await expect(target).toHaveCSS('outline-style', 'solid')
+  }
+  await page.setViewportSize({ width: page.viewportSize()?.width ?? 390, height: 380 })
+  await page.goto('/app#run-048')
+  const review = button(page, 'Esamina richiesta')
+  const resume = button(page, 'Riprendi revisione')
+  const confirmation = page.getByRole('heading', { name: 'Modifica approvata' })
+  await review.press('Enter')
+  await expect(button(page, 'Sospendi')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expectVisibleFocus(resume)
+  await page.keyboard.press('Enter')
+  await expectVisibleFocus(review)
+  await page.keyboard.press('Enter')
+  await expect(button(page, 'Sospendi')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(button(page, 'Approva nella demo')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expectVisibleFocus(confirmation)
+})
+
+test('run temporanea scaduta dopo reload con percorso di ritorno', async ({ page }) => {
+  await page.goto('/app')
+  await button(page, 'Nuova run').click()
+  await page.getByLabel('Titolo della commessa').fill('Commessa temporanea')
+  await button(page, 'Aggiungi alla coda').click()
+  await expect(page).toHaveURL(/#run-049$/)
+  await page.reload()
+  const missing = page.getByRole('heading', { name: 'Run demo non più disponibile' })
+  await expect(missing).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Nessuna run' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Torna a Pipeline' }).press('Enter')
+  await expect(page.getByRole('heading', { name: 'Pipeline' })).toBeVisible()
+  await page.goto('/app#queue')
+  await expect(page.getByRole('heading', { name: 'Coda' })).toBeVisible()
+  await page.goto('/app#run-999')
+  await expect(missing).toBeVisible()
+  await page.getByRole('link', { name: 'Torna a Coda' }).click()
+  await expect(page).toHaveURL(/#queue$/)
 })

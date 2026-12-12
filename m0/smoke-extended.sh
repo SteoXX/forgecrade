@@ -28,12 +28,16 @@ snapshot() {
   rows=$(t3 thread list --project "$fixture" --json)
   thread_id=$(printf '%s' "$rows" | jq -er --arg name "m0-$1" \
     '[.[] | select(.title == $name)] | select(length == 1) | .[0].threadId | select(test("^mcp:[a-f0-9-]{36}$"))')
-  t3 thread show "$thread_id" --json
+  t3 thread show "$thread_id" --json >"/fixture/$1-observed.json"
+  jq -e --arg id "$thread_id" --arg name "m0-$1" \
+    '.thread.threadId == $id and .thread.title == $name' "/fixture/$1-observed.json" >/dev/null
 }
 
 wait_for_thread() {
   for attempt in $(seq 1 32); do
-    if snapshot "$1" | jq -e --arg state "$2" '.thread.status == $state' >/dev/null; then
+    snapshot "$1"
+    observed=$(jq -er '.thread.status' "/fixture/$1-observed.json")
+    if [ "$observed" = "$2" ]; then
       return
     fi
     sleep 0.5
@@ -43,9 +47,19 @@ wait_for_thread() {
 }
 
 worktree() {
-  snapshot "$1" | jq -er --arg task "$1" \
-    'select(.thread.status == "completed" and .thread.runCount == 1 and .error == null)
-     | .thread.worktreePath | select(test("^/fixture/state/worktrees/ext-repo/factory-m0-" + $task + "-[a-f0-9]+$"))'
+  jq -er --arg task "$1" \
+    'select(.thread.status == "completed" and .thread.runCount == 1 and .error == null
+            and .thread.pendingRequestCount == 0)
+     | .thread.worktreePath | select(test("^/fixture/state/worktrees/ext-repo/factory-m0-" + $task + "-[a-f0-9]+$"))' \
+    "/fixture/$1-observed.json"
+}
+
+check_git() {
+  directory=$1
+  expected=$2
+  shift 2
+  actual=$(git -C "$directory" "$@")
+  test "$actual" = "$expected"
 }
 
 phase='starting first independent turn'
@@ -69,13 +83,15 @@ phase='checking second worktree snapshot'
 worktree_b=$(worktree parallel-b)
 phase='comparing worktrees and artifacts'
 test "$worktree_a" != "$worktree_b"
-test "$(git -C "$worktree_a" rev-parse HEAD)" = "$base"
-test "$(git -C "$worktree_b" rev-parse HEAD)" = "$base"
-test "$(git -C "$worktree_a" branch --show-current)" = 'factory/m0/parallel-a'
-test "$(git -C "$worktree_b" branch --show-current)" = 'factory/m0/parallel-b'
+check_git "$worktree_a" "$base" rev-parse HEAD
+check_git "$worktree_b" "$base" rev-parse HEAD
+check_git "$worktree_a" 'factory/m0/parallel-a' branch --show-current
+check_git "$worktree_b" 'factory/m0/parallel-b' branch --show-current
 test -s "$checkpoints/parallel-a"
 test -s "$checkpoints/parallel-b"
-test "$(cat "$checkpoints/parallel-a")" != "$(cat "$checkpoints/parallel-b")"
+peer_a=$(cat "$checkpoints/parallel-a")
+peer_b=$(cat "$checkpoints/parallel-b")
+test "$peer_a" != "$peer_b"
 cmp "$worktree_a/evidence.txt" "$worktree_b/evidence.txt"
 echo 'Two independent turns completed in distinct worktrees from the same base SHA'
 if test -s "$checkpoints/parallel-a.overlap" || test -s "$checkpoints/parallel-b.overlap"; then
@@ -91,15 +107,15 @@ git -C "$worktree_a" -c core.hooksPath=/dev/null -c user.email=fixture@example.i
   -c user.name=Fixture commit -qm 'Synthetic producer evidence'
 selected=$(git -C "$worktree_a" rev-parse HEAD)
 test "$selected" != "$base"
-test "$(git -C "$worktree_a" rev-parse HEAD^)" = "$base"
+check_git "$worktree_a" "$base" rev-parse HEAD^
 printf '%s\n' "$selected" >/fixture/ext-selected-sha
 phase='starting dependent review'
 start review "$selected" >/fixture/review.json
 wait_for_thread review completed
 phase='checking read-only dependent review'
 review_tree=$(worktree review)
-test "$(git -C "$review_tree" rev-parse HEAD)" = "$selected"
-test "$(git -C "$review_tree" status --porcelain)" = ''
+check_git "$review_tree" "$selected" rev-parse HEAD
+check_git "$review_tree" '' status --porcelain
 test -s "$checkpoints/review"
 cmp "$worktree_a/evidence.txt" "$review_tree/evidence.txt"
 echo 'Dependent review verified the exact producer commit and its artifact'
@@ -107,9 +123,8 @@ echo 'Dependent review verified the exact producer commit and its artifact'
 phase='testing provider failure'
 start fault "$base" >/fixture/fault.json
 wait_for_thread fault failed
-snapshot fault | jq -e '.thread.runCount == 1 and .thread.status == "failed"' >/dev/null
-test -s "$checkpoints/fault"
-test "$(find /fixture/state/worktrees/ext-repo -path '*/factory-m0-fault-*/evidence.txt' | wc -l)" -eq 0
-test "$(git -C "$fixture" rev-parse HEAD)" = "$base"
-test "$(git -C "$fixture" status --porcelain)" = ''
-echo 'Synthetic provider failure persisted with one run and no artifact write'
+phase='checking the exact failed worktree and original repo'
+node /m0/check.mjs verify-fault "$base"
+check_git "$fixture" "$base" rev-parse HEAD
+check_git "$fixture" '' status --porcelain
+echo 'Synthetic provider failure persisted with one run, clean worktree at base SHA and no artifact'

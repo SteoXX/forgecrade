@@ -40,8 +40,11 @@ restart_server() {
 # Check the isolated process and network context before starting the server or a thread.
 test "$HOME" = '/fixture'
 test ! -e /home
-test "$(ip -o link show | wc -l)" -eq 1
-test -z "$(ip route show)"
+node --version
+links=$(ip -o link show)
+routes=$(ip route show)
+test "$(printf '%s\n' "$links" | wc -l)" -eq 1
+test -z "$routes"
 test ! -L /fixture/state && test ! -L /fixture/state/userdata
 test "$(command -v codex)" = '/fixture/bin/codex'
 
@@ -95,8 +98,8 @@ fi
 grep -q EEXIST /fixture/duplicate-result
 node /m0/check.mjs verify >/fixture/after-duplicate.json
 cmp /fixture/after.json /fixture/after-duplicate.json
-echo 'Restart verified: same project, thread, run, worktree, provider session and base SHA'
-echo 'Repeated launch blocked: one task, one provider turn, one exclusive write, original repo clean'
+echo 'Restart verified: same T3 project, thread, run, worktree and base SHA, no pending requests'
+echo 'Repeated launch blocked: one task, one observed peer turn, one exclusive write, original repo clean'
 
 if [ "${1:-}" != '--labs' ]; then exit 0; fi
 

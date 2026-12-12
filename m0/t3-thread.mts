@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 
 const repo = '/fixture/repo'
 const intentFile = '/fixture/intent.json'
@@ -129,10 +130,23 @@ export function snapshotFixture() {
   }
 }
 
-export function verifyFixture(state: ReturnType<typeof snapshotFixture>) {
+export function requireCompleted(
+  state: Pick<
+    ReturnType<typeof snapshotFixture>,
+    'status' | 'runCount' | 'pendingRequestCount' | 'error'
+  >,
+) {
+  // A terminal label alone cannot authorize progress. Reconcile again without retrying the task.
+  if (state.pendingRequestCount !== 0) {
+    throw new Error('Pending or unknown request count. Leave paused without resending.')
+  }
   if (state.status !== 'completed' || state.runCount !== 1 || state.error !== null) {
     throw new Error('Expected one completed T3 run with no recorded error')
   }
+}
+
+export function verifyFixture(state: ReturnType<typeof snapshotFixture>) {
+  requireCompleted(state)
 
   const worktree = realpathSync(state.worktree)
   const worktreeCount = git(repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length
@@ -152,21 +166,59 @@ export function verifyFixture(state: ReturnType<typeof snapshotFixture>) {
   const artifact = lstatSync(worktree + '/evidence.txt', { bigint: true })
   if (!artifact.isFile()) throw new Error('Expected a regular fixture file')
   const invocations = readFileSync('/fixture/provider-attempts.log', 'utf8').trim().split('\n')
-  const providerSession = invocations[0]
+  // This is the peer's observation of turn/start, not a session ID returned by T3.
+  const peerTurnThreadId = invocations[0]
   if (
     invocations.length !== 1 ||
-    !providerSession ||
-    !/^[a-f0-9-]{36}$/.test(providerSession) ||
+    !peerTurnThreadId ||
+    !/^[a-f0-9-]{36}$/.test(peerTurnThreadId) ||
     readFileSync(`${worktree}/evidence.txt`, 'utf8') !== artifactText
   ) {
     throw new Error('Expected one provider turn and one isolated fixture write')
   }
   return {
     ...state,
-    providerSession,
+    peerTurnThreadId,
     attempts: invocations.length,
     artifactInode: artifact.ino.toString(),
     artifactModifiedNs: artifact.mtimeNs.toString(),
     worktreeCount,
+  }
+}
+
+export function verifyFailedWorktree(
+  snapshot: unknown,
+  peerCwd: string,
+  base: string,
+  root = '/fixture',
+  readGit = git,
+) {
+  const thread = object(object(snapshot).thread)
+  const path = field(thread, 'worktreePath')
+  if (
+    thread.title !== 'm0-fault' ||
+    thread.status !== 'failed' ||
+    thread.runCount !== 1 ||
+    thread.pendingRequestCount !== 0 ||
+    thread.branch !== 'factory/m0/fault' ||
+    dirname(path) !== join(root, 'state/worktrees/ext-repo') ||
+    !/^factory-m0-fault-[a-f0-9]+$/.test(basename(path)) ||
+    path !== peerCwd ||
+    realpathSync(path) !== path ||
+    !lstatSync(path).isDirectory()
+  ) {
+    throw new Error('Invalid failed thread or peer worktree')
+  }
+  // Each command must succeed. In particular, a failed status is never a clean tree.
+  if (
+    readGit(path, 'rev-parse', '--show-toplevel') !== path ||
+    readGit(path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !==
+      join(root, 'ext-repo/.git') ||
+    readGit(path, 'branch', '--show-current') !== thread.branch ||
+    readGit(path, 'rev-parse', 'HEAD') !== validateBase(base) ||
+    readGit(path, 'status', '--porcelain', '--untracked-files=all', '--ignored') !== '' ||
+    readdirSync(path).includes('evidence.txt')
+  ) {
+    throw new Error('Unexpected Git state or artifact in failed worktree')
   }
 }

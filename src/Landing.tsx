@@ -149,7 +149,7 @@ export default function Landing() {
           </Button>
         </div>
       </header>
-      <main id="main">
+      <main id="main" tabIndex={-1}>
         <section className="hero frame">
           <div className="hero-copy">
             <div className="eyebrow flex items-center gap-3">

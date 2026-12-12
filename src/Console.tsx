@@ -49,6 +49,11 @@ const repoNames = Object.keys(repos).filter((k): k is Repo => Object.hasOwn(repo
 type Scenario = 'sample' | 'empty' | 'error' | 'recovering'
 type Popup = 'scenarios' | 'review' | 'new' | 'search' | 'menu' | null
 
+function currentRoute() {
+  const hash = location.hash.slice(1)
+  return hash && hash !== 'main' ? hash : 'pipeline'
+}
+
 function RunList({
   runs,
   compact,
@@ -148,9 +153,7 @@ function RunList({
 
 function Console() {
   const [runs, setRuns] = useState(examples)
-  const [route, setRoute] = useState(
-    location.hash === '#main' ? 'pipeline' : location.hash.slice(1) || 'pipeline',
-  )
+  const [route, setRoute] = useState(currentRoute)
   const [scenario, setScenario] = useState<Scenario>('sample')
   const [compact, setCompact] = useState(false)
   const [collapsed, setCollapsed] = useState(false)
@@ -198,10 +201,8 @@ function Console() {
   }, [route])
   useEffect(() => {
     function navigate() {
-      const hash = location.hash.slice(1) || 'pipeline'
-      if (hash === 'main') return
       if (!current && Object.hasOwn(names, route)) setOrigin(route)
-      setRoute(hash)
+      setRoute(currentRoute())
       setPopup(null)
       setNotice('')
     }
@@ -241,7 +242,6 @@ function Console() {
           : 'Revisione ripresa.',
     )
     close(false)
-    requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }))
   }
   function simulate(value: Scenario) {
     if (value === 'sample') setRuns(examples)
@@ -401,6 +401,19 @@ function Console() {
               review={() => open('review')}
               resume={() => decide('review')}
             />
+          ) : route.startsWith('run-') ? (
+            <section className="panel blank">
+              <Inbox />
+              <h1>Run demo non più disponibile</h1>
+              <p>
+                La run non è presente nei dati attuali. Le nuove run si perdono al ricaricamento.
+              </p>
+              <Button asChild variant="outline">
+                <a href={'#' + origin}>
+                  <ArrowLeft /> Torna a {names[origin]}
+                </a>
+              </Button>
+            </section>
           ) : (
             <>
               <div className="page-title">
