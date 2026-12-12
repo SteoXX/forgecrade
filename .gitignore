@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.playwright-cli/
+playwright-report/
+test-results/
+.serena/
+.env
+.env.*
+docs/SPECIFICATION.md
+docs/evidence/
