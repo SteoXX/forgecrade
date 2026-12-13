@@ -6,13 +6,13 @@ import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 
 const destination = 'refs/forgecrade/private/invoice'
-const scenarios = ['lost', 'unknown', 'mutated'] as const
+const scenarios = ['lost', 'unknown', 'mutated', 'late', 'preflight'] as const
 
 for (const [index, scenario] of scenarios.entries()) {
   test('Invoice T3 da Dashboard con peer controllato · ' + scenario, async ({ page }, info) => {
-    test.skip(info.project.name !== 'desktop')
+    test.skip(info.project.name !== 'desktop' && scenario !== 'preflight')
     const root = mkdtempSync(join(tmpdir(), 'forgecrade-t3-browser-'))
-    const port = 4191 + index
+    const port = 4191 + index + (info.project.name === 'desktop' ? 0 : 10)
     let child: ChildProcess | undefined
     const base = 'http://127.0.0.1:' + port
     async function start() {
@@ -39,8 +39,17 @@ for (const [index, scenario] of scenarios.entries()) {
       await start()
       await page.goto(base)
       await page.getByRole('link', { name: 'Beta locale' }).click()
-      await page.getByRole('button', { name: 'Avvia piano con Codex' }).click()
-      if (scenario !== 'mutated') {
+      const status = page.locator('.inspector [aria-live="polite"]').first()
+      await page.getByRole('button', { name: 'Avvia piano con Codex' }).press('Enter')
+      await expect(status).toBeFocused()
+      if (scenario === 'preflight') {
+        const reconcile = page.getByRole('button', { name: 'Riconcilia piano' })
+        await expect(reconcile).toBeVisible()
+        expect(readdirSync(join(root, 'effects'))).toHaveLength(0)
+        await reconcile.press('Enter')
+        await expect(status).toBeFocused()
+      }
+      if (scenario === 'unknown' || scenario === 'lost') {
         const effect = join(root, 'effects', 'controlled-tax-1.json')
         await expect.poll(() => existsSync(effect)).toBe(true)
         const receipts = join(root, 'invoice', 't3-receipts')
@@ -76,7 +85,7 @@ for (const [index, scenario] of scenarios.entries()) {
       const candidate = fields[fields.indexOf('SHA candidato testato e revisionato') + 1]
       expect(candidate).toMatch(/^[a-f0-9]{40}$/)
       await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
-      if (scenario === 'mutated') {
+      if (scenario === 'mutated' || scenario === 'late') {
         await expect(page.getByText('Integrazione invalidata.', { exact: false })).toBeVisible()
         expect(JSON.parse(readFileSync(join(root, 'mutation.json'), 'utf8'))).toBe(candidate)
         expect(

@@ -1,3 +1,4 @@
+import { createConnection } from 'node:net'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { constants } from 'node:fs'
 import {
@@ -9,7 +10,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -25,7 +25,6 @@ const interval = z.strictObject({
   startedAt: z.int().positive(),
   completedAt: z.int().positive(),
 })
-const port = 38241
 
 function file(path: string | undefined, executable = false) {
   if (!path || !isAbsolute(path)) throw new Error('Missing local runtime path')
@@ -55,16 +54,15 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
   file(wrapper, true)
   const home = join(directory, 't3-home')
   const runtime = join(directory, 't3-runtime')
-  const bin = join(home, 'bin')
-  for (const path of [bin, join(runtime, 'worktrees')])
+  for (const path of [home, join(runtime, 'worktrees')])
     mkdirSync(path, { mode: 0o700, recursive: true })
-  const shim = join(bin, 'codex')
-  if (!existsSync(shim)) symlinkSync(wrapper, shim)
-  if (realpathSync(shim) !== wrapper) throw new Error('Invalid Codex launcher')
-
+  const privateScript = file(join(dirname(wrapper), 't3-private.py'), true)
+  if (realpathSync(join(dirname(t3), 't3')) !== t3) throw new Error('Expected pinned T3 bundle')
   const socket = mkdtempSync(join(tmpdir(), 'forgecrade-egress-'))
+  for (const name of ['control', 'broker']) mkdirSync(join(socket, name), { mode: 0o700 })
+  const control = join(socket, 'control', 'cli.sock')
   const env = {
-    PATH: bin + ':/usr/bin:/bin',
+    PATH: '/usr/bin:/bin',
     HOME: home,
     LANG: 'C.UTF-8',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -89,49 +87,116 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
   async function start() {
     lifetime.throwIfAborted()
     const options = { env, cwd: home, timeout: 5000, signal: lifetime, maxBuffer: 64_000 }
-    const version = await exec(t3, ['--version'], options)
-    if (version.stdout.trim() !== 't3 v0.1.16') throw new Error('Unsupported T3 release')
     const childVersion = await exec(codex, ['--version'], options)
     if (childVersion.stdout.trim() !== 'codex-cli 0.177.1')
       throw new Error('Unsupported Codex release')
-    const probe = await fetch('http://127.0.0.1:' + port, {
-      signal: AbortSignal.timeout(600),
-    }).then(
-      () => true,
-      () => false,
-    )
-    if (probe) throw new Error('T3 loopback port is in use')
+    const repo = join(invoice, 'repo')
     proxy = launch(['proxy', join(socket, 'proxy.sock')], env, home)
     server = launch(
       [
         'serve',
-        t3,
-        'serve',
-        '--mode=desktop',
-        '--host=127.0.0.1',
-        '--port=' + port,
-        '--no-browser',
-        '--base-dir',
+        '/usr/bin/bwrap',
+        '--unshare-all',
+        '--die-with-parent',
+        '--new-session',
+        '--clearenv',
+        '--setenv',
+        'HOME',
+        home,
+        '--setenv',
+        'LANG',
+        'C.UTF-8',
+        '--setenv',
+        'PATH',
+        '/runtime:/usr/bin:/bin',
+        '--setenv',
+        'GIT_CONFIG_NOSYSTEM',
+        '1',
+        '--setenv',
+        'GIT_CONFIG_GLOBAL',
+        '/dev/null',
+        '--setenv',
+        'GIT_TERMINAL_PROMPT',
+        '0',
+        '--setenv',
+        'FORGECRADE_T3_HOME',
         runtime,
+        '--ro-bind',
+        '/usr',
+        '/usr',
+        '--symlink',
+        'usr/bin',
+        '/bin',
+        '--symlink',
+        'usr/lib',
+        '/lib',
+        '--symlink',
+        'usr/lib64',
+        '/lib64',
+        '--dev',
+        '/dev',
+        '--proc',
+        '/proc',
+        '--tmpfs',
+        '/tmp',
+        '--ro-bind',
+        dirname(t3),
+        '/opt/t3',
+        '--ro-bind',
+        privateScript,
+        '/runtime/codex',
+        '--ro-bind',
+        privateScript,
+        '/runtime/private.py',
+        '--bind',
+        home,
+        home,
+        '--bind',
+        runtime,
+        runtime,
+        '--bind',
+        repo,
+        repo,
+        '--bind',
+        join(socket, 'control'),
+        '/control',
+        '--ro-bind',
+        join(socket, 'broker'),
+        '/broker',
+        '--chdir',
+        repo,
+        '/usr/bin/python3',
+        '/runtime/private.py',
       ],
       env,
       home,
     )
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 80; attempt++) {
       lifetime.throwIfAborted()
       if (!running(proxy) || !running(server)) break
-      if (existsSync(join(socket, 'proxy.sock'))) {
-        const response = await fetch('http://127.0.0.1:' + port, {
-          signal: AbortSignal.any([lifetime, AbortSignal.timeout(600)]),
-        }).catch(() => undefined)
-        if (response?.ok && running(server)) return
-      }
+      if (
+        existsSync(join(socket, 'proxy.sock')) &&
+        existsSync(join(socket, 'broker', 'codex.sock')) &&
+        existsSync(control)
+      )
+        return
       await setTimeout(200, undefined, { signal: lifetime })
     }
     throw new Error('Private T3 session unavailable')
   }
   async function ready() {
-    startup ??= start()
+    startup ??= start().catch((error) => {
+      server?.kill()
+      proxy?.kill()
+      for (const path of [
+        control,
+        join(socket, 'broker', 'codex.sock'),
+        join(socket, 'proxy.sock'),
+      ])
+        rmSync(path, { force: true })
+      startup = undefined
+      throw error
+    })
     await startup
   }
 
@@ -147,14 +212,19 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
       if (!server || !running(server)) throw new Error('Private T3 session ended')
       const request = AbortSignal.any([lifetime, signal])
       request.throwIfAborted()
-      const { stdout } = await exec(t3, [...args, '--base-dir', runtime], {
-        env,
-        cwd: home,
-        signal: request,
-        timeout: 15_000,
-        maxBuffer: 256_000,
+      return new Promise<string>((resolve, reject) => {
+        const client = createConnection({ path: control, signal: request })
+        let output = ''
+        client.setEncoding('utf8')
+        client.setTimeout(15000, () => client.destroy(new Error('T3 timeout')))
+        client.on('connect', () => client.write(JSON.stringify(args) + '\n'))
+        client.on('data', (chunk) => {
+          output += chunk
+          if (output.length > 256000) client.destroy(new Error('Oversized T3 reply'))
+        })
+        client.on('error', reject)
+        client.on('end', () => (output ? resolve(output) : reject(new Error('T3 command failed'))))
       })
-      return stdout
     },
   } satisfies T3PlanPort
 }

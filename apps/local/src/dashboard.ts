@@ -1,4 +1,10 @@
-import { Dashboard, InvoiceChange, TaskView, type PlanEvent } from '@forgecrade/contracts'
+import {
+  Dashboard,
+  InvoiceChange,
+  TaskView,
+  type DashboardStart,
+  type PlanEvent,
+} from '@forgecrade/contracts'
 import { replayPlan } from '@forgecrade/domain'
 import type { InvoiceRepository, T3InvoiceRepository } from '@forgecrade/runtime'
 import type { PlanJournal } from '@forgecrade/store'
@@ -29,7 +35,7 @@ export function dashboard(
   const planner = new Planner(journal, git)
   let running: Promise<unknown> | undefined
   const live = 'reviewCandidate' in git
-  function start() {
+  function launch() {
     running ??= planner
       .run()
       .catch(() => undefined)
@@ -74,9 +80,11 @@ export function dashboard(
     }
   }
   return {
-    start,
+    start(command: DashboardStart) {
+      if (planner.accept(command)) launch()
+    },
     recover() {
-      if (live && journal.events().length) start()
+      if (live && journal.events().length) launch()
     },
     async wait() {
       await running

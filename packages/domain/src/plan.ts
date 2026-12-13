@@ -126,6 +126,10 @@ export function requestIntegration(plan: PlanState, id: string, at: number): Int
   })
 }
 
+export function needsReviewer(plan: PlanState) {
+  return plan.seed.runtime === 't3' && !plan.candidate && !nextWave(plan).length
+}
+
 export function limitReason(plan: PlanState, at: number, jobs = 0) {
   const limits = plan.seed.limits
   if (!limits) return undefined
@@ -161,13 +165,39 @@ export function replayPlan(events: PlanEvent[]): Plan {
     switch (event.kind) {
       case 'planned':
         throw new Conflict('Duplicate plan')
+      case 'dashboard-requested':
+        requirePlan(event.command.run === seed.run && !controls.has(event.command.key))
+        requirePlan(event.command.action === 'start' ? index === 1 : !!plan.hold)
+        controls.add(event.command.key)
+        break
+      case 'candidate-reserved':
+        requirePlan(
+          plan.status === 'running' &&
+            !plan.paused &&
+            needsReviewer(plan) &&
+            !limitReason(plan, at, 1) &&
+            event.lease.token === index + 1,
+        )
+        plan.turns++
+        delete plan.hold
+        plan.lease = { ...event.lease, expiresAt: at + leaseMs }
+        plan.status = 'reserved'
+        break
+      case 'unconfirmed':
+        requirePlan(seed.runtime === 't3' && plan.lease?.token === event.token)
+        delete plan.lease
+        plan.hold = 'unconfirmed'
+        break
       case 'controlled': {
         const { run, key, action } = event.command
         requirePlan(run === seed.run && !controls.has(key))
         controls.add(key)
         requirePlan(['running', 'reserved', 'awaiting_approval'].includes(plan.status))
         if (action === 'cancel') {
-          plan.status = plan.lease ? 'cancelling' : 'cancelled'
+          plan.status =
+            plan.lease || (seed.runtime === 't3' && plan.status === 'reserved')
+              ? 'cancelling'
+              : 'cancelled'
           plan.paused = false
         } else {
           requirePlan(plan.paused === (action === 'resume'))
@@ -197,13 +227,20 @@ export function replayPlan(events: PlanEvent[]): Plan {
         plan.lease = { ...event.lease, expiresAt: at + leaseMs }
         break
       case 'stopped':
-        requirePlan(plan.lease?.token === event.token)
+        requirePlan(
+          plan.lease?.token === event.token ||
+            (plan.status === 'cancelling' &&
+              !plan.lease &&
+              event.reason === 'cancel' &&
+              event.token === index + 1),
+        )
         if (event.reason === 'cancel') {
           requirePlan(plan.status === 'cancelling')
+          delete plan.hold
           plan.status = 'cancelled'
         } else {
           requirePlan(plan.status === 'reserved')
-          if (event.reason === 'expired') requirePlan(at >= plan.lease.expiresAt)
+          if (event.reason === 'expired') requirePlan(plan.lease && at >= plan.lease.expiresAt)
           plan.hold = event.reason
         }
         delete plan.lease
@@ -211,8 +248,11 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'limited':
         requirePlan(!plan.lease && (plan.status === 'running' || plan.status === 'reserved'))
         requirePlan(
-          limitReason(plan, at, plan.status === 'running' ? nextWave(plan).length : 0) ===
-            event.reason,
+          limitReason(
+            plan,
+            at,
+            plan.status === 'running' ? (needsReviewer(plan) ? 1 : nextWave(plan).length) : 0,
+          ) === event.reason,
         )
         plan.status = 'budget_exhausted'
         plan.limit = event.reason
@@ -251,6 +291,23 @@ export function replayPlan(events: PlanEvent[]): Plan {
             : 'running'
         break
       case 'candidate-reviewed':
+        // Historical journals predate the reviewer lease. Count that turn on replay too.
+        if (plan.status === 'running') {
+          requirePlan(
+            !seed.reviewerLease &&
+              !events.slice(0, index).some((e) => e.kind === 'candidate-reserved'),
+          )
+          plan.turns++
+        } else {
+          requirePlan(
+            plan.status === 'reserved' &&
+              plan.lease &&
+              !plan.pending.length &&
+              !leaseExpired(plan, at),
+          )
+          delete plan.lease
+          plan.status = 'running'
+        }
         requirePlan(
           seed.runtime === 't3' &&
             plan.status === 'running' &&

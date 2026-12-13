@@ -18,7 +18,7 @@
     "test:m0": "sh m0/smoke-linux.sh",
     "compile:node": "pnpm -r run compile",
     "lint": "biome lint --error-on-warnings src tests packages apps m0 *.ts",
-    "test:local": "node --test apps/local/dist/tests/*.test.js",
+    "test:local": "python3 scripts/test-t3-bridge.py && node --test apps/local/dist/tests/*.test.js",
     "benchmark": "pnpm compile:node && node apps/local/dist/benchmark.js",
     "migrate": "pnpm compile:node && node apps/local/dist/cli.js migrate",
     "fixture": "pnpm compile:node && node apps/local/dist/cli.js seed",

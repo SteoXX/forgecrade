@@ -120,8 +120,14 @@ export function createServer(
       }
       routes.get(betaPath, { schema }, async (request) => beta.read(request.signal))
       routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
-        if (DashboardStart.safeParse(request.body).success) {
-          beta.start()
+        const command = DashboardStart.safeParse(request.body)
+        if (command.success) {
+          try {
+            beta.start(command.data)
+          } catch (error) {
+            if (error instanceof Conflict) return reply.code(409).send({ code: 'conflict' })
+            throw error
+          }
           return reply.send(await beta.read(request.signal))
         }
         const decision = IntegrationDecision.safeParse(request.body)

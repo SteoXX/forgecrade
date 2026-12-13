@@ -16,7 +16,82 @@ import time
 
 ALLOWED_HOSTS = {b"chatgpt.com:443", b"auth.openai.com:443"}
 WORKTREE = re.compile(r"factory-[a-f0-9-]+")
-BRANCH = re.compile(r"factory/[a-f0-9-]{36}-(net-[12]|tax-[12]|total-[12]|review)")
+
+
+def record(value):
+    if not isinstance(value, dict):
+        raise ValueError("invalid protocol object")
+    return value
+
+
+def identifier(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("invalid protocol identifier")
+    return value
+
+
+def frame(line):
+    message = record(json.loads(line))
+    if "method" in message:
+        identifier(message["method"])
+    if "id" in message and type(message["id"]) not in (str, int):
+        raise ValueError("invalid request id")
+    return message
+
+
+def request_scope(message, threads):
+    # Consumed fields of 0.177.1 ThreadStart/ResumeParams and TurnStartParams.
+    params = record(message.get("params"))
+    method = message["method"]
+    if "id" not in message:
+        raise ValueError("missing request id")
+    thread = params.get("threadId")
+    if thread is not None or method != "thread/start":
+        identifier(thread)
+    if method == "turn/start":
+        inputs = params.get("input")
+        if not isinstance(inputs, list) or not inputs:
+            raise ValueError("invalid turn inputs")
+        for item in inputs:
+            if record(item).get("type") != "text" or not isinstance(item.get("text"), str):
+                raise ValueError("unexpected fixture input")
+        if thread not in threads:
+            raise ValueError("unbound thread")
+    cwd = params.get("cwd")
+    if cwd is None:
+        cwd = threads.get(thread)
+    if thread in threads and threads[thread] != cwd:
+        raise ValueError("changed worktree")
+    return Path(identifier(cwd))
+
+
+def thread_result(message):
+    result = record(message.get("result"))
+    if result.get("approvalPolicy") != "never" or record(result.get("sandbox")).get("type") != "readOnly":
+        raise ValueError("unexpected tool permission")
+    return identifier(record(result.get("thread")).get("id"))
+
+
+def turn_event(message):
+    params = record(message.get("params"))
+    turn = record(params.get("turn"))
+    status = turn.get("status")
+    allowed = ("inProgress",) if message["method"] == "turn/started" else ("completed", "failed", "interrupted")
+    if status not in allowed:
+        raise ValueError("unexpected turn status")
+    return identifier(params.get("threadId")), identifier(turn.get("id")), status
+
+
+def check_branch(branch):
+    # Compare against the exact branch authorized by the planner before dispatch.
+    key = branch.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[a-z0-9-]{1,80}", key):
+        raise ValueError("invalid branch key")
+    directory = Path(os.environ["FORGECRADE_INVOICE"]) / "t3-receipts"
+    scope = record(json.loads((directory / (key + ".preflight")).read_bytes()))
+    intent = record(json.loads((directory / (key + ".intent")).read_bytes()))
+    if scope.pop("branch", None) != branch or scope != intent or intent.get("key") != key:
+        raise ValueError("unscoped branch")
 
 
 async def bridge(reader, writer, target, target_writer):
@@ -49,9 +124,31 @@ async def connect_proxy(reader, writer):
         writer.close()
 
 
+async def broker(reader, writer):
+    child = None
+    try:
+        args = json.loads(await asyncio.wait_for(reader.readline(), 3))
+        if args not in (["--version"], ["-V"], ["app-server", "--help"], ["app-server"]):
+            return
+        child = await asyncio.create_subprocess_exec(
+            "/usr/bin/python3", str(Path(__file__).resolve()), *args,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        await bridge(reader, writer, child.stdout, child.stdin)
+    except (OSError, ValueError, TimeoutError):
+        pass
+    finally:
+        writer.close()
+        if child and child.returncode is None:
+            child.terminate()
+            await child.wait()
+
+
 async def proxy(path):
     os.umask(0o077)
-    async with await asyncio.start_unix_server(connect_proxy, path=path, limit=8192) as server:
+    control = Path(path).parent / "broker" / "codex.sock"
+    async with await asyncio.start_unix_server(broker, path=control, limit=1024), \
+            await asyncio.start_unix_server(connect_proxy, path=path, limit=8192) as server:
         await server.serve_forever()
 
 
@@ -140,7 +237,7 @@ def namespace(root):
     bind(runtime / "worktrees", runtime / "worktrees")
     bind(data, "/codex-data", writable=True)
     bind(os.environ["FORGECRADE_CODEX_AUTH"], "/codex-data/auth.json")
-    bind(os.environ["FORGECRADE_PROXY_DIR"], "/egress")
+    bind(Path(os.environ["FORGECRADE_PROXY_DIR"]) / "proxy.sock", "/egress/proxy.sock")
     bind(script, "/runtime/guard.py")
     for directory in ("sandbox-home", "proc", "tmp", "old"):
         (root / directory).mkdir()
@@ -206,32 +303,27 @@ def isolated_codex():
     def from_t3():
         try:
             for line in sys.stdin.buffer:
-                message = json.loads(line)
+                message = frame(line)
                 method = message.get("method")
                 params = message.get("params")
                 if method in {"thread/start", "thread/resume", "turn/start"}:
-                    cwd = Path(params.get("cwd") or threads.get(params.get("threadId"), ""))
+                    cwd = request_scope(message, threads)
                     if cwd.parent != root or cwd.resolve(strict=True) != cwd or not WORKTREE.fullmatch(cwd.name):
                         raise ValueError("unscoped worktree")
                     branch = subprocess.check_output(
                         ["/usr/bin/git", "-C", str(cwd), "symbolic-ref", "--short", "HEAD"],
                         text=True, timeout=3,
                     ).strip()
-                    if not BRANCH.fullmatch(branch):
-                        raise ValueError("unscoped branch")
+                    check_branch(branch)
                     params.pop("sandbox", None)
                     params.pop("sandboxPolicy", None)
                     params["approvalPolicy"] = "never"
                     params["approvalsReviewer"] = "user"
                     if method == "turn/start":
-                        fd = os.open(intervals / (cwd.name + ".started"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                        with os.fdopen(fd, "w") as marker:
-                            started = now()
-                            marker.write(str(started))
-                            marker.flush()
-                            os.fsync(marker.fileno())
                         with lock:
-                            active[params["threadId"]] = (cwd.name, started)
+                            if params["threadId"] in active:
+                                raise ValueError("duplicate turn")
+                            active[params["threadId"]] = (cwd.name, None, None)
                         params["serviceTier"] = "default"
                         params["effort"] = "low"
                     else:
@@ -255,34 +347,46 @@ def isolated_codex():
     threading.Thread(target=from_t3, daemon=True).start()
     try:
         for line in child.stdout:
-            message = json.loads(line)
+            message = frame(line)
             method = message.get("method")
             with lock:
                 cwd = pending_threads.pop(message.get("id"), None)
                 if cwd and "result" in message:
-                    result = message["result"]
-                    if result["approvalPolicy"] != "never" or result["sandbox"]["type"] != "readOnly":
-                        raise ValueError("unexpected tool permission")
-                    threads[result["thread"]["id"]] = cwd
-                if method == "turn/completed":
-                    params = message["params"]
-                    observed = active.pop(params["threadId"], None)
-                    if observed and params["turn"]["status"] == "completed":
-                        name, started = observed
+                    threads[thread_result(message)] = cwd
+                if method in ("turn/started", "turn/completed"):
+                    thread, turn, status = turn_event(message)
+                    if thread not in active:
+                        raise ValueError("unbound turn")
+                    name, expected, started = active[thread]
+                    if method == "turn/started":
+                        if expected is not None:
+                            raise ValueError("duplicate turn start")
+                        started = now()
+                        with (intervals / (name + ".started")).open("x") as marker:
+                            marker.write(str(started))
+                            marker.flush()
+                            os.fsync(marker.fileno())
+                        active[thread] = (name, turn, started)
+                    elif expected != turn or started is None:
+                        raise ValueError("unconfirmed turn")
+                    elif status == "completed":
+                        del active[thread]
                         with (intervals / (name + ".json")).open("x") as output:
                             json.dump({"startedAt": started, "completedAt": now()}, output)
                             output.flush()
                             os.fsync(output.fileno())
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
+    except (ValueError, KeyError, TypeError):
+        return 1
     finally:
         if child.poll() is None:
             child.terminate()
-    result = child.wait()
-    try:
-        Path(mountpoint).rmdir()
-    except FileNotFoundError:
-        pass
+        result = child.wait()
+        try:
+            Path(mountpoint).rmdir()
+        except FileNotFoundError:
+            pass
     return result
 
 

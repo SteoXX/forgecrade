@@ -82,6 +82,13 @@ export const PlanControl = z.strictObject({
   action: z.enum(['pause', 'resume', 'cancel']),
 })
 export type PlanControl = z.infer<typeof PlanControl>
+export const DashboardStart = z.strictObject({
+  project: z.literal('invoice-toy'),
+  run: z.uuid(),
+  key: z.uuid(),
+  action: z.enum(['start', 'reconcile']),
+})
+export type DashboardStart = z.infer<typeof DashboardStart>
 const token = z.int().positive()
 const lease = z.strictObject({ token, pid: z.int().positive().max(4194304) })
 const event = z.strictObject({ at: time })
@@ -94,12 +101,16 @@ export const PlanEvent = z.discriminatedUnion('kind', [
     graph: Graph,
     limits: PlanLimits.optional(),
     runtime: z.literal('t3').optional(),
+    reviewerLease: z.literal(true).optional(),
   }),
   event.extend({
     kind: z.literal('reserved'),
     jobs: z.array(job).min(1).max(2),
     lease: lease.optional(),
   }),
+  event.extend({ kind: z.literal('dashboard-requested'), command: DashboardStart }),
+  event.extend({ kind: z.literal('candidate-reserved'), lease }),
+  event.extend({ kind: z.literal('unconfirmed'), token }),
   event.extend({ kind: z.literal('heartbeat'), token }),
   event.extend({ kind: z.literal('reclaimed'), lease }),
   event.extend({ kind: z.literal('controlled'), command: PlanControl }),
@@ -139,7 +150,7 @@ const state = z.strictObject({
   paused: z.boolean(),
   turns: z.int().min(0).max(8),
   lease: activeLease.optional(),
-  hold: z.enum(['uncertain', 'interrupted', 'expired']).optional(),
+  hold: z.enum(['unconfirmed', 'uncertain', 'interrupted', 'expired']).optional(),
   limit: z.enum(['duration', 'turns']).optional(),
   seed: PlanEvent.options[0],
   reviews: z.array(Review).max(8),
@@ -152,7 +163,7 @@ const state = z.strictObject({
 })
 export type PlanState = z.infer<typeof state>
 export const PlanSnapshot = z.discriminatedUnion('status', [
-  state.extend({ status: z.literal('cancelling'), lease: activeLease }),
+  state.extend({ status: z.literal('cancelling') }),
   state.extend({ status: z.literal('reserved') }),
   state.extend({
     status: PlanStatus.exclude(['reserved', 'cancelling']),
@@ -167,7 +178,7 @@ export const PlanOutput = PlanSnapshot.transform((plan) => {
 export const PlanAudit = z.array(PlanEvent).transform((events) =>
   events.map((event, index) => {
     const sequence = index + 1
-    if (event.kind === 'reserved' && event.lease)
+    if ('lease' in event && event.lease)
       return { ...event, sequence, lease: { token: event.lease.token } }
     return { ...event, sequence }
   }),

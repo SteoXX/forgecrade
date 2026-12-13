@@ -24,17 +24,19 @@ export FORGECRADE_CODEX_BINARY="$codex_package/node_modules/@openai/codex-linux-
 pnpm run local:t3
 ```
 
-`FORGECRADE_CODEX_BINARY` indica il binario nativo, con l'helper nella stessa directory. Se Codex usa un percorso autenticato diverso da `~/.codex/auth.json`, indica quel file con `FORGECRADE_CODEX_AUTH`. Il launcher richiede l'autenticazione ChatGPT preesistente. Lo stato T3 della fixture è in `.forgecrade/t3-plan/`, con un SQLite separato e porte 4317 e 38241 riservate al loopback. Per riprendere da quella directory riusa gli stessi comandi. Con una build pronta è sufficiente `node apps/local/dist/cli.js serve-t3` con le stesse variabili.
+`FORGECRADE_CODEX_BINARY` indica il binario nativo, con l'helper nella stessa directory. Se Codex usa un percorso autenticato diverso da `~/.codex/auth.json`, indica quel file con `FORGECRADE_CODEX_AUTH`. Il launcher richiede l'autenticazione ChatGPT preesistente. Lo stato T3 della fixture è in `.forgecrade/t3-plan/`, con un SQLite separato. La Dashboard usa il loopback dell’host sulla porta 4317. La porta 38241 appartiene al loopback del namespace privato di T3. Per riprendere da quella directory riusa gli stessi comandi. Con una build pronta è sufficiente `node apps/local/dist/cli.js serve-t3` con le stesse variabili.
 
 Apri la [landing locale](http://127.0.0.1:4317/), seleziona **Beta locale** e **Avvia piano con Codex**. La sezione **Diff e test** mostra gli SHA e le evidenze dei turni. **Esamina richiesta** mostra lo SHA candidato con la destinazione `refs/forgecrade/private/invoice`. **Approva integrazione** crea il riferimento nel solo repository sintetico. La Dashboard mostra lo SHA integrato dopo il controllo Git.
 
 ## Esecuzione e recupero
 
-ForgeCrade prenota i task in SQLite. T3 crea i thread e i worktree sullo SHA passato dalla prenotazione. I turni GPT-6 Luna low leggono i file della fixture e restituiscono i risultati. ForgeCrade registra i commit dei produttori dopo la verifica della risposta e controlla i file e i valori del candidato finale. Un thread separato esamina il candidato in un proprio worktree in sola lettura. Il gate registra lo SHA già testato e revisionato. Al consumo della decisione ForgeCrade ricontrolla le revisioni e usa una transazione Git che verifica la base, HEAD del candidato e i rami dei thread prima di creare la ref privata.
+Avvio e riconciliazione usano comandi distinti, legati a progetto, run e chiave di idempotenza. Lo stesso comando restituisce lo stato registrato. Cambiare il payload riutilizzando la chiave produce un conflitto. ForgeCrade prenota i task in SQLite, inclusa la revisione indipendente. Ogni prenotazione consuma il budget prima dell’invio e richiede una lease valida. Il percorso nominale richiede quattro turni. T3 crea i thread e i worktree sullo SHA passato dalla prenotazione. I turni GPT-6 Luna low leggono i file della fixture e restituiscono i risultati. ForgeCrade registra i commit dei produttori dopo la verifica della risposta e controlla i file e i valori del candidato finale. Un thread separato esamina il candidato in un proprio worktree in sola lettura. Il gate registra lo SHA già testato e revisionato. Al consumo della decisione ForgeCrade ricontrolla le revisioni e usa una transazione Git che verifica la base, HEAD del candidato e i rami dei thread prima di creare la ref privata.
+
+Il server T3 e la CLI girano insieme in Bubblewrap con rete privata e solo loopback. Il bundle T3 è montato in sola lettura. Le scritture persistenti sono limitate al repository sintetico e alle directory dedicate di T3. Il server registra la fixture con `--auto-bootstrap-project-from-cwd`. Un errore di lettura non attiva `project add`. Il planner invoca la CLI attraverso un socket Unix privato. Un secondo socket collega lo standard input e lo standard output del ponte Codex senza esporre a T3 il file di autenticazione.
 
 Il processo Codex usa una radice separata e worktree montati in sola lettura. Il suo profilo limita le chiamate dei tool a letture senza rete o approvazioni e maschera il file di autenticazione. Il launcher verifica questi limiti all'avvio del processo. Il proxy del processo accetta tunnel TLS per `chatgpt.com:443` e `auth.openai.com:443`. L'autenticazione è montata in sola lettura e l'applicazione inoltra al modello solo il brief sintetico e il checkout della fixture.
 
-Prima di chiedere un turno ForgeCrade registra l'intento. Su riavvio ricerca lo stesso thread pubblico T3, convalida run, SHA e worktree e usa l'esito durevole. Se mancano elementi sufficienti la Dashboard mostra **Da riconciliare**. **Riconcilia piano** ripete la lettura dello stesso intento. Un nuovo collaudo richiede uno stato iniziale vuoto. Per conservare le evidenze precedenti, chiudi il servizio e archivia la sua directory di stato in un percorso locale privato prima di ripartire.
+Il preflight registra ramo e SHA. Solo dopo la verifica del progetto ForgeCrade registra l’intento di invio. Se fallisce il preflight, la riconciliazione può eseguire il primo invio. In presenza di un intento, il recupero può solo osservarne l’esito. Su riavvio ricerca lo stesso thread pubblico T3, convalida run, SHA e worktree e usa l'esito durevole. Se mancano elementi sufficienti la Dashboard mostra **Da riconciliare**. La CLI T3 0.1.16 non espone l’interruzione del turno. In caso di cancellazione, **Riconcilia piano** verifica lo stato remoto. Il piano resta in attesa finché T3 non conferma la conclusione del turno. Un nuovo collaudo richiede uno stato iniziale vuoto. Per conservare le evidenze precedenti, chiudi il servizio e archivia la sua directory di stato in un percorso locale privato prima di ripartire.
 
 ## Verifiche
 
@@ -50,7 +52,7 @@ Il test esegue avvio e approvazione nel browser e conserva screenshot locali dei
 
 Checkout di partenza `5c360d989e4c25f80486c9890a0de2c3c686b91e`. HADES-Ubuntu, Chrome 158.0.8127.36, Node.js 22.22.1, pnpm 11.25.0 e SQLite schema v4. L'installazione da lockfile, la doppia migrazione e l'avvio da landing sono stati verificati nel checkout principale.
 
-La prova nominale con T3 0.1.16 e Codex reale è partita dalla landing e si è conclusa con l'approvazione nella stessa sessione Chrome. Il repository sintetico aveva zero remoti. I quattro turni hanno usato GPT-6 Luna low, profilo in sola lettura e approvazioni disabilitate. Le osservazioni di avvio e completamento vengono dal protocollo del provider. Gli ID di thread, run e worktree sono abbreviati.
+La prova nominale con T3 0.1.16 e Codex reale è partita dalla landing e si è conclusa con l'approvazione nella stessa sessione Chrome. Il repository sintetico aveva zero remoti. I quattro turni hanno usato GPT-6 Luna low, profilo in sola lettura e approvazioni disabilitate. In questa prova storica il tempo iniziale precedeva l’inoltro di `turn/start`. La prova del 14 dicembre usa la conferma del provider. Gli ID di thread, run e worktree sono abbreviati.
 
 | Task | Thread | Turno | Worktree | Intervallo dal piano | SHA in ingresso | SHA prodotto |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -59,6 +61,21 @@ La prova nominale con T3 0.1.16 e Codex reale è partita dalla landing e si è c
 | total | `…658ac418` | `…658ac418:ordinal:1` | `…e0710b54` | 8.161–10.544 ms | `d7932d2d2763cc5b2334671f256208e51b25c11e` | `a188c6ddff71b34e87708aaaddb22c5b2e4f18d9` |
 | Review | `…8cf29e6a` | `…8cf29e6a:ordinal:1` | `…a28ac23d` | 12.695–20.841 ms | `a188c6ddff71b34e87708aaaddb22c5b2e4f18d9` | Favorevole |
 
-I due produttori hanno lavorato per 2.496 ms in sovrapposizione. Il commit di partenza di `total` ha come genitori i due commit in tabella. I test aritmetici del candidato sono passati. Lo SHA del candidato `a188c6ddff71b34e87708aaaddb22c5b2e4f18d9` coincide con quello revisionato, mostrato nel gate, approvato e pubblicato nella ref privata. Le catture locali mostrano i turni, il gate e l'esito. La vista delle evidenze è stata controllata anche a 390 px.
+Gli intervalli misurati a partire dalla richiesta si sovrapponevano per 2.496 ms. Il commit di partenza di `total` ha come genitori i due commit in tabella. I test aritmetici del candidato sono passati. Lo SHA del candidato `a188c6ddff71b34e87708aaaddb22c5b2e4f18d9` coincide con quello revisionato, mostrato nel gate, approvato e pubblicato nella ref privata. Le catture locali mostrano i turni, il gate e l'esito. La vista delle evidenze è stata controllata anche a 390 px.
 
 Le tre prove Playwright separate con il peer controllato hanno verificato il recupero da ricevuta persa dopo il completamento, la pausa con esito non ricostruibile e il rifiuto di una mutazione dopo la registrazione dell'approvazione. Nel primo caso il riavvio ha conservato quattro invii unici e cinque commit raggiungibili, inclusi seed e unione dei produttori. Nel secondo sono rimasti due invii e la UI ha mostrato **Da riconciliare**. Nel terzo la UI ha mostrato **Integrazione invalidata** e la ref privata era assente. La perdita di ricevuta e il riavvio sono stati collaudati con il peer controllato.
+
+## Verifica delle correzioni del 14 dicembre 2026
+
+Su HADES-Ubuntu, Chrome ha completato il percorso dalla landing all’approvazione in una sessione, senza riavvii. T3 0.1.16 e Codex 0.177.1 hanno eseguito quattro turni al primo invio, tutti con suffisso `:ordinal:1`. I tempi sono misurati in millisecondi dall’avvio del piano, tra le notifiche `turn/started` e `turn/completed` dello stesso thread e turno.
+
+| Task | Thread | Inizio | Fine | SHA prodotto o revisionato |
+| --- | --- | ---: | ---: | --- |
+| net | `…a52f853e` | 3372 | 5544 | `4ba27f349920f890459646c164d2493dae1371eb` |
+| tax | `…8a8fe7a6` | 3373 | 5746 | `47e38faef676c6e728ba44d71b8536fe6df89072` |
+| total | `…4c64624a` | 7549 | 12310 | `75a2eb5eb2af9fcdda5a07f47c641cee959a7576` |
+| Review | `…c55c989b` | 13756 | 21495 | `75a2eb5eb2af9fcdda5a07f47c641cee959a7576` |
+
+La sovrapposizione confermata è di 2.171 ms. Il commit di ingresso di `total`, `31df0ba88d7b823dae019473eaca57158b02bc4a`, ha per genitori i risultati di net e tax. Il candidato ha superato i test e la revisione. Lo SHA del gate coincide con quello della ref privata. La fixture aveva zero remoti.
+
+Le prove controllate coprono anche il recupero da una risposta iniziale incompatibile, il focus da tastiera a 390 e 1440 px e una modifica dopo l’ultimo controllo del candidato. Durante la pubblicazione, ForgeCrade confronta le versioni di file e directory dopo `prepare`, con le ref bloccate. Se rileva una modifica, interrompe la transazione. Git non blocca le scritture esterne ai file durante `commit`. Per questa finestra il controllo successivo rimuove la ref solo se punta ancora allo SHA appena pubblicato.

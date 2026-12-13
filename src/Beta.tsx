@@ -53,6 +53,9 @@ const eventNames: Record<Entry['kind'], string> = {
   stopped: 'Gruppo fermato',
   limited: 'Limite raggiunto',
   reviewed: 'Controlli registrati',
+  'candidate-reserved': 'Turno di revisione prenotato',
+  'dashboard-requested': 'Comando Dashboard registrato',
+  unconfirmed: 'Arresto del turno da verificare',
   reclaimed: 'Riconciliazione avviata',
   'candidate-reviewed': 'Revisione del candidato registrata',
   'candidate-paused': 'Revisione in pausa',
@@ -62,12 +65,13 @@ const eventNames: Record<Entry['kind'], string> = {
   invalidated: 'Evidenza invalidata',
   integrated: 'Riferimento creato',
 }
-const details: Record<NonNullable<Entry['detail']>, string> = {
+const details: Record<NonNullable<Entry['detail'] | BrowserPlan['hold']>, string> = {
   pause: 'pausa',
   resume: 'ripresa',
   cancel: 'annullamento',
   approve: 'approvazione',
   reject: 'rifiuto',
+  unconfirmed: 'termine del turno da confermare',
   uncertain: 'esito incerto',
   expired: 'scadenza',
   interrupted: 'interruzione',
@@ -76,7 +80,7 @@ const details: Record<NonNullable<Entry['detail']>, string> = {
 }
 function planStatus(plan: Dashboard['plan'], now: number) {
   if (!plan) return 'Da avviare'
-  if (plan.hold && ['reserved', 'running'].includes(plan.status))
+  if (plan.hold && ['reserved', 'running', 'cancelling'].includes(plan.status))
     return 'Da riconciliare · ' + details[plan.hold]
   if (plan.status === 'awaiting_approval' && plan.gate && now >= plan.gate.expiresAt)
     return 'Decisione scaduta'
@@ -415,6 +419,10 @@ function Board({
   data: Dashboard
 }) {
   const result = useRef<HTMLSpanElement>(null)
+  function runPlan() {
+    result.current?.focus()
+    start()
+  }
   const inboxButton = useRef<HTMLButtonElement>(null)
   const rowRef = useCallback((row: HTMLButtonElement | null) => {
     if (!row) return
@@ -557,18 +565,20 @@ function Board({
           ) : !plan ? (
             <>
               <p>Il piano calcola e verifica una fattura nel repository sintetico Invoice Toy.</p>
-              <Button variant="accent" disabled={state !== 'online'} onClick={start}>
+              <Button variant="accent" disabled={state !== 'online'} onClick={runPlan}>
                 {data.planner ? 'Avvia piano con Codex' : 'Avvia piano sintetico'}
               </Button>
             </>
           ) : section === 'Piano' ? (
             <>
               <Modules plan={plan} />
-              {data.planner && plan.hold && ['reserved', 'running'].includes(plan.status) && (
-                <Button variant="outline" disabled={state !== 'online'} onClick={start}>
-                  Riconcilia piano
-                </Button>
-              )}
+              {data.planner &&
+                plan.hold &&
+                ['reserved', 'running', 'cancelling'].includes(plan.status) && (
+                  <Button variant="outline" disabled={state !== 'online'} onClick={runPlan}>
+                    Riconcilia piano
+                  </Button>
+                )}
             </>
           ) : (
             <Reviews plan={plan} />

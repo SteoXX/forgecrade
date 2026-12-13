@@ -12,7 +12,7 @@ import { setTimeout } from 'node:timers/promises'
 import { z } from 'zod'
 import { CandidateReview, PlanTurn, type Job } from '@forgecrade/contracts'
 import { same, type Plan } from '@forgecrade/domain'
-import { InvoiceRepository } from './invoice.js'
+import { InvoiceRepository, agentBranch } from './invoice.js'
 import { directory, ensure } from './toy.js'
 
 const row = z.object({
@@ -47,6 +47,7 @@ const intent = z.strictObject({
   model: z.literal('gpt-6-luna'),
 })
 type Intent = z.infer<typeof intent>
+const preflight = intent.extend({ branch: z.string() })
 const receipt = z.strictObject({
   output: z.string().max(64),
   turn: PlanTurn,
@@ -112,7 +113,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
     ensure(result.turn.inputSha === binding.sha)
     this.verifyAgentWorktree(
       join(this.port.worktrees, result.turn.worktree),
-      'factory/' + binding.key,
+      agentBranch(binding.key),
       binding.sha,
     )
     return result
@@ -121,15 +122,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
   async #register() {
     this.#registration ??= (async () => {
       const probe = ['thread', 'list', '--project', this.toy.repo, '--json']
-      try {
-        z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
-      } catch {
-        await this.port.cli(
-          ['project', 'add', this.toy.repo, '--title', 'Forgecrade Invoice Toy'],
-          this.lifetime,
-        )
-        z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
-      }
+      z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
     })()
     try {
       await this.#registration
@@ -139,14 +132,32 @@ export class T3InvoiceRepository extends InvoiceRepository {
     }
   }
 
-  async #result(binding: Intent, message: string, signal: AbortSignal, recovering: boolean) {
+  async #result(
+    binding: Intent,
+    message: string,
+    signal: AbortSignal,
+    recovering: boolean,
+    check?: () => void,
+  ) {
     const path = join(this.#receipts, binding.key)
     if (existsSync(path + '.receipt')) return this.#stored(binding)
 
     const title = 'forgecrade ' + binding.key + ' ' + binding.sha
-    const branch = 'factory/' + binding.key
+    const branch = agentBranch(binding.key)
     let submit = false
-    if (!recovering) {
+    // Only a recorded preflight without a dispatch intent permits a first send on recovery.
+    if (!recovering && !existsSync(path + '.preflight') && !existsSync(path + '.intent'))
+      durable(path + '.preflight', { ...binding, branch })
+    if (!existsSync(path + '.intent')) {
+      ensure(
+        same(preflight.parse(JSON.parse(readFileSync(path + '.preflight', 'utf8'))), {
+          ...binding,
+          branch,
+        }),
+      )
+      await this.#register()
+      signal.throwIfAborted()
+      check?.()
       try {
         durable(path + '.intent', binding)
         submit = true
@@ -156,7 +167,6 @@ export class T3InvoiceRepository extends InvoiceRepository {
     }
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
 
-    await this.#register()
     if (submit) {
       await this.port
         .cli(
@@ -271,13 +281,13 @@ export class T3InvoiceRepository extends InvoiceRepository {
     const { sha } = this.prepared(job)
     const binding = this.#intent(plan, key, sha)
     ensure(job.task !== 'summary')
-    check?.()
     const result = await this.#result(
       binding,
       producers[job.task] +
         ' Do not edit any file. Reply with the integer alone, without units, Markdown or explanation.',
       AbortSignal.any([this.lifetime, ...(signal ? [signal] : [])]),
       recovering,
+      check,
     )
     ensure(/^\d{1,3}$/.test(result.output))
     return result.output + '\n'
@@ -296,6 +306,15 @@ export class T3InvoiceRepository extends InvoiceRepository {
     return { ...review, turn: result.turn }
   }
 
+  protected override publicationPaths(plan: Plan) {
+    const paths = super.publicationPaths(plan)
+    for (const review of [...plan.reviews, plan.candidate]) {
+      if (!review?.turn) throw new Error('Missing worktree')
+      paths.push(join(this.port.worktrees, review.turn.worktree))
+    }
+    return [...paths, this.#receipts]
+  }
+
   override testedCandidate(plan: Plan) {
     const candidate = super.testedCandidate(plan)
     if (plan.candidate) {
@@ -308,13 +327,57 @@ export class T3InvoiceRepository extends InvoiceRepository {
     return candidate
   }
 
-  async reviewCandidate(plan: Plan) {
+  async terminal(plan: Plan) {
+    const keys = plan.pending.length ? plan.pending.map(taskKey) : ['review']
+    const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(5000)])
+    for (const key of keys) {
+      const path = join(this.#receipts, plan.seed.run + '-' + key + '.intent')
+      if (!existsSync(path)) continue
+      const binding = intent.parse(JSON.parse(readFileSync(path, 'utf8')))
+      ensure(binding.key === plan.seed.run + '-' + key)
+      const title = 'forgecrade ' + binding.key + ' ' + binding.sha
+      const rows = z
+        .array(row)
+        .parse(
+          JSON.parse(
+            await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], signal),
+          ),
+        )
+        .filter((r) => r.title === title)
+      const found = rows[0]
+      if (rows.length !== 1 || !found || !found.latestRunId) return false
+      const { thread } = detail.parse(
+        JSON.parse(
+          await this.port.cli(
+            ['thread', 'show', found.threadId, '--messages', '8', '--json'],
+            signal,
+          ),
+        ),
+      )
+      if (
+        thread.title !== title ||
+        thread.projectId !== found.projectId ||
+        thread.threadId !== found.threadId ||
+        thread.latestRunId !== found.latestRunId ||
+        thread.runCount !== 1 ||
+        thread.pendingRequestCount !== 0 ||
+        thread.branch !== agentBranch(binding.key) ||
+        thread.providerInstanceId !== 'codex' ||
+        !['completed', 'failed', 'interrupted', 'cancelled'].includes(thread.status)
+      )
+        return false
+    }
+    return true
+  }
+
+  async reviewCandidate(plan: Plan, signal: AbortSignal, check: () => void) {
     const { sha } = this.testedCandidate(plan)
     const result = await this.#result(
       this.#intent(plan, 'review', sha),
       `Independently verify the synthetic invoice at commit ${sha}. Read net.txt, tax.txt, and total.txt in your checkout. The expected net is 100 cents for four units at 25 cents and the tax is 22 percent of the net. Check that the total equals net plus tax. Make no changes. Your entire final answer must be APPROVE ${sha} if these checks pass or REJECT ${sha} if a check fails.`,
-      this.lifetime,
+      AbortSignal.any([signal, this.lifetime]),
       false,
+      check,
     )
     ensure(result.output === 'APPROVE ' + sha || result.output === 'REJECT ' + sha)
     return CandidateReview.parse({

@@ -70,6 +70,21 @@ test('beta reads only projected evidence and binds a single decision to the live
   const empty = Dashboard.parse((await read()).json())
   assert.equal(empty.plan, null)
   assert.deepEqual(empty.task.events, [])
+  git.provision()
+  const start = { action: 'start', project: 'invoice-toy', run: randomUUID(), key: randomUUID() }
+  assert.equal((await post({ action: 'start' })).statusCode, 400)
+  assert.equal((await post({ ...start, action: 'reconcile' })).statusCode, 409)
+  assert.equal((await post(start)).statusCode, 200)
+  await board.wait()
+  const version = store.plans.events().length
+  assert.equal((await post(start)).statusCode, 200)
+  for (const payload of [
+    { ...start, run: randomUUID() },
+    { ...start, action: 'reconcile' },
+    { ...start, key: randomUUID() },
+  ])
+    assert.equal((await post(payload)).statusCode, 409)
+  assert.equal(store.plans.events().length, version)
   const registration = task.command({ ...taskScope, op: 'register', key: 'register-toy' }).events[0]
   assert.ok(registration?.status === 'registered')
   task.command({ ...taskScope, op: 'start', baseSha: registration.baseSha, key: 'start-toy' })

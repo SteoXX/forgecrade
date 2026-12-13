@@ -9,8 +9,10 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   writeFileSync,
 } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
@@ -25,6 +27,7 @@ import { requestIntegration, same, type Plan } from '@forgecrade/domain'
 import { withFixtureLock } from './fixture-lock.js'
 import { directory, ensure, env, gitOptions, regular, ToyRepository } from './toy.js'
 
+const publishScript = fileURLToPath(new URL('../../../scripts/publish-invoice.py', import.meta.url))
 const fixtureEnv = {
   ...env,
   GIT_NO_REPLACE_OBJECTS: '1',
@@ -80,6 +83,9 @@ function objectHeader(row: string) {
 }
 function moduleFile(plan: Plan, task: ModuleId) {
   return (plan.seed.scenario === 'conflict' && task === 'summary' ? 'total' : task) + '.txt'
+}
+export function agentBranch(key: string) {
+  return 'factory/' + key
 }
 function name(job: Job) {
   return job.task + '-' + job.attempt
@@ -524,6 +530,9 @@ export class InvoiceRepository {
       return false
     }
   }
+  protected publicationPaths(plan: Plan) {
+    return [this.toy.repo, ...plan.reviews.map((job) => this.#path(job))]
+  }
   integrate(plan: Plan, now: () => number, owner: boolean) {
     const gate = plan.gate
     if (
@@ -567,26 +576,55 @@ export class InvoiceRepository {
         const refs = plan.reviews.map((review) => {
           if (!review.turn) throw new Error('Missing agent worktree')
           return (
-            'verify refs/heads/factory/' +
-            plan.seed.run +
-            '-' +
-            name(review) +
+            'verify refs/heads/' +
+            agentBranch(plan.seed.run + '-' + name(review)) +
             ' ' +
             oid(review.turn.inputSha)
           )
         })
-        refs.push('verify refs/heads/factory/' + plan.seed.run + '-review ' + gate.candidateSha)
-        this.#write(
-          this.#path(total),
-          ['update-ref', '--no-deref', '--stdin'],
-          check,
-          [
-            'verify refs/heads/main ' + oid(gate.baseSha),
-            'verify HEAD ' + oid(gate.candidateSha),
-            ...refs,
-            'create ' + destination + ' ' + oid(gate.candidateSha),
-            '',
-          ].join('\n'),
+        refs.push(
+          'verify refs/heads/' + agentBranch(plan.seed.run + '-review') + ' ' + gate.candidateSha,
+        )
+        const updates = [
+          'verify refs/heads/main ' + oid(gate.baseSha),
+          'verify HEAD ' + oid(gate.candidateSha),
+          ...refs,
+          'create ' + destination + ' ' + oid(gate.candidateSha),
+        ].join('\n')
+        withFixtureLock(
+          this.root,
+          (fd) => {
+            const snapshot = this.publicationPaths(plan).flatMap((root) => {
+              const paths = [
+                root,
+                ...readdirSync(directory(root))
+                  .filter((file) => file !== '.git' || root !== this.toy.repo)
+                  .map((file) => join(root, file)),
+              ]
+              return paths.map((path) => {
+                const stat = lstatSync(path, { bigint: true })
+                ensure(stat.isFile() || path === root)
+                return [path, [stat.dev, stat.ino, stat.ctimeNs].map(String)]
+              })
+            })
+            check()
+            const result = spawnSync('/usr/bin/python3', [publishScript], {
+              cwd: directory(this.#path(total)),
+              env: fixtureEnv,
+              timeout: 5000,
+              stdio: ['pipe', 'ignore', 'ignore', fd],
+              input: JSON.stringify({
+                snapshot,
+                updates,
+                options: gitOptions,
+                destination,
+                sha: gate.candidateSha,
+                expiresAt: gate.expiresAt,
+              }),
+            })
+            ensure(!result.error && result.status === 0)
+          },
+          this.signal,
         )
         return this.target() === gate.candidateSha ? gate.candidateSha : null
       } catch {

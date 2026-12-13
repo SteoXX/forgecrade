@@ -86,7 +86,13 @@ export function useDashboard() {
     state,
     now,
     decide: request,
-    start: () => void request({ action: 'start' }),
+    start: () =>
+      void request({
+        action: data?.plan ? 'reconcile' : 'start',
+        project: 'invoice-toy',
+        key: crypto.randomUUID(),
+        run: data?.plan?.seed.run ?? crypto.randomUUID(),
+      }),
     refresh() {
       if (state === 'expired' || state === 'unknown') location.reload()
       else void request()

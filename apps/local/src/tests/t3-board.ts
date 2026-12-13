@@ -16,7 +16,11 @@ import { project } from '../service.js'
 import { TaskService } from '../task.js'
 
 const [, , root, rawPort, scenario] = process.argv
-if (!root || !rawPort || !['lost', 'unknown', 'mutated'].includes(scenario ?? ''))
+if (
+  !root ||
+  !rawPort ||
+  !['lost', 'unknown', 'mutated', 'late', 'preflight'].includes(scenario ?? '')
+)
   throw new Error('Invalid controlled fixture configuration')
 const port = Number(rawPort)
 const directory = join(root, 'invoice')
@@ -35,6 +39,8 @@ type Effect = {
   output: string
 }
 const load = (id: string): Effect => JSON.parse(readFileSync(join(effects, id + '.json'), 'utf8'))
+let failPreflight = scenario === 'preflight'
+const lose = scenario === 'lost' || scenario === 'unknown'
 const issuedHere = new Set<string>()
 const peer: T3PlanPort = {
   worktrees,
@@ -81,18 +87,20 @@ const peer: T3PlanPort = {
       }
       issuedHere.add(id)
       writeFileSync(join(effects, id + '.json'), JSON.stringify(effect), { flag: 'wx' })
-      if (id === 'controlled-tax-1' && scenario !== 'mutated') throw new Error('Launch reply lost')
+      if (id === 'controlled-tax-1' && lose) throw new Error('Launch reply lost')
       return JSON.stringify(effect)
     }
     const ids = readdirSync(effects).map((name) => name.slice(0, -5))
     if (noun === 'thread' && verb === 'list') {
+      if (failPreflight) {
+        failPreflight = false
+        return '{}'
+      }
       return JSON.stringify(
         ids
           .filter(
             (id) =>
-              id !== 'controlled-tax-1' ||
-              scenario === 'mutated' ||
-              (scenario === 'lost' && !issuedHere.has(id)),
+              id !== 'controlled-tax-1' || !lose || (scenario === 'lost' && !issuedHere.has(id)),
           )
           .map(load),
       )
@@ -119,6 +127,15 @@ class TestInvoice extends T3InvoiceRepository {
   override commit(...args: Parameters<T3InvoiceRepository['commit']>) {
     appendFileSync(join(effects, '../commits.log'), args[1].task + '\n')
     return super.commit(...args)
+  }
+
+  override testedCandidate(plan: Parameters<T3InvoiceRepository['testedCandidate']>[0]) {
+    const tested = super.testedCandidate(plan)
+    if (scenario === 'late' && plan.status === 'approved') {
+      writeFileSync(join(root ?? '', 'mutation.json'), JSON.stringify(tested.sha), { flag: 'wx' })
+      writeFileSync(join(tested.path, 'total.txt'), '999\n')
+    }
+    return tested
   }
 
   override integrate(...args: Parameters<T3InvoiceRepository['integrate']>) {
