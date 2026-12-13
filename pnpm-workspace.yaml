@@ -1,3 +1,7 @@
 packages:
   - packages/*
   - apps/*
+verifyDepsBeforeRun: error
+allowBuilds:
+  # The platform binary is already provided by the lockfile's optional dependency.
+  esbuild@0.28.2: false

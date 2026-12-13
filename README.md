@@ -1,5 +1,19 @@
 # Forgecrade
 
+## Avvio locale
+
+Su Linux usa Node.js 22.22.1, pnpm 11.25.0, Git con `merge-tree --write-tree` e `flock`. Esegui i comandi dalla radice del progetto. Al primo avvio, o dopo una modifica alle dipendenze, installa dal lockfile e verifica la migrazione SQLite.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm migrate
+pnpm run local
+```
+
+`pnpm run local` compila il progetto e avvia il servizio. Apri la [landing locale](http://127.0.0.1:4317/) e seleziona **Beta locale** per raggiungere la Dashboard **Attività locali**. Il servizio ascolta su loopback e salva il database in `.forgecrade/state.sqlite`. Per fermarlo usa Ctrl+C. Per gli avvii successivi basta `pnpm run local`. Con una build già pronta puoi avviare direttamente il servizio con `node apps/local/dist/cli.js serve`.
+
+Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutti i pacchetti già in cache puoi installare con `pnpm install --offline --frozen-lockfile`. Il workspace esclude il postinstall di esbuild 0.28.2 e usa il binario di piattaforma incluso tra le dipendenze opzionali fissate dal lockfile.
+
 ## Beta locale M5
 
 La [guida alla beta](docs/M5.md) descrive installazione offline, tre prove ripetibili, benchmark e recupero. Con le dipendenze già installate usa `pnpm run local` e apri [Attività locali](http://127.0.0.1:4317/beta). La dashboard legge i registri SQLite del task e del piano sintetici. Le decisioni possono modificare lo stato locale. La demo su `/app` resta separata.
@@ -17,7 +31,7 @@ La [guida M3](docs/M3.md) mostra come eseguire il piano su quattro moduli sintet
 La [guida M1](docs/M1.md) descrive il workspace pnpm, le decisioni locali e le prove di recupero. Con Node.js 22.22.1 e pnpm 11.25.0 esegui
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts
+pnpm install --frozen-lockfile
 pnpm run local
 ```
 
@@ -34,7 +48,7 @@ I due prototipi usano dati sintetici in memoria. Le azioni simulate non modifica
 Ambiente verificato con Node.js 22.22.1 e pnpm 11.25.0. Dalla radice del progetto esegui
 
 ```sh
-pnpm install --frozen-lockfile --ignore-scripts
+pnpm install --frozen-lockfile
 pnpm dev
 ```
 
