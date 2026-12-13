@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
 import {
@@ -96,6 +96,7 @@ const expected = { net: 100, tax: 22, total: 122, summary: 200 }
 
 class SymbolicDestination extends Error {}
 class ExpiredGate extends Error {}
+class ReplacedCheckout extends Error {}
 type RunGit = (args: string[], allowed?: number[]) => ReturnType<typeof git>
 
 export class InvoiceRepository {
@@ -533,17 +534,38 @@ export class InvoiceRepository {
       return false
     }
   }
-  protected publicationPaths(plan: Plan) {
-    return [this.toy.repo, ...plan.reviews.map((job) => this.#path(job))]
+  protected publicationPaths(plan: Plan): { checkouts: string[]; evidence: string[] } {
+    return {
+      checkouts: [this.toy.repo, ...plan.reviews.map((job) => this.#path(job))],
+      evidence: [],
+    }
   }
   #publicationSnapshot(plan: Plan) {
-    return this.publicationPaths(plan).flatMap((root) => {
+    const { checkouts, evidence } = this.publicationPaths(plan)
+    return [...checkouts, ...evidence].flatMap((root) => {
+      if (!lstatSync(root).isDirectory()) throw new ReplacedCheckout()
       const paths = [
         root,
         ...readdirSync(directory(root))
           .filter((file) => file !== '.git' || root !== this.toy.repo)
           .map((file) => join(root, file)),
       ]
+      if (checkouts.includes(root)) {
+        // A linked worktree's index lives in the common repository, outside the checkout.
+        const metadata = lstatSync(join(root, '.git'))
+        if (root === this.toy.repo ? !metadata.isDirectory() : !metadata.isFile())
+          throw new ReplacedCheckout()
+        const index = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).out
+        const common = join(this.toy.repo, '.git')
+        const expected = root === this.toy.repo ? common : join(common, 'worktrees')
+        const parent = directory(dirname(index))
+        ensure(
+          (root === this.toy.repo ? parent : dirname(parent)) === expected &&
+            index === join(parent, 'index'),
+        )
+        if (!lstatSync(index).isFile()) throw new ReplacedCheckout()
+        paths.push(index)
+      }
       return paths.map((path) => {
         const stat = lstatSync(path, { bigint: true })
         return [path, [stat.dev, stat.ino, stat.ctimeNs].map(String)]
@@ -551,7 +573,7 @@ export class InvoiceRepository {
     })
   }
   #digest(snapshot: unknown) {
-    return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+    return 'v2:' + createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
   }
   publicationDigest(plan: Plan) {
     return this.#digest(this.#publicationSnapshot(plan))
@@ -568,7 +590,9 @@ export class InvoiceRepository {
   }
   #observePublication(plan: Plan): string | null {
     const gate = plan.gate
-    if (!gate?.candidateSha || !plan.snapshot) return null
+    // Legacy approvals have no evidence about the index. Do not infer a mutation
+    // from a schema change or compensate a publication on that basis.
+    if (!gate?.candidateSha || !plan.snapshot?.startsWith('v2:')) return null
     return withFixtureLock(
       this.root,
       (fd) => {
@@ -582,7 +606,13 @@ export class InvoiceRepository {
           try {
             return this.publicationDigest(plan) === plan.snapshot
           } catch (error) {
-            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+            if (error instanceof ReplacedCheckout) return false
+            if (
+              error instanceof Error &&
+              'code' in error &&
+              (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+            )
+              return false
             throw error
           }
         }

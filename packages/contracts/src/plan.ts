@@ -89,6 +89,7 @@ export const DashboardStart = z.strictObject({
   action: z.enum(['start', 'reconcile', 'cancel']),
 })
 export type DashboardStart = z.infer<typeof DashboardStart>
+const publicationSnapshot = z.string().regex(/^(?:v2:)?[a-f0-9]{64}$/)
 const token = z.int().positive()
 const lease = z.strictObject({ token, pid: z.int().positive().max(4194304) })
 const event = z.strictObject({ at: time })
@@ -128,10 +129,7 @@ export const PlanEvent = z.discriminatedUnion('kind', [
   event.extend({
     kind: z.literal('decided'),
     decision: IntegrationDecision,
-    snapshot: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .optional(),
+    snapshot: publicationSnapshot.optional(),
   }),
   event.extend({ kind: z.literal('conflict') }),
   event.extend({ kind: z.literal('invalidated') }),
@@ -167,10 +165,7 @@ const state = z.strictObject({
   status: PlanStatus,
   gate: IntegrationGate.optional(),
   decision: IntegrationDecision.optional(),
-  snapshot: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
+  snapshot: publicationSnapshot.optional(),
   integratedSha: sha.optional(),
 })
 export type PlanState = z.infer<typeof state>

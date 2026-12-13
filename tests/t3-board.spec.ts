@@ -1,6 +1,14 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
@@ -17,13 +25,18 @@ const scenarios = [
   'publisher',
   'postcommit',
   'expired',
+  'empty',
+  'truncated',
+  'index',
+  'replace',
+  'postindex',
 ] as const
 
 for (const [index, scenario] of scenarios.entries()) {
   test('Invoice T3 da Dashboard con peer controllato · ' + scenario, async ({ page }, info) => {
     test.skip(info.project.name !== 'desktop' && scenario !== 'preflight')
     const root = mkdtempSync(join(tmpdir(), 'forgecrade-t3-browser-'))
-    const port = 4191 + index + (info.project.name === 'desktop' ? 0 : 10)
+    const port = 4191 + index + (info.project.name === 'desktop' ? 0 : 20)
     let child: ChildProcess | undefined
     const base = 'http://127.0.0.1:' + port
     async function start() {
@@ -78,12 +91,21 @@ for (const [index, scenario] of scenarios.entries()) {
         await reconcile.press('Enter')
         await expect(status).toBeFocused()
       }
-      if (scenario === 'unknown' || scenario === 'lost') {
+      if (['unknown', 'lost', 'empty', 'truncated'].includes(scenario)) {
         const effect = join(root, 'effects', 'controlled-tax-1.json')
         await expect.poll(() => existsSync(effect)).toBe(true)
         const receipts = join(root, 'invoice', 't3-receipts')
         expect(readdirSync(receipts).some((name) => name.endsWith('tax-1.receipt'))).toBe(false)
         await stop('SIGKILL')
+        if (scenario === 'empty' || scenario === 'truncated') {
+          const intent = readdirSync(receipts).find((n) => n.endsWith('tax-1.intent'))
+          if (!intent) throw new Error('Missing durable intent')
+          writeFileSync(
+            join(receipts, intent.replace(/intent$/, 'receipt')),
+            scenario === 'empty' ? '' : '{"output":',
+            { flag: 'wx' },
+          )
+        }
         await start()
         await page.goto(base)
         await page.getByRole('link', { name: 'Beta locale' }).click()
@@ -114,22 +136,31 @@ for (const [index, scenario] of scenarios.entries()) {
       const candidate = fields[fields.indexOf('SHA candidato testato e revisionato') + 1]
       expect(candidate).toMatch(/^[a-f0-9]{40}$/)
       await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
-      if (scenario === 'publisher' || scenario === 'postcommit') {
+      if (['publisher', 'postcommit', 'replace', 'postindex'].includes(scenario)) {
         await expect.poll(() => child?.signalCode).toBe('SIGKILL')
         expect(readFileSync(join(root, 'invoice', 'publish.log'), 'utf8')).toBe(candidate)
         expect(
           execFileSync('git', ['-C', repo, 'rev-parse', destination], { encoding: 'utf8' }).trim(),
         ).toBe(candidate)
+        const checkout = join(root, 'invoice', 'total-1')
+        if (scenario === 'replace') {
+          renameSync(checkout, checkout + '.saved')
+          writeFileSync(checkout, 'replacement')
+        }
+        if (scenario === 'postindex')
+          execFileSync('git', ['-C', checkout, 'update-index', '--chmod=+x', '--', 'total.txt'])
         await start()
         await page.goto(base)
         await page.getByRole('link', { name: 'Beta locale' }).click()
       }
-      if (scenario === 'postcommit') {
+      if (['postcommit', 'replace', 'postindex'].includes(scenario)) {
+        if (scenario === 'replace')
+          expect(readFileSync(join(root, 'invoice', 'total-1'), 'utf8')).toBe('replacement')
         await expect(status).toHaveText('Evidenza invalidata')
         expect(
           execFileSync('git', ['-C', repo, 'for-each-ref', destination], { encoding: 'utf8' }),
         ).toBe('')
-      } else if (scenario === 'mutated' || scenario === 'late') {
+      } else if (scenario === 'mutated' || scenario === 'late' || scenario === 'index') {
         await expect(page.getByText('Integrazione invalidata.', { exact: false })).toBeVisible()
         expect(JSON.parse(readFileSync(join(root, 'mutation.json'), 'utf8'))).toBe(candidate)
         expect(

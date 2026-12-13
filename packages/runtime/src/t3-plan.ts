@@ -1,6 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import {
   closeSync,
+  linkSync,
+  renameSync,
+  rmSync,
+  lstatSync,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -12,6 +17,7 @@ import { setTimeout } from 'node:timers/promises'
 import { z } from 'zod'
 import { CandidateReview, PlanTurn, type Job } from '@forgecrade/contracts'
 import { same, type Plan } from '@forgecrade/domain'
+import { withFixtureLock } from './fixture-lock.js'
 import { InvoiceRepository, agentBranch } from './invoice.js'
 import { directory, ensure } from './toy.js'
 
@@ -65,13 +71,21 @@ export interface T3PlanPort {
   interval(worktree: string): { startedAt: number; completedAt: number }
 }
 
-function durable(path: string, value: unknown) {
-  const fd = openSync(path, 'wx', 0o600)
+function durable(path: string, value: unknown, replace = false) {
+  // Stage in the same directory. link publishes without overwriting an existing intent.
+  const staging = path + '.' + randomUUID() + '.tmp'
+  const fd = openSync(staging, 'wx', 0o600)
   try {
-    writeFileSync(fd, JSON.stringify(value))
-    fsyncSync(fd)
+    try {
+      writeFileSync(fd, JSON.stringify(value))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    if (replace) renameSync(staging, path)
+    else linkSync(staging, path)
   } finally {
-    closeSync(fd)
+    rmSync(staging, { force: true })
   }
   const parent = openSync(join(path, '..'), 'r')
   try {
@@ -79,6 +93,12 @@ function durable(path: string, value: unknown) {
   } finally {
     closeSync(parent)
   }
+}
+
+function receiptBytes(path: string) {
+  const info = lstatSync(path)
+  ensure(info.isFile() && info.nlink === 1 && info.size <= 4096)
+  return readFileSync(path, 'utf8')
 }
 
 function taskKey({ task, attempt }: Job) {
@@ -121,7 +141,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
   #stored(binding: Intent) {
     const path = join(this.#receipts, binding.key)
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
-    const result = receipt.parse(JSON.parse(readFileSync(path + '.receipt', 'utf8')))
+    const result = receipt.parse(JSON.parse(receiptBytes(path + '.receipt')))
     ensure(result.turn.inputSha === binding.sha)
     this.verifyAgentWorktree(
       join(this.port.worktrees, result.turn.worktree),
@@ -152,7 +172,21 @@ export class T3InvoiceRepository extends InvoiceRepository {
     check?: () => void,
   ) {
     const path = join(this.#receipts, binding.key)
-    if (existsSync(path + '.receipt')) return this.#stored(binding)
+    const file = path + '.receipt'
+    let incomplete: string | undefined
+    if (existsSync(file)) {
+      // Legacy direct writes could leave only a JSON prefix. Never turn a broken
+      // receipt into permission to dispatch, even if its intent is missing.
+      ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
+      const bytes = receiptBytes(file)
+      try {
+        JSON.parse(bytes)
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error
+        incomplete = bytes
+      }
+      if (incomplete === undefined) return this.#stored(binding)
+    }
 
     const title = 'forgecrade ' + binding.key + ' ' + binding.sha
     const branch = agentBranch(binding.key, binding.dispatchVersion)
@@ -164,7 +198,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
       !existsSync(path + '.intent')
     )
       durable(path + '.preflight', { ...binding, branch })
-    if (!existsSync(path + '.intent')) {
+    if (incomplete === undefined && !existsSync(path + '.intent')) {
       ensure(
         same(preflight.parse(JSON.parse(readFileSync(path + '.preflight', 'utf8'))), {
           ...binding,
@@ -272,12 +306,17 @@ export class T3InvoiceRepository extends InvoiceRepository {
               completedAt,
             },
           })
-          try {
-            durable(path + '.receipt', result)
-          } catch (err) {
-            if (!(err instanceof Error && 'code' in err && err.code === 'EEXIST')) throw err
-            ensure(same(this.#stored(binding), result))
-          }
+          withFixtureLock(
+            this.root,
+            () => {
+              if (!existsSync(file)) durable(file, result, true)
+              else if (incomplete !== undefined && receiptBytes(file) === incomplete) {
+                ensure(JSON.stringify(result).startsWith(incomplete))
+                durable(file, result, true)
+              } else ensure(same(this.#stored(binding), result))
+            },
+            deadline,
+          )
           return result
         }
         ensure(['running', 'queued', 'idle', 'starting'].includes(thread.status))
@@ -333,9 +372,9 @@ export class T3InvoiceRepository extends InvoiceRepository {
     const paths = super.publicationPaths(plan)
     for (const review of [...plan.reviews, plan.candidate]) {
       if (!review?.turn) throw new Error('Missing worktree')
-      paths.push(join(this.port.worktrees, review.turn.worktree))
+      paths.checkouts.push(join(this.port.worktrees, review.turn.worktree))
     }
-    return [...paths, this.#receipts]
+    return { ...paths, evidence: [this.#receipts] }
   }
 
   override testedCandidate(plan: Plan) {

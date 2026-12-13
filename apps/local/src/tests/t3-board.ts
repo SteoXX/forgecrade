@@ -30,6 +30,11 @@ if (
     'publisher',
     'postcommit',
     'expired',
+    'empty',
+    'truncated',
+    'index',
+    'replace',
+    'postindex',
   ].includes(scenario ?? '')
 )
   throw new Error('Invalid controlled fixture configuration')
@@ -53,7 +58,7 @@ const load = (id: string): Effect => JSON.parse(readFileSync(join(effects, id + 
 let failPreparation = scenario === 'prepare'
 let offset = 0
 let failPreflight = scenario === 'preflight'
-const lose = scenario === 'lost' || scenario === 'unknown'
+const lose = ['lost', 'unknown', 'empty', 'truncated'].includes(scenario ?? '')
 const issuedHere = new Set<string>()
 const peer: T3PlanPort = {
   worktrees,
@@ -119,7 +124,7 @@ const peer: T3PlanPort = {
         ids
           .filter(
             (id) =>
-              id !== 'controlled-tax-1' || !lose || (scenario === 'lost' && !issuedHere.has(id)),
+              id !== 'controlled-tax-1' || !lose || (scenario !== 'unknown' && !issuedHere.has(id)),
           )
           .map(load),
       )
@@ -157,7 +162,7 @@ class TestInvoice extends T3InvoiceRepository {
 
   protected override publishCandidate(cwd: string, fd: number, input: unknown) {
     const outcome = super.publishCandidate(cwd, fd, input)
-    if (scenario === 'publisher' || scenario === 'postcommit') {
+    if (['publisher', 'postcommit', 'replace', 'postindex'].includes(scenario ?? '')) {
       const sha = this.target()
       if (!sha) throw new Error('Expected committed ref')
       writeFileSync(join(directory, 'publish.log'), sha, { flag: 'wx' })
@@ -174,9 +179,11 @@ class TestInvoice extends T3InvoiceRepository {
 
   override testedCandidate(plan: Parameters<T3InvoiceRepository['testedCandidate']>[0]) {
     const tested = super.testedCandidate(plan)
-    if (scenario === 'late' && plan.status === 'approved') {
+    if ((scenario === 'late' || scenario === 'index') && plan.status === 'approved') {
       writeFileSync(join(root ?? '', 'mutation.json'), JSON.stringify(tested.sha), { flag: 'wx' })
-      writeFileSync(join(tested.path, 'total.txt'), '999\n')
+      if (scenario === 'index')
+        execFileSync('git', ['-C', tested.path, 'update-index', '--chmod=+x', '--', 'total.txt'])
+      else writeFileSync(join(tested.path, 'total.txt'), '999\n')
     }
     return tested
   }
