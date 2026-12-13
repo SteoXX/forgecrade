@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 CONTROL = "/control/cli.sock"
 RUNTIME = os.environ.get("FORGECRADE_T3_HOME")
@@ -41,6 +42,12 @@ def shim():
     return 0
 
 
+def valid_lease(lease):
+    return (isinstance(lease, dict) and type(lease.get("token")) is int and
+            lease["token"] > 0 and type(lease.get("expiresAt")) is int and
+            time.time_ns() // 1000000 < lease["expiresAt"])
+
+
 async def cli(reader, writer):
     child = None
     try:
@@ -49,6 +56,12 @@ async def cli(reader, writer):
             return
         if args[:2] not in (["thread", "list"], ["thread", "show"], ["thread", "start"]):
             return
+        if args[:2] == ["thread", "start"]:
+            writer.write(b"authorize\n")
+            await writer.drain()
+            lease = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            if not valid_lease(lease) or reader.at_eof():
+                return
         child = await asyncio.create_subprocess_exec(
             T3, *args, "--base-dir", RUNTIME, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

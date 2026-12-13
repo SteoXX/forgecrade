@@ -45,6 +45,7 @@ const intent = z.strictObject({
   key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review)$/),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
+  dispatchVersion: z.literal(2).optional(),
 })
 type Intent = z.infer<typeof intent>
 const preflight = intent.extend({ branch: z.string() })
@@ -53,8 +54,13 @@ const receipt = z.strictObject({
   turn: PlanTurn,
 })
 
+const dispatchLease = z.strictObject({ token: z.int().positive(), expiresAt: z.int().positive() })
 export interface T3PlanPort {
-  cli(args: string[], signal: AbortSignal): Promise<string>
+  cli(
+    args: string[],
+    signal: AbortSignal,
+    authorize?: () => z.infer<typeof dispatchLease>,
+  ): Promise<string>
   worktrees: string
   interval(worktree: string): { startedAt: number; completedAt: number }
 }
@@ -89,7 +95,7 @@ const producers = {
 
 export class T3InvoiceRepository extends InvoiceRepository {
   readonly #receipts: string
-  #registration: Promise<void> | undefined
+  #availability: Promise<void> | undefined
 
   constructor(
     root: string,
@@ -103,7 +109,13 @@ export class T3InvoiceRepository extends InvoiceRepository {
   }
 
   #intent(plan: Plan, key: string, sha: string) {
-    return intent.parse({ version: 1, key: plan.seed.run + '-' + key, sha, model: 'gpt-6-luna' })
+    return intent.parse({
+      version: 1,
+      key: plan.seed.run + '-' + key,
+      sha,
+      model: 'gpt-6-luna',
+      ...(plan.seed.dispatchVersion && { dispatchVersion: plan.seed.dispatchVersion }),
+    })
   }
 
   #stored(binding: Intent) {
@@ -113,21 +125,21 @@ export class T3InvoiceRepository extends InvoiceRepository {
     ensure(result.turn.inputSha === binding.sha)
     this.verifyAgentWorktree(
       join(this.port.worktrees, result.turn.worktree),
-      agentBranch(binding.key),
+      agentBranch(binding.key, binding.dispatchVersion),
       binding.sha,
     )
     return result
   }
 
-  async #register() {
-    this.#registration ??= (async () => {
+  async #verifyProject() {
+    this.#availability ??= (async () => {
       const probe = ['thread', 'list', '--project', this.toy.repo, '--json']
       z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
     })()
     try {
-      await this.#registration
+      await this.#availability
     } catch (error) {
-      this.#registration = undefined
+      this.#availability = undefined
       throw error
     }
   }
@@ -143,10 +155,14 @@ export class T3InvoiceRepository extends InvoiceRepository {
     if (existsSync(path + '.receipt')) return this.#stored(binding)
 
     const title = 'forgecrade ' + binding.key + ' ' + binding.sha
-    const branch = agentBranch(binding.key)
+    const branch = agentBranch(binding.key, binding.dispatchVersion)
     let submit = false
     // Only a recorded preflight without a dispatch intent permits a first send on recovery.
-    if (!recovering && !existsSync(path + '.preflight') && !existsSync(path + '.intent'))
+    if (
+      (!recovering || binding.dispatchVersion === 2) &&
+      !existsSync(path + '.preflight') &&
+      !existsSync(path + '.intent')
+    )
       durable(path + '.preflight', { ...binding, branch })
     if (!existsSync(path + '.intent')) {
       ensure(
@@ -155,19 +171,18 @@ export class T3InvoiceRepository extends InvoiceRepository {
           branch,
         }),
       )
-      await this.#register()
+      await this.#verifyProject()
       signal.throwIfAborted()
       check?.()
-      try {
+      const authorize = () => {
+        signal.throwIfAborted()
+        const lease = dispatchLease.parse(check?.())
         durable(path + '.intent', binding)
+        const current = dispatchLease.parse(check?.())
+        ensure(current.token === lease.token)
         submit = true
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+        return current
       }
-    }
-    ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
-
-    if (submit) {
       await this.port
         .cli(
           [
@@ -190,12 +205,14 @@ export class T3InvoiceRepository extends InvoiceRepository {
             '--json',
           ],
           signal,
+          authorize,
         )
         .catch(() => undefined)
       // The public CLI has no deduplication key. The durable intent makes all
       // subsequent attempts observation-only, including a lost launch response.
     }
 
+    ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(submit ? 150_000 : 15_000)])
     while (!deadline.aborted) {
       const matches = z
@@ -270,6 +287,12 @@ export class T3InvoiceRepository extends InvoiceRepository {
     throw new Error('Unconfirmed T3 result')
   }
 
+  recoverPreparation(plan: Plan, job: Job, check: () => void) {
+    if (plan.seed.dispatchVersion !== 2 || this.hasCheckout(job)) return
+    const path = join(this.#receipts, plan.seed.run + '-' + taskKey(job))
+    ensure(!existsSync(path + '.intent') && !existsSync(path + '.receipt'))
+    this.prepare(job, check)
+  }
   override async compute(
     plan: Plan,
     job: Job,
@@ -328,6 +351,10 @@ export class T3InvoiceRepository extends InvoiceRepository {
   }
 
   async terminal(plan: Plan) {
+    if (plan.status === 'cancelling') {
+      const marker = join(this.#receipts, plan.seed.run + '.cancel')
+      if (!existsSync(marker)) durable(marker, { run: plan.seed.run })
+    }
     const keys = plan.pending.length ? plan.pending.map(taskKey) : ['review']
     const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(5000)])
     for (const key of keys) {
@@ -361,7 +388,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
         thread.latestRunId !== found.latestRunId ||
         thread.runCount !== 1 ||
         thread.pendingRequestCount !== 0 ||
-        thread.branch !== agentBranch(binding.key) ||
+        thread.branch !== agentBranch(binding.key, binding.dispatchVersion) ||
         thread.providerInstanceId !== 'codex' ||
         !['completed', 'failed', 'interrupted', 'cancelled'].includes(thread.status)
       )

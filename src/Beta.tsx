@@ -331,7 +331,7 @@ const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
 export default function Beta() {
-  const { data, now, state, refresh, decide, start, notice } = useDashboard()
+  const { data, now, state, refresh, decide, runPlanCommand, notice } = useDashboard()
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -392,7 +392,13 @@ export default function Beta() {
               : 'Registro non disponibile. Verifica il servizio locale e aggiorna.'}
           </p>
         ) : (
-          <Board data={data} now={now} state={state} decide={decide} start={start} />
+          <Board
+            data={data}
+            now={now}
+            state={state}
+            decide={decide}
+            runPlanCommand={runPlanCommand}
+          />
         )}
         <footer className="between">
           <p>
@@ -414,14 +420,14 @@ function Board({
   now,
   state,
   decide,
-  start,
-}: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide' | 'start'> & {
+  runPlanCommand,
+}: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide' | 'runPlanCommand'> & {
   data: Dashboard
 }) {
   const result = useRef<HTMLSpanElement>(null)
   function runPlan() {
     result.current?.focus()
-    start()
+    runPlanCommand(data.plan ? 'reconcile' : 'start')
   }
   const inboxButton = useRef<HTMLButtonElement>(null)
   const rowRef = useCallback((row: HTMLButtonElement | null) => {
@@ -572,6 +578,18 @@ function Board({
           ) : section === 'Piano' ? (
             <>
               <Modules plan={plan} />
+              {data.planner && ['running', 'reserved'].includes(plan.status) && (
+                <Button
+                  variant="outline"
+                  disabled={state !== 'online'}
+                  onClick={() => {
+                    result.current?.focus()
+                    runPlanCommand('cancel')
+                  }}
+                >
+                  Annulla piano
+                </Button>
+              )}
               {data.planner &&
                 plan.hold &&
                 ['reserved', 'running', 'cancelling'].includes(plan.status) && (

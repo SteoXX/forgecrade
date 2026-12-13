@@ -82,9 +82,9 @@ def turn_event(message):
     return identifier(params.get("threadId")), identifier(turn.get("id")), status
 
 
-def check_branch(branch):
+def check_branch(branch, cwd):
     # Compare against the exact branch authorized by the planner before dispatch.
-    key = branch.rsplit("/", 1)[-1]
+    key = branch.removeprefix("factory/").replace("/", "-")
     if not re.fullmatch(r"[a-z0-9-]{1,80}", key):
         raise ValueError("invalid branch key")
     directory = Path(os.environ["FORGECRADE_INVOICE"]) / "t3-receipts"
@@ -92,6 +92,16 @@ def check_branch(branch):
     intent = record(json.loads((directory / (key + ".intent")).read_bytes()))
     if scope.pop("branch", None) != branch or scope != intent or intent.get("key") != key:
         raise ValueError("unscoped branch")
+    head = subprocess.check_output(
+        ["/usr/bin/git", "-C", str(cwd), "rev-parse", "--verify", "HEAD"],
+        text=True, timeout=3,
+    ).strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", head) or head != intent.get("sha"):
+        raise ValueError("unexpected worktree HEAD")
+    marker = directory / (key[:36] + ".cancel")
+    if marker.exists():
+        raise ValueError("cancelled run")
+    return marker
 
 
 async def bridge(reader, writer, target, target_writer):
@@ -299,6 +309,25 @@ def isolated_codex():
     threads = {}
     active = {}
     lock = threading.Lock()
+    writes = threading.Lock()
+    markers = {}
+    interrupts = set()
+
+    def send(message):
+        with writes:
+            child.stdin.write(json.dumps(message).encode() + b"\n")
+            child.stdin.flush()
+
+    def interrupt_cancelled():
+        while child.poll() is None:
+            time.sleep(.1)
+            with lock:
+                for thread, (_, turn, _) in active.items():
+                    request_id = "forgecrade-interrupt-" + str(turn)
+                    if turn and request_id not in interrupts and markers[thread].exists():
+                        interrupts.add(request_id)
+                        send({"method": "turn/interrupt", "id": request_id,
+                              "params": {"threadId": thread, "turnId": turn}})
 
     def from_t3():
         try:
@@ -314,7 +343,7 @@ def isolated_codex():
                         ["/usr/bin/git", "-C", str(cwd), "symbolic-ref", "--short", "HEAD"],
                         text=True, timeout=3,
                     ).strip()
-                    check_branch(branch)
+                    marker = check_branch(branch, cwd)
                     params.pop("sandbox", None)
                     params.pop("sandboxPolicy", None)
                     params["approvalPolicy"] = "never"
@@ -323,6 +352,7 @@ def isolated_codex():
                         with lock:
                             if params["threadId"] in active:
                                 raise ValueError("duplicate turn")
+                            markers[params["threadId"]] = marker
                             active[params["threadId"]] = (cwd.name, None, None)
                         params["serviceTier"] = "default"
                         params["effort"] = "low"
@@ -333,8 +363,7 @@ def isolated_codex():
                         params.pop("serviceTier", None)
                         with lock:
                             pending_threads[message["id"]] = str(cwd)
-                child.stdin.write(json.dumps(message).encode() + b"\n")
-                child.stdin.flush()
+                send(message)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             child.terminate()
         finally:
@@ -345,11 +374,14 @@ def isolated_codex():
 
     signal.signal(signal.SIGTERM, terminate)
     threading.Thread(target=from_t3, daemon=True).start()
+    threading.Thread(target=interrupt_cancelled, daemon=True).start()
     try:
         for line in child.stdout:
             message = frame(line)
             method = message.get("method")
             with lock:
+                if message.get("id") in interrupts:
+                    continue
                 cwd = pending_threads.pop(message.get("id"), None)
                 if cwd and "result" in message:
                     threads[thread_result(message)] = cwd
@@ -369,7 +401,9 @@ def isolated_codex():
                         active[thread] = (name, turn, started)
                     elif expected != turn or started is None:
                         raise ValueError("unconfirmed turn")
-                    elif status == "completed":
+                    elif status != "completed":
+                        del active[thread]
+                    else:
                         del active[thread]
                         with (intervals / (name + ".json")).open("x") as output:
                             json.dump({"startedAt": started, "completedAt": now()}, output)

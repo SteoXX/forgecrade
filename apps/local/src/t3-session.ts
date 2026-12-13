@@ -44,7 +44,7 @@ function running(child: ChildProcess) {
   return child.pid !== undefined && child.exitCode === null && child.signalCode === null
 }
 
-export function t3Session(directory: string, invoice: string, lifetime: AbortSignal) {
+export function t3Session(directory: string, invoice: string, lifetime: AbortSignal): T3PlanPort {
   const t3 = file(process.env.FORGECRADE_T3_BINARY, true)
   const codex = file(process.env.FORGECRADE_CODEX_BINARY, true)
   file(join(dirname(codex), 'codex-code-mode-host'), true)
@@ -184,17 +184,21 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
     }
     throw new Error('Private T3 session unavailable')
   }
+  function resetTransport() {
+    server?.kill()
+    proxy?.kill()
+    server = undefined
+    proxy = undefined
+    startup = undefined
+    for (const path of [control, join(socket, 'broker', 'codex.sock'), join(socket, 'proxy.sock')])
+      rmSync(path, { force: true })
+  }
   async function ready() {
+    lifetime.throwIfAborted()
+    if (startup) await startup
+    if (server && proxy && (!running(server) || !running(proxy))) resetTransport()
     startup ??= start().catch((error) => {
-      server?.kill()
-      proxy?.kill()
-      for (const path of [
-        control,
-        join(socket, 'broker', 'codex.sock'),
-        join(socket, 'proxy.sock'),
-      ])
-        rmSync(path, { force: true })
-      startup = undefined
+      resetTransport()
       throw error
     })
     await startup
@@ -207,7 +211,7 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
         JSON.parse(readFileSync(join(directory, 'intervals', worktree + '.json'), 'utf8')),
       )
     },
-    async cli(args, signal) {
+    async cli(args, signal, authorize) {
       await ready()
       if (!server || !running(server)) throw new Error('Private T3 session ended')
       const request = AbortSignal.any([lifetime, signal])
@@ -215,16 +219,28 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
       return new Promise<string>((resolve, reject) => {
         const client = createConnection({ path: control, signal: request })
         let output = ''
+        let waiting = !!authorize
         client.setEncoding('utf8')
         client.setTimeout(15000, () => client.destroy(new Error('T3 timeout')))
         client.on('connect', () => client.write(JSON.stringify(args) + '\n'))
         client.on('data', (chunk) => {
           output += chunk
+          if (waiting && output.includes('\n')) {
+            waiting = false
+            try {
+              request.throwIfAborted()
+              if (output !== 'authorize\n' || !authorize) throw new Error('Invalid T3 handshake')
+              output = ''
+              client.write(JSON.stringify(authorize()) + '\n')
+            } catch {
+              client.destroy(new Error('T3 dispatch rejected'))
+            }
+          }
           if (output.length > 256000) client.destroy(new Error('Oversized T3 reply'))
         })
         client.on('error', reject)
         client.on('end', () => (output ? resolve(output) : reject(new Error('T3 command failed'))))
       })
     },
-  } satisfies T3PlanPort
+  }
 }

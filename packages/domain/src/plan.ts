@@ -167,7 +167,13 @@ export function replayPlan(events: PlanEvent[]): Plan {
         throw new Conflict('Duplicate plan')
       case 'dashboard-requested':
         requirePlan(event.command.run === seed.run && !controls.has(event.command.key))
-        requirePlan(event.command.action === 'start' ? index === 1 : !!plan.hold)
+        requirePlan(
+          event.command.action === 'start'
+            ? index === 1
+            : event.command.action === 'cancel'
+              ? seed.runtime === 't3'
+              : !!plan.hold,
+        )
         controls.add(event.command.key)
         break
       case 'candidate-reserved':
@@ -342,6 +348,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
             same(plan.gate, event.decision.gate) &&
             at < event.decision.gate.expiresAt,
         )
+        if (event.snapshot) plan.snapshot = event.snapshot
         plan.decision = event.decision
         plan.status = event.decision.choice === 'approve' ? 'approved' : 'rejected'
         break

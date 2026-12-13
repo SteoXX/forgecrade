@@ -84,8 +84,8 @@ function objectHeader(row: string) {
 function moduleFile(plan: Plan, task: ModuleId) {
   return (plan.seed.scenario === 'conflict' && task === 'summary' ? 'total' : task) + '.txt'
 }
-export function agentBranch(key: string) {
-  return 'factory/' + key
+export function agentBranch(key: string, version?: 2) {
+  return 'factory/' + (version === 2 ? key.slice(0, 36) + '/' + key.slice(37) : key)
 }
 function name(job: Job) {
   return job.task + '-' + job.attempt
@@ -221,6 +221,9 @@ export class InvoiceRepository {
     ensure(!existsSync(path))
     this.#write(this.toy.repo, ['worktree', 'add', '-q', '--detach', path, input], check)
     ensure(this.#head(job) === input && this.#clean(job))
+  }
+  protected hasCheckout(job: Job) {
+    return existsSync(this.#path(job))
   }
   prepared(job: Job) {
     const head = this.#head(job)
@@ -533,7 +536,81 @@ export class InvoiceRepository {
   protected publicationPaths(plan: Plan) {
     return [this.toy.repo, ...plan.reviews.map((job) => this.#path(job))]
   }
-  integrate(plan: Plan, now: () => number, owner: boolean) {
+  #publicationSnapshot(plan: Plan) {
+    return this.publicationPaths(plan).flatMap((root) => {
+      const paths = [
+        root,
+        ...readdirSync(directory(root))
+          .filter((file) => file !== '.git' || root !== this.toy.repo)
+          .map((file) => join(root, file)),
+      ]
+      return paths.map((path) => {
+        const stat = lstatSync(path, { bigint: true })
+        return [path, [stat.dev, stat.ino, stat.ctimeNs].map(String)]
+      })
+    })
+  }
+  #digest(snapshot: unknown) {
+    return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+  }
+  publicationDigest(plan: Plan) {
+    return this.#digest(this.#publicationSnapshot(plan))
+  }
+  protected publishCandidate(cwd: string, fd: number, input: unknown): 'observe' | 'rejected' {
+    const result = spawnSync('/usr/bin/python3', [publishScript], {
+      cwd: directory(cwd),
+      env: fixtureEnv,
+      timeout: 5000,
+      stdio: ['pipe', 'ignore', 'ignore', fd],
+      input: JSON.stringify(input),
+    })
+    return !result.error && result.status === 2 ? 'rejected' : 'observe'
+  }
+  #observePublication(plan: Plan): string | null {
+    const gate = plan.gate
+    if (!gate?.candidateSha || !plan.snapshot) return null
+    return withFixtureLock(
+      this.root,
+      (fd) => {
+        const current = this.target()
+        if (!current) return null
+        if (current !== gate.candidateSha) return 'invalidated'
+        // The SHA alone cannot prove which decision created this ref.
+        const evidence = this.#git('reflog', 'show', '-1', '--format=%H %gs', destination)
+        if (evidence !== current + ' forgecrade-' + gate.id) return null
+        const matches = () => {
+          try {
+            return this.publicationDigest(plan) === plan.snapshot
+          } catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+            throw error
+          }
+        }
+        if (matches()) {
+          if (
+            !this.#readableSnapshot(
+              current,
+              snapshotFiles.filter((f) => f !== 'summary.txt'),
+            )
+          )
+            return null
+          if (this.target() !== current) return null
+          if (matches()) return current
+        }
+        // A publication interrupted before the final check must compensate on restart too.
+        git(
+          this.toy.repo,
+          ['update-ref', '--no-deref', '-d', destination, current],
+          undefined,
+          [0],
+          fd,
+        )
+        return 'invalidated'
+      },
+      this.signal,
+    )
+  }
+  integrate(plan: Plan, now: () => number, owner: boolean): string | null {
     const gate = plan.gate
     if (
       !gate ||
@@ -551,15 +628,8 @@ export class InvoiceRepository {
       throw error
     }
     if (gate.candidateSha) {
-      if (current) {
-        if (owner || current !== gate.candidateSha) return 'invalidated'
-        return this.#readableSnapshot(
-          current,
-          snapshotFiles.filter((f) => f !== 'summary.txt'),
-        )
-          ? current
-          : null
-      }
+      if (current) return owner ? 'invalidated' : this.#observePublication(plan)
+      let attempted = false
       const check = () => {
         this.signal?.throwIfAborted()
         if (this.testedCandidate(plan).sha !== gate.candidateSha || now() >= gate.expiresAt)
@@ -577,13 +647,16 @@ export class InvoiceRepository {
           if (!review.turn) throw new Error('Missing agent worktree')
           return (
             'verify refs/heads/' +
-            agentBranch(plan.seed.run + '-' + name(review)) +
+            agentBranch(plan.seed.run + '-' + name(review), plan.seed.dispatchVersion) +
             ' ' +
             oid(review.turn.inputSha)
           )
         })
         refs.push(
-          'verify refs/heads/' + agentBranch(plan.seed.run + '-review') + ' ' + gate.candidateSha,
+          'verify refs/heads/' +
+            agentBranch(plan.seed.run + '-review', plan.seed.dispatchVersion) +
+            ' ' +
+            gate.candidateSha,
         )
         const updates = [
           'verify refs/heads/main ' + oid(gate.baseSha),
@@ -591,45 +664,33 @@ export class InvoiceRepository {
           ...refs,
           'create ' + destination + ' ' + oid(gate.candidateSha),
         ].join('\n')
-        withFixtureLock(
+        const outcome = withFixtureLock(
           this.root,
           (fd) => {
-            const snapshot = this.publicationPaths(plan).flatMap((root) => {
-              const paths = [
-                root,
-                ...readdirSync(directory(root))
-                  .filter((file) => file !== '.git' || root !== this.toy.repo)
-                  .map((file) => join(root, file)),
-              ]
-              return paths.map((path) => {
-                const stat = lstatSync(path, { bigint: true })
-                ensure(stat.isFile() || path === root)
-                return [path, [stat.dev, stat.ino, stat.ctimeNs].map(String)]
-              })
-            })
+            const snapshot = this.#publicationSnapshot(plan)
+            ensure(this.#digest(snapshot) === plan.snapshot)
             check()
-            const result = spawnSync('/usr/bin/python3', [publishScript], {
-              cwd: directory(this.#path(total)),
-              env: fixtureEnv,
-              timeout: 5000,
-              stdio: ['pipe', 'ignore', 'ignore', fd],
-              input: JSON.stringify({
-                snapshot,
-                updates,
-                options: gitOptions,
-                destination,
-                sha: gate.candidateSha,
-                expiresAt: gate.expiresAt,
-              }),
+            attempted = true
+            return this.publishCandidate(this.#path(total), fd, {
+              snapshot,
+              updates,
+              options: gitOptions,
+              expiresAt: gate.expiresAt,
+              gate: gate.id,
             })
-            ensure(!result.error && result.status === 0)
           },
           this.signal,
         )
-        return this.target() === gate.candidateSha ? gate.candidateSha : null
+        if (outcome === 'rejected' && !this.target()) return 'invalidated'
       } catch {
         this.signal?.throwIfAborted()
-        return 'invalidated'
+        if (!attempted) return 'invalidated'
+      }
+      try {
+        return this.#observePublication(plan)
+      } catch {
+        this.signal?.throwIfAborted()
+        return null
       }
     }
     // Reconcile a published effect from approved objects even if a checkout has since changed.

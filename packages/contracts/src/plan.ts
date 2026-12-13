@@ -86,7 +86,7 @@ export const DashboardStart = z.strictObject({
   project: z.literal('invoice-toy'),
   run: z.uuid(),
   key: z.uuid(),
-  action: z.enum(['start', 'reconcile']),
+  action: z.enum(['start', 'reconcile', 'cancel']),
 })
 export type DashboardStart = z.infer<typeof DashboardStart>
 const token = z.int().positive()
@@ -101,6 +101,7 @@ export const PlanEvent = z.discriminatedUnion('kind', [
     graph: Graph,
     limits: PlanLimits.optional(),
     runtime: z.literal('t3').optional(),
+    dispatchVersion: z.literal(2).optional(),
     reviewerLease: z.literal(true).optional(),
   }),
   event.extend({
@@ -124,7 +125,14 @@ export const PlanEvent = z.discriminatedUnion('kind', [
   event.extend({ kind: z.literal('candidate-reviewed'), review: CandidateReview }),
   event.extend({ kind: z.literal('candidate-paused') }),
   event.extend({ kind: z.literal('requested'), gate: IntegrationGate }),
-  event.extend({ kind: z.literal('decided'), decision: IntegrationDecision }),
+  event.extend({
+    kind: z.literal('decided'),
+    decision: IntegrationDecision,
+    snapshot: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+  }),
   event.extend({ kind: z.literal('conflict') }),
   event.extend({ kind: z.literal('invalidated') }),
   event.extend({ kind: z.literal('integrated'), sha }),
@@ -159,6 +167,10 @@ const state = z.strictObject({
   status: PlanStatus,
   gate: IntegrationGate.optional(),
   decision: IntegrationDecision.optional(),
+  snapshot: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   integratedSha: sha.optional(),
 })
 export type PlanState = z.infer<typeof state>
@@ -192,31 +204,33 @@ export const InvoiceChange = z.strictObject({
   after: numeric,
 })
 export type InvoiceChange = z.infer<typeof InvoiceChange>
-export const BrowserPlan = state.omit({ lease: true, decision: true, reviews: true }).extend({
-  reviews: z.array(Review.extend({ change: InvoiceChange.nullable() })).max(8),
-  log: z
-    .array(
-      z.strictObject({
-        sequence: token,
-        at: time,
-        kind: z.enum(PlanEvent.options.map((option) => option.shape.kind.value)),
-        detail: z
-          .enum([
-            'pause',
-            'resume',
-            'cancel',
-            'approve',
-            'reject',
-            'uncertain',
-            'interrupted',
-            'expired',
-            'turns',
-            'duration',
-          ])
-          .optional(),
-      }),
-    )
-    .min(1)
-    .max(40),
-})
+export const BrowserPlan = state
+  .omit({ snapshot: true, lease: true, decision: true, reviews: true })
+  .extend({
+    reviews: z.array(Review.extend({ change: InvoiceChange.nullable() })).max(8),
+    log: z
+      .array(
+        z.strictObject({
+          sequence: token,
+          at: time,
+          kind: z.enum(PlanEvent.options.map((option) => option.shape.kind.value)),
+          detail: z
+            .enum([
+              'pause',
+              'resume',
+              'cancel',
+              'approve',
+              'reject',
+              'uncertain',
+              'interrupted',
+              'expired',
+              'turns',
+              'duration',
+            ])
+            .optional(),
+        }),
+      )
+      .min(1)
+      .max(40),
+  })
 export type BrowserPlan = z.infer<typeof BrowserPlan>

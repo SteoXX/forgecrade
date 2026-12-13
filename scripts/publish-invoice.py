@@ -20,7 +20,8 @@ def unchanged(snapshot):
 def publish(request):
     git = ["git", *request["options"], "update-ref", "--no-deref"]
     snapshot = request["snapshot"]
-    with subprocess.Popen([*git, "--stdin"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tx:
+    args = [*git, "--create-reflog", "-m", "forgecrade-" + request["gate"], "--stdin"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tx:
         def command(text, expected):
             tx.stdin.write((text + "\n").encode())
             tx.stdin.flush()
@@ -33,16 +34,11 @@ def publish(request):
         # removal and rename, even changes reverted since the approval check.
         if not unchanged(snapshot) or time.time_ns() // 1000000 >= request["expiresAt"]:
             command("abort", "abort")
-            return False
+            return 2
         command("commit", "commit")
-    if tx.returncode:
-        return False
-    if unchanged(snapshot):
-        return True
-    # A non-cooperating writer raced the commit itself. Never remove a replacement.
-    subprocess.run([*git, "-d", request["destination"], request["sha"]], check=True)
-    return False
+    # The coordinator checks the durable approval snapshot even after a crash.
+    return tx.returncode
 
 
 if __name__ == "__main__":
-    sys.exit(0 if publish(json.load(sys.stdin)) else 1)
+    sys.exit(publish(json.load(sys.stdin)))

@@ -6,7 +6,18 @@ import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 
 const destination = 'refs/forgecrade/private/invoice'
-const scenarios = ['lost', 'unknown', 'mutated', 'late', 'preflight'] as const
+const scenarios = [
+  'lost',
+  'unknown',
+  'mutated',
+  'late',
+  'preflight',
+  'prepare',
+  'cancel',
+  'publisher',
+  'postcommit',
+  'expired',
+] as const
 
 for (const [index, scenario] of scenarios.entries()) {
   test('Invoice T3 da Dashboard con peer controllato · ' + scenario, async ({ page }, info) => {
@@ -42,7 +53,25 @@ for (const [index, scenario] of scenarios.entries()) {
       const status = page.locator('.inspector [aria-live="polite"]').first()
       await page.getByRole('button', { name: 'Avvia piano con Codex' }).press('Enter')
       await expect(status).toBeFocused()
-      if (scenario === 'preflight') {
+      if (scenario === 'cancel') {
+        await expect.poll(() => readdirSync(join(root, 'effects')).length).toBe(2)
+        await page.getByRole('button', { name: 'Annulla piano' }).press('Enter')
+        await expect(status).toHaveText('Piano annullato')
+        expect(
+          readdirSync(join(root, 'invoice', 't3-receipts')).filter((n) => n.endsWith('.cancel')),
+        ).toHaveLength(1)
+        expect(existsSync(join(root, 'commits.log'))).toBe(false)
+        return
+      }
+      if (scenario === 'expired') {
+        await expect(status).toContainText('Da riconciliare')
+        expect(existsSync(join(root, 'submissions.log'))).toBe(false)
+        expect(
+          readdirSync(join(root, 'invoice', 't3-receipts')).some((n) => n.endsWith('.intent')),
+        ).toBe(false)
+        return
+      }
+      if (scenario === 'preflight' || scenario === 'prepare') {
         const reconcile = page.getByRole('button', { name: 'Riconcilia piano' })
         await expect(reconcile).toBeVisible()
         expect(readdirSync(join(root, 'effects'))).toHaveLength(0)
@@ -85,7 +114,22 @@ for (const [index, scenario] of scenarios.entries()) {
       const candidate = fields[fields.indexOf('SHA candidato testato e revisionato') + 1]
       expect(candidate).toMatch(/^[a-f0-9]{40}$/)
       await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
-      if (scenario === 'mutated' || scenario === 'late') {
+      if (scenario === 'publisher' || scenario === 'postcommit') {
+        await expect.poll(() => child?.signalCode).toBe('SIGKILL')
+        expect(readFileSync(join(root, 'invoice', 'publish.log'), 'utf8')).toBe(candidate)
+        expect(
+          execFileSync('git', ['-C', repo, 'rev-parse', destination], { encoding: 'utf8' }).trim(),
+        ).toBe(candidate)
+        await start()
+        await page.goto(base)
+        await page.getByRole('link', { name: 'Beta locale' }).click()
+      }
+      if (scenario === 'postcommit') {
+        await expect(status).toHaveText('Evidenza invalidata')
+        expect(
+          execFileSync('git', ['-C', repo, 'for-each-ref', destination], { encoding: 'utf8' }),
+        ).toBe('')
+      } else if (scenario === 'mutated' || scenario === 'late') {
         await expect(page.getByText('Integrazione invalidata.', { exact: false })).toBeVisible()
         expect(JSON.parse(readFileSync(join(root, 'mutation.json'), 'utf8'))).toBe(candidate)
         expect(

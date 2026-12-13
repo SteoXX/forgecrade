@@ -39,6 +39,8 @@ type Repository = Pick<
   | 'integrate'
 > & {
   reviewCandidate?: (plan: Plan, signal: AbortSignal, check: () => void) => Promise<CandidateReview>
+  recoverPreparation?: (plan: Plan, job: Plan['pending'][number], check: () => void) => void
+  publicationDigest?: InvoiceRepository['publicationDigest']
   terminal?: (plan: Plan) => Promise<boolean>
 }
 
@@ -67,6 +69,23 @@ export class Planner {
       }
       const at = now()
       const receipt: PlanEvent = { kind: 'dashboard-requested', at, command }
+      if (command.action === 'cancel') {
+        if (
+          !this.git.reviewCandidate ||
+          plan?.seed.run !== command.run ||
+          plan.seed.runtime !== 't3'
+        )
+          throw new Conflict('Wrong live run')
+        const { run } = command
+        return [
+          receipt,
+          {
+            kind: 'controlled',
+            at,
+            command: { key: randomUUID(), run, actor: 'local-reviewer', action: 'cancel' },
+          },
+        ]
+      }
       if (command.action === 'start' && !plan) {
         const live = !!this.git.reviewCandidate
         return [
@@ -78,7 +97,7 @@ export class Planner {
             scenario: 'standard',
             graph: live ? codexInvoiceGraph : invoiceGraph,
             limits: defaultLimits,
-            ...(live && { runtime: 't3' as const, reviewerLease: true }),
+            ...(live && { runtime: 't3' as const, reviewerLease: true, dispatchVersion: 2 }),
           },
           receipt,
         ]
@@ -130,7 +149,7 @@ export class Planner {
         kind: 'planned',
         at: now(),
         graph: runtime ? codexInvoiceGraph : invoiceGraph,
-        ...(runtime && { runtime, reviewerLease: true }),
+        ...(runtime && { runtime, reviewerLease: true, dispatchVersion: 2 }),
         run: randomUUID(),
         baseSha: this.git.provision(),
         scenario,
@@ -240,11 +259,22 @@ export class Planner {
       }
     }, 50)
     const workers: Promise<string>[] = []
-    const beforeDispatch = () =>
-      this.journal.change((current, now) => {
-        if (!active(current, now()) || current.paused) throw new Conflict('Lost worker lease')
-        return null
-      })
+    const beforeDispatch = () => {
+      const current = required(
+        this.journal.change((plan, now) => {
+          if (!active(plan, now()) || plan.paused) throw new Conflict('Lost worker lease')
+          return null
+        }).plan,
+      )
+      if (!current.lease) throw new Conflict('Missing worker lease')
+      return {
+        token,
+        expiresAt: Math.min(
+          current.lease.expiresAt,
+          current.seed.at + (current.seed.limits?.durationMs ?? Infinity),
+        ),
+      }
+    }
     let reviewing = false
     try {
       const snapshot = required(this.journal.change(() => null).plan)
@@ -262,11 +292,10 @@ export class Planner {
       } else {
         this.journal.change((plan, now) => {
           if (!active(plan, now())) return null
-          if (!recovering) {
-            for (const job of plan.pending) {
-              if (!active(plan, now())) return null
-              this.git.prepare(job, guard(plan, now))
-            }
+          for (const job of plan.pending) {
+            if (!active(plan, now())) return null
+            if (recovering) this.git.recoverPreparation?.(plan, job, guard(plan, now))
+            else this.git.prepare(job, guard(plan, now))
           }
           for (const job of plan.pending) {
             if (!active(plan, now())) break
@@ -368,10 +397,19 @@ export class Planner {
       if (plan?.decision && same(plan.decision, decision)) return null
       if (plan?.status !== 'awaiting_approval' || plan.paused || !same(plan.gate, decision.gate))
         throw new Conflict('Stale decision')
+      let snapshot: string | undefined
+      if (decision.choice === 'approve' && decision.gate.candidateSha) {
+        try {
+          snapshot = this.git.publicationDigest?.(plan)
+        } catch {
+          return { kind: 'invalidated', at: now() }
+        }
+        if (!snapshot) return { kind: 'invalidated', at: now() }
+      }
       const valid = this.#valid(plan)
       const at = now()
       if (!valid || at >= decision.gate.expiresAt) return { kind: 'invalidated', at }
-      return { kind: 'decided', decision, at }
+      return { kind: 'decided', decision, at, ...(snapshot && { snapshot }) }
     })
     const plan = required(result.plan)
     if (plan.status !== 'approved') return plan

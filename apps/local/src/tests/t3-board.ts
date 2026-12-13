@@ -19,7 +19,18 @@ const [, , root, rawPort, scenario] = process.argv
 if (
   !root ||
   !rawPort ||
-  !['lost', 'unknown', 'mutated', 'late', 'preflight'].includes(scenario ?? '')
+  ![
+    'lost',
+    'unknown',
+    'mutated',
+    'late',
+    'preflight',
+    'prepare',
+    'cancel',
+    'publisher',
+    'postcommit',
+    'expired',
+  ].includes(scenario ?? '')
 )
   throw new Error('Invalid controlled fixture configuration')
 const port = Number(rawPort)
@@ -39,6 +50,8 @@ type Effect = {
   output: string
 }
 const load = (id: string): Effect => JSON.parse(readFileSync(join(effects, id + '.json'), 'utf8'))
+let failPreparation = scenario === 'prepare'
+let offset = 0
 let failPreflight = scenario === 'preflight'
 const lose = scenario === 'lost' || scenario === 'unknown'
 const issuedHere = new Set<string>()
@@ -47,10 +60,16 @@ const peer: T3PlanPort = {
   interval() {
     return { startedAt: 10, completedAt: 20 }
   },
-  async cli(args, signal) {
+  async cli(args, signal, authorize) {
     signal.throwIfAborted()
     const [noun, verb] = args
     if (noun === 'thread' && verb === 'start') {
+      if (!authorize) throw new Error('Missing lease')
+      if (scenario === 'expired') {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        offset = 9000
+      }
+      authorize()
       const field = (name: string) => {
         const value = args[args.indexOf(name) + 1]
         if (!value) throw new Error('Missing fixture argument')
@@ -62,7 +81,7 @@ const peer: T3PlanPort = {
       const repo = args[2]
       if (!repo || repo !== join(directory, 'repo') || !/^[a-f0-9]{40}$/.test(input))
         throw new Error('Unexpected fixture repository')
-      const task = /-(net-1|tax-1|total-1|review)$/.exec(branch)?.[1]
+      const task = /\/(net-1|tax-1|total-1|review)$/.exec(branch)?.[1]
       if (!task) throw new Error('Unexpected task')
       appendFileSync(join(effects, '../submissions.log'), task + '\n')
       const id = 'controlled-' + task
@@ -110,7 +129,11 @@ const peer: T3PlanPort = {
       return JSON.stringify({
         thread: {
           ...thread,
-          status: 'completed',
+          status:
+            scenario === 'cancel' &&
+            !readdirSync(join(directory, 't3-receipts')).some((name) => name.endsWith('.cancel'))
+              ? 'running'
+              : 'completed',
           providerInstanceId: 'codex',
           model: 'gpt-6-luna',
           runCount: 1,
@@ -124,6 +147,26 @@ const peer: T3PlanPort = {
   },
 }
 class TestInvoice extends T3InvoiceRepository {
+  override prepare(...args: Parameters<T3InvoiceRepository['prepare']>) {
+    if (failPreparation && args[0].task === 'tax') {
+      failPreparation = false
+      throw new Error('Temporary preparation failure')
+    }
+    return super.prepare(...args)
+  }
+
+  protected override publishCandidate(cwd: string, fd: number, input: unknown) {
+    const outcome = super.publishCandidate(cwd, fd, input)
+    if (scenario === 'publisher' || scenario === 'postcommit') {
+      const sha = this.target()
+      if (!sha) throw new Error('Expected committed ref')
+      writeFileSync(join(directory, 'publish.log'), sha, { flag: 'wx' })
+      if (scenario === 'postcommit') writeFileSync(join(cwd, 'total.txt'), '999\n')
+      process.kill(process.pid, 'SIGKILL')
+    }
+    return outcome
+  }
+
   override commit(...args: Parameters<T3InvoiceRepository['commit']>) {
     appendFileSync(join(effects, '../commits.log'), args[1].task + '\n')
     return super.commit(...args)
@@ -152,7 +195,7 @@ class TestInvoice extends T3InvoiceRepository {
   }
 }
 
-const store = new Store(join(root, 'state.sqlite'))
+const store = new Store(join(root, 'state.sqlite'), () => Date.now() + offset)
 const toy = new ToyRepository(root)
 const task = new TaskService(store.journal, toy, new ToyPeer(toy))
 const board = dashboard(task, store.plans, new TestInvoice(directory, peer, lifetime.signal))

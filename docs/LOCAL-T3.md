@@ -30,13 +30,19 @@ Apri la [landing locale](http://127.0.0.1:4317/), seleziona **Beta locale** e **
 
 ## Esecuzione e recupero
 
-Avvio e riconciliazione usano comandi distinti, legati a progetto, run e chiave di idempotenza. Lo stesso comando restituisce lo stato registrato. Cambiare il payload riutilizzando la chiave produce un conflitto. ForgeCrade prenota i task in SQLite, inclusa la revisione indipendente. Ogni prenotazione consuma il budget prima dell’invio e richiede una lease valida. Il percorso nominale richiede quattro turni. T3 crea i thread e i worktree sullo SHA passato dalla prenotazione. I turni GPT-6 Luna low leggono i file della fixture e restituiscono i risultati. ForgeCrade registra i commit dei produttori dopo la verifica della risposta e controlla i file e i valori del candidato finale. Un thread separato esamina il candidato in un proprio worktree in sola lettura. Il gate registra lo SHA già testato e revisionato. Al consumo della decisione ForgeCrade ricontrolla le revisioni e usa una transazione Git che verifica la base, HEAD del candidato e i rami dei thread prima di creare la ref privata.
+Avvio, annullamento e riconciliazione usano comandi distinti, legati a progetto, run e chiave di idempotenza. Lo stesso comando restituisce lo stato registrato. Cambiare il payload riutilizzando la chiave produce un conflitto. ForgeCrade prenota i task in SQLite, inclusa la revisione indipendente. Ogni prenotazione consuma il budget prima dell’invio e richiede una lease valida. Il percorso nominale richiede quattro turni. T3 crea i thread e i worktree sullo SHA passato dalla prenotazione. I turni GPT-6 Luna low leggono i file della fixture e restituiscono i risultati. ForgeCrade registra i commit dei produttori dopo la verifica della risposta e controlla i file e i valori del candidato finale. Un thread separato esamina il candidato in un proprio worktree in sola lettura. Il gate registra lo SHA già testato e revisionato. Al consumo della decisione ForgeCrade ricontrolla le revisioni e usa una transazione Git che verifica la base, HEAD del candidato e i rami dei thread prima di creare la ref privata.
 
 Il server T3 e la CLI girano insieme in Bubblewrap con rete privata e solo loopback. Il bundle T3 è montato in sola lettura. Le scritture persistenti sono limitate al repository sintetico e alle directory dedicate di T3. Il server registra la fixture con `--auto-bootstrap-project-from-cwd`. Un errore di lettura non attiva `project add`. Il planner invoca la CLI attraverso un socket Unix privato. Un secondo socket collega lo standard input e lo standard output del ponte Codex senza esporre a T3 il file di autenticazione.
 
 Il processo Codex usa una radice separata e worktree montati in sola lettura. Il suo profilo limita le chiamate dei tool a letture senza rete o approvazioni e maschera il file di autenticazione. Il launcher verifica questi limiti all'avvio del processo. Il proxy del processo accetta tunnel TLS per `chatgpt.com:443` e `auth.openai.com:443`. L'autenticazione è montata in sola lettura e l'applicazione inoltra al modello solo il brief sintetico e il checkout della fixture.
 
-Il preflight registra ramo e SHA. Solo dopo la verifica del progetto ForgeCrade registra l’intento di invio. Se fallisce il preflight, la riconciliazione può eseguire il primo invio. In presenza di un intento, il recupero può solo osservarne l’esito. Su riavvio ricerca lo stesso thread pubblico T3, convalida run, SHA e worktree e usa l'esito durevole. Se mancano elementi sufficienti la Dashboard mostra **Da riconciliare**. La CLI T3 0.1.16 non espone l’interruzione del turno. In caso di cancellazione, **Riconcilia piano** verifica lo stato remoto. Il piano resta in attesa finché T3 non conferma la conclusione del turno. Un nuovo collaudo richiede uno stato iniziale vuoto. Per conservare le evidenze precedenti, chiudi il servizio e archivia la sua directory di stato in un percorso locale privato prima di ripartire.
+Se la preparazione si interrompe, **Riconcilia piano** completa i worktree mancanti solo in assenza di intento e ricevuta. I nuovi rami usano `factory/<run-id>/<task-id>`. Il preflight registra ramo e SHA. Quando il socket è pronto, il planner verifica la lease prima e dopo la scrittura durevole dell’intento. Il processo privato verifica la scadenza prima di avviare la CLI. Il ponte controlla ramo e HEAD prima di inoltrare la richiesta a Codex. Dopo la registrazione dell’intento la riconciliazione è di sola osservazione. Se il server T3 termina, la richiesta successiva ricrea il trasporto privato. Se mancano elementi sufficienti la Dashboard mostra **Da riconciliare**.
+
+Per interrompere un piano attivo usa **Annulla piano** nella Dashboard T3. La CLI pubblica T3 0.1.16 non espone l’interruzione del turno. Il ponte chiede `turn/interrupt` a Codex per ciascun turno attivo del run. ForgeCrade registra l’annullamento solo quando T3 conferma la conclusione. Se l’esito resta incerto, usa **Riconcilia piano** per ricontrollare. Il comando `plan-control` continua a operare sul solo database sintetico.
+
+La decisione salva anche l’impronta delle versioni dei file e delle directory. Git registra l’ID del gate nel reflog della ref privata. Se manca la risposta del publisher, il recupero confronta SHA, reflog, impronta e oggetti Git prima di confermare. Se rileva una mutazione rimuove la ref con un confronto sullo SHA atteso. In assenza di prove sufficienti la decisione resta in attesa di verifica. Il recupero non ripete la pubblicazione. Tra il commit Git e la verifica conclusiva la ref può essere visibile temporaneamente, anche fino al riavvio in caso di arresto.
+
+Un nuovo collaudo richiede uno stato iniziale vuoto. Per conservare le evidenze precedenti, chiudi il servizio e archivia la sua directory di stato in un percorso locale privato prima di ripartire.
 
 ## Verifiche
 
@@ -46,7 +52,9 @@ Il preflight registra ramo e SHA. Solo dopo la verifica del progetto ForgeCrade 
 FORGECRADE_T3_LIVE=1 pnpm exec playwright test tests/t3-live.spec.ts --project=desktop --output .forgecrade/evidence/codex-live
 ```
 
-Il test esegue avvio e approvazione nel browser e conserva screenshot locali dei turni, del gate e dello SHA integrato.
+Per provare il riavvio del solo server T3 con una fixture temporanea e autenticazione sintetica, dopo la compilazione e con le variabili dei binari impostate, esegui `node apps/local/dist/tests/t3-transport.js`. La prova non avvia turni.
+
+Il test Playwright reale esegue avvio e approvazione nel browser e conserva screenshot locali dei turni, del gate e dello SHA integrato.
 
 ## Collaudo del 13 dicembre 2026
 
@@ -79,3 +87,11 @@ Su HADES-Ubuntu, Chrome ha completato il percorso dalla landing all’approvazio
 La sovrapposizione confermata è di 2.171 ms. Il commit di ingresso di `total`, `31df0ba88d7b823dae019473eaca57158b02bc4a`, ha per genitori i risultati di net e tax. Il candidato ha superato i test e la revisione. Lo SHA del gate coincide con quello della ref privata. La fixture aveva zero remoti.
 
 Le prove controllate coprono anche il recupero da una risposta iniziale incompatibile, il focus da tastiera a 390 e 1440 px e una modifica dopo l’ultimo controllo del candidato. Durante la pubblicazione, ForgeCrade confronta le versioni di file e directory dopo `prepare`, con le ref bloccate. Se rileva una modifica, interrompe la transazione. Git non blocca le scritture esterne ai file durante `commit`. Per questa finestra il controllo successivo rimuove la ref solo se punta ancora allo SHA appena pubblicato.
+
+## Seconda verifica della review del 14 dicembre 2026
+
+Chrome su HADES-Ubuntu ha completato il flusso reale dalla landing alla ref privata in una sessione. Quattro turni al primo invio, 1.969 ms di sovrapposizione confermata e zero remoti. I risultati di net e tax, `92b26b46d438774a2b4accd77ccfeaf8fe5d992c` e `b5a2f867bf821f230449b68f6a5111b199ddc0a1`, sono i genitori di `ec89c92c8ff737f3818a720c468e3eb7d9f0839f`, base di total. Il candidato testato, revisionato, approvato e pubblicato era `88fde3120a226eb9fa2e45bddb8e0b062966ca0c`.
+
+In una seconda fixture reale, dopo la conferma di avvio di entrambi i turni, **Annulla piano** ha portato la Dashboard a **Piano annullato**. Entrambi i rami sono rimasti allo SHA iniziale. La ref privata era assente.
+
+Con peer controllato, Playwright ha verificato la scadenza durante l’attesa di autorizzazione, la ripresa dopo preparazione parziale e due arresti forzati dopo il commit Git. Alla ripartenza la pubblicazione intatta è stata riconosciuta senza ripeterla. La modifica di `total.txt` prima dell’arresto ha invece causato l’invalidazione e la rimozione della ref.

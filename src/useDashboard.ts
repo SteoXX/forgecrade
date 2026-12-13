@@ -86,9 +86,9 @@ export function useDashboard() {
     state,
     now,
     decide: request,
-    start: () =>
+    runPlanCommand: (action: DashboardStart['action']) =>
       void request({
-        action: data?.plan ? 'reconcile' : 'start',
+        action,
         project: 'invoice-toy',
         key: crypto.randomUUID(),
         run: data?.plan?.seed.run ?? crypto.randomUUID(),
