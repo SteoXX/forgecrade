@@ -1,0 +1,35 @@
+import { expect, test } from '@playwright/test'
+
+test('Invoice Toy con Codex reale dalla landing al riferimento privato', async ({ page }, info) => {
+  test.skip(process.env.FORGECRADE_T3_LIVE !== '1' || info.project.name !== 'desktop')
+  test.setTimeout(310_000)
+  await page.goto('http://127.0.0.1:4317/')
+  await page.getByRole('link', { name: 'Beta locale' }).click()
+  await expect(page.getByRole('heading', { name: 'Attività locali' })).toBeVisible()
+  await page.getByRole('button', { name: 'Avvia piano con Codex' }).click()
+  const gate = page.getByRole('button', { name: 'Esamina richiesta' })
+  const held = page.getByRole('button', { name: 'Riconcilia piano' })
+  await expect(gate.or(held)).toBeVisible({ timeout: 270_000 })
+  await expect(held).toHaveCount(0)
+
+  await page.getByRole('button', { name: 'Diff e test' }).click()
+  const overlap = await page.getByText(/Sovrapposizione dei turni produttori/).textContent()
+  expect(Number(overlap?.replace(/\D/g, ''))).toBeGreaterThan(0)
+  for (const task of ['net', 'tax', 'total'])
+    await expect(page.getByText(task + ' · Tentativo 1', { exact: true })).toBeVisible()
+  await expect(page.getByText(/Tentativo 2/)).toHaveCount(0)
+  await page.screenshot({ path: info.outputPath('turni.png') })
+
+  await gate.click()
+  const dialog = page.getByRole('dialog', { name: 'Integra la fattura' })
+  const fields = await dialog.locator('dt,dd').allTextContents()
+  const sha = fields[fields.indexOf('SHA candidato testato e revisionato') + 1]
+  expect(sha).toMatch(/^[a-f0-9]{40}$/)
+  await page.screenshot({ path: info.outputPath('gate.png') })
+  await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
+  await expect(page.getByRole('button', { name: /Invoice Toy.*Fattura integrata/ })).toBeVisible()
+  await page.getByRole('button', { name: 'Piano', exact: true }).click()
+  await expect(page.getByText(/SHA integrato/)).toContainText(sha ?? '')
+  await page.screenshot({ path: info.outputPath('integrato.png') })
+  console.log(overlap + ' · SHA candidato, approvato e integrato ' + sha)
+})

@@ -203,6 +203,7 @@ import { BrowserPlan } from './plan.js'
 import { BrowserTask } from './slice.js'
 export const Dashboard = z.strictObject({
   schema: z.literal(1),
+  planner: z.literal('t3').optional(),
   task: BrowserTask,
   plan: BrowserPlan.nullable(),
 })

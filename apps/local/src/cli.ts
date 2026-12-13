@@ -6,7 +6,13 @@ import { Decision, PlanOutput, PlanAudit, PlanControl } from '@forgecrade/contra
 import { replayPlan } from '@forgecrade/domain'
 import { Planner } from './plan.js'
 import { TaskService } from './task.js'
-import { InvoiceRepository, FixturePeer, ToyRepository, ToyPeer } from '@forgecrade/runtime'
+import {
+  InvoiceRepository,
+  FixturePeer,
+  ToyRepository,
+  ToyPeer,
+  T3InvoiceRepository,
+} from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { FixtureService, project, seed } from './service.js'
 
@@ -26,6 +32,7 @@ async function main() {
       'inspect',
       'decision',
       'serve',
+      'serve-t3',
       'preview',
       'preview-mobile',
     ].includes(command)
@@ -36,12 +43,18 @@ async function main() {
   const control =
     command === 'plan-control' ? PlanControl.parse(JSON.parse(readFileSync(0, 'utf8'))) : undefined
   const temporary = command === 'preview' || command === 'preview-mobile'
+  const live = command === 'serve-t3'
+  const lifetime = new AbortController()
+  if (live) process.umask(0o077)
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
-    : fileURLToPath(new URL('../../../.forgecrade/', import.meta.url))
+    : fileURLToPath(
+        new URL(live ? '../../../.forgecrade/t3-plan/' : '../../../.forgecrade/', import.meta.url),
+      )
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const store = new Store(join(directory, 'state.sqlite'))
   const cleanup = () => {
+    lifetime.abort()
     store.close()
     if (temporary) rmSync(directory, { recursive: true })
   }
@@ -102,24 +115,36 @@ async function main() {
     const { createServer } = await import('./server.js')
     const invoiceRoot = join(directory, 'invoice')
     mkdirSync(invoiceRoot, { recursive: true, mode: 0o700 })
-    const invoice = new InvoiceRepository(invoiceRoot)
+    const invoice = live
+      ? new T3InvoiceRepository(
+          invoiceRoot,
+          (await import('./t3-session.js')).t3Session(directory, invoiceRoot, lifetime.signal),
+          lifetime.signal,
+        )
+      : new InvoiceRepository(invoiceRoot)
     if (temporary) await new Planner(store.plans, invoice).run()
-    const app = createServer(
-      (id) => store.project(id),
-      project,
-      port,
-      task,
-      dashboard(task, store.plans, invoice),
-    )
-    app.addHook('onClose', async () => cleanup())
+    const beta = dashboard(task, store.plans, invoice)
+    const app = createServer((id) => store.project(id), project, port, task, beta)
+    app.addHook('onClose', async () => {
+      lifetime.abort()
+      await beta.wait()
+      cleanup()
+    })
     await app.listen({ host: '127.0.0.1', port })
     listening = true
+    beta.recover()
     const stop = () => {
       void app.close()
     }
     process.once('SIGINT', stop)
     process.once('SIGTERM', stop)
-    console.log('Forgecrade · synthetic fixture · http://127.0.0.1:' + port + '/beta')
+    console.log(
+      'Forgecrade · ' +
+        (live ? 'T3 / Codex fixture' : 'synthetic fixture') +
+        ' · http://127.0.0.1:' +
+        port +
+        '/beta',
+    )
   } finally {
     if (!listening) cleanup()
   }

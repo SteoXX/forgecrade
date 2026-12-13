@@ -9,9 +9,11 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
+  readdirSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { once } from 'node:events'
 import {
@@ -25,6 +27,7 @@ import { requestIntegration, same, type Plan } from '@forgecrade/domain'
 import { withFixtureLock } from './fixture-lock.js'
 import { directory, ensure, env, gitOptions, regular, ToyRepository } from './toy.js'
 
+const publishScript = fileURLToPath(new URL('../../../scripts/publish-invoice.py', import.meta.url))
 const fixtureEnv = {
   ...env,
   GIT_NO_REPLACE_OBJECTS: '1',
@@ -81,6 +84,9 @@ function objectHeader(row: string) {
 function moduleFile(plan: Plan, task: ModuleId) {
   return (plan.seed.scenario === 'conflict' && task === 'summary' ? 'total' : task) + '.txt'
 }
+export function agentBranch(key: string, version?: 2) {
+  return 'factory/' + (version === 2 ? key.slice(0, 36) + '/' + key.slice(37) : key)
+}
 function name(job: Job) {
   return job.task + '-' + job.attempt
 }
@@ -90,6 +96,7 @@ const expected = { net: 100, tax: 22, total: 122, summary: 200 }
 
 class SymbolicDestination extends Error {}
 class ExpiredGate extends Error {}
+class ReplacedCheckout extends Error {}
 type RunGit = (args: string[], allowed?: number[]) => ReturnType<typeof git>
 
 export class InvoiceRepository {
@@ -216,7 +223,25 @@ export class InvoiceRepository {
     this.#write(this.toy.repo, ['worktree', 'add', '-q', '--detach', path, input], check)
     ensure(this.#head(job) === input && this.#clean(job))
   }
-  async compute(plan: Plan, job: Job, interrupt?: AbortSignal, check?: () => void) {
+  protected hasCheckout(job: Job) {
+    return existsSync(this.#path(job))
+  }
+  prepared(job: Job) {
+    const head = this.#head(job)
+    this.#verifyInput(job, head)
+    ensure(this.#clean(job))
+    return { path: this.#path(job), sha: head }
+  }
+  reviewedInput(sha: string) {
+    return oid(this.#git('show', '-s', '--format=%P', oid(sha)))
+  }
+  async compute(
+    plan: Plan,
+    job: Job,
+    interrupt?: AbortSignal,
+    check?: () => void,
+    _recovering?: boolean,
+  ) {
     const path = directory(this.#path(job))
     const read = (id: 'net' | 'tax') => {
       const file = join(path, id + '.txt')
@@ -297,7 +322,7 @@ export class InvoiceRepository {
   // Authenticate the attempt before classifying a missing or misnamed output as a veto.
   review(plan: Plan, job: Job): Review {
     const sha = this.#head(job)
-    const input = oid(this.#git('show', '-s', '--format=%P', sha))
+    const input = this.reviewedInput(sha)
     this.#verifyInput(job, input)
     ensure(this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job))
     const file = moduleFile(plan, job.task)
@@ -347,6 +372,39 @@ export class InvoiceRepository {
       const { task, attempt, parents } = review
       ensure(same(this.review(plan, { task, attempt, parents }), review))
     }
+  }
+  testedCandidate(plan: Plan) {
+    this.verify(plan)
+    const review = plan.reviews
+      .slice()
+      .reverse()
+      .find(({ task, arithmetic }) => task === 'total' && arithmetic.pass)
+    if (!review) throw new Error('Missing candidate')
+    const { task, attempt, sha } = review
+    const files = snapshotFiles.filter((file) => file !== 'summary.txt')
+    ensure(this.#readableSnapshot(sha, files))
+    ensure(this.#git('ls-tree', '-r', '--name-only', sha) === files.join('\n'))
+    const values = ['net', 'tax', 'total'].map((id) => {
+      const value = this.#git('show', sha + ':' + id + '.txt')
+      ensure(/^\d{1,3}$/.test(value))
+      return Number(value)
+    })
+    const [net, tax, total] = values
+    ensure(net === expected.net && tax === expected.tax && total === net + tax)
+    for (const source of plan.reviews.filter((item) => item.arithmetic.pass))
+      this.#git('merge-base', '--is-ancestor', source.sha, sha)
+    return { path: this.#path({ task, attempt, parents: review.parents }), sha }
+  }
+  verifyAgentWorktree(path: string, branch: string, sha: string) {
+    const local = (...args: string[]) => git(path, args).out
+    ensure(
+      local('rev-parse', '--show-toplevel') === path &&
+        local('rev-parse', '--path-format=absolute', '--git-common-dir') ===
+          join(this.toy.repo, '.git') &&
+        local('symbolic-ref', 'HEAD') === 'refs/heads/' + branch &&
+        local('rev-parse', 'HEAD') === sha &&
+        local('status', '--porcelain', '--untracked-files=all', '--ignored') === '',
+    )
   }
   #candidate(plan: Plan, run: RunGit) {
     const decision = plan.decision
@@ -444,10 +502,10 @@ export class InvoiceRepository {
   }
   // Read the original commit, root tree and all five blobs without checkout
   // filters. Verify each batch header again before hashing its raw bytes.
-  #readableSnapshot(sha: string) {
+  #readableSnapshot(sha: string, files = snapshotFiles) {
     try {
       this.#localObjects()
-      const specs = [oid(sha), sha + '^{tree}', ...snapshotFiles.map((file) => sha + ':' + file)]
+      const specs = [oid(sha), sha + '^{tree}', ...files.map((file) => sha + ':' + file)]
       const input = specs.join('\n') + '\n'
       this.signal?.throwIfAborted()
       const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
@@ -476,7 +534,113 @@ export class InvoiceRepository {
       return false
     }
   }
-  integrate(plan: Plan, now: () => number, owner: boolean) {
+  protected publicationPaths(plan: Plan): { checkouts: string[]; evidence: string[] } {
+    return {
+      checkouts: [this.toy.repo, ...plan.reviews.map((job) => this.#path(job))],
+      evidence: [],
+    }
+  }
+  #publicationSnapshot(plan: Plan) {
+    const { checkouts, evidence } = this.publicationPaths(plan)
+    return [...checkouts, ...evidence].flatMap((root) => {
+      if (!lstatSync(root).isDirectory()) throw new ReplacedCheckout()
+      const paths = [
+        root,
+        ...readdirSync(directory(root))
+          .filter((file) => file !== '.git' || root !== this.toy.repo)
+          .map((file) => join(root, file)),
+      ]
+      if (checkouts.includes(root)) {
+        // A linked worktree's index lives in the common repository, outside the checkout.
+        const metadata = lstatSync(join(root, '.git'))
+        if (root === this.toy.repo ? !metadata.isDirectory() : !metadata.isFile())
+          throw new ReplacedCheckout()
+        const index = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).out
+        const common = join(this.toy.repo, '.git')
+        const expected = root === this.toy.repo ? common : join(common, 'worktrees')
+        const parent = directory(dirname(index))
+        ensure(
+          (root === this.toy.repo ? parent : dirname(parent)) === expected &&
+            index === join(parent, 'index'),
+        )
+        if (!lstatSync(index).isFile()) throw new ReplacedCheckout()
+        paths.push(index)
+      }
+      return paths.map((path) => {
+        const stat = lstatSync(path, { bigint: true })
+        return [path, [stat.dev, stat.ino, stat.ctimeNs].map(String)]
+      })
+    })
+  }
+  #digest(snapshot: unknown) {
+    return 'v2:' + createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+  }
+  publicationDigest(plan: Plan) {
+    return this.#digest(this.#publicationSnapshot(plan))
+  }
+  protected publishCandidate(cwd: string, fd: number, input: unknown): 'observe' | 'rejected' {
+    const result = spawnSync('/usr/bin/python3', [publishScript], {
+      cwd: directory(cwd),
+      env: fixtureEnv,
+      timeout: 5000,
+      stdio: ['pipe', 'ignore', 'ignore', fd],
+      input: JSON.stringify(input),
+    })
+    return !result.error && result.status === 2 ? 'rejected' : 'observe'
+  }
+  #observePublication(plan: Plan): string | null {
+    const gate = plan.gate
+    // Legacy approvals have no evidence about the index. Do not infer a mutation
+    // from a schema change or compensate a publication on that basis.
+    if (!gate?.candidateSha || !plan.snapshot?.startsWith('v2:')) return null
+    return withFixtureLock(
+      this.root,
+      (fd) => {
+        const current = this.target()
+        if (!current) return null
+        if (current !== gate.candidateSha) return 'invalidated'
+        // The SHA alone cannot prove which decision created this ref.
+        const evidence = this.#git('reflog', 'show', '-1', '--format=%H %gs', destination)
+        if (evidence !== current + ' forgecrade-' + gate.id) return null
+        const matches = () => {
+          try {
+            return this.publicationDigest(plan) === plan.snapshot
+          } catch (error) {
+            if (error instanceof ReplacedCheckout) return false
+            if (
+              error instanceof Error &&
+              'code' in error &&
+              (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+            )
+              return false
+            throw error
+          }
+        }
+        if (matches()) {
+          if (
+            !this.#readableSnapshot(
+              current,
+              snapshotFiles.filter((f) => f !== 'summary.txt'),
+            )
+          )
+            return null
+          if (this.target() !== current) return null
+          if (matches()) return current
+        }
+        // A publication interrupted before the final check must compensate on restart too.
+        git(
+          this.toy.repo,
+          ['update-ref', '--no-deref', '-d', destination, current],
+          undefined,
+          [0],
+          fd,
+        )
+        return 'invalidated'
+      },
+      this.signal,
+    )
+  }
+  integrate(plan: Plan, now: () => number, owner: boolean): string | null {
     const gate = plan.gate
     if (
       !gate ||
@@ -492,6 +656,72 @@ export class InvoiceRepository {
     } catch (error) {
       if (error instanceof SymbolicDestination) return 'invalidated'
       throw error
+    }
+    if (gate.candidateSha) {
+      if (current) return owner ? 'invalidated' : this.#observePublication(plan)
+      let attempted = false
+      const check = () => {
+        this.signal?.throwIfAborted()
+        if (this.testedCandidate(plan).sha !== gate.candidateSha || now() >= gate.expiresAt)
+          throw new ExpiredGate()
+      }
+      try {
+        if (!owner) {
+          check()
+          return null
+        }
+        const total = gate.sources.find((job) => job.task === 'total')
+        ensure(total?.sha === gate.candidateSha)
+        if (!total) return 'invalidated'
+        const refs = plan.reviews.map((review) => {
+          if (!review.turn) throw new Error('Missing agent worktree')
+          return (
+            'verify refs/heads/' +
+            agentBranch(plan.seed.run + '-' + name(review), plan.seed.dispatchVersion) +
+            ' ' +
+            oid(review.turn.inputSha)
+          )
+        })
+        refs.push(
+          'verify refs/heads/' +
+            agentBranch(plan.seed.run + '-review', plan.seed.dispatchVersion) +
+            ' ' +
+            gate.candidateSha,
+        )
+        const updates = [
+          'verify refs/heads/main ' + oid(gate.baseSha),
+          'verify HEAD ' + oid(gate.candidateSha),
+          ...refs,
+          'create ' + destination + ' ' + oid(gate.candidateSha),
+        ].join('\n')
+        const outcome = withFixtureLock(
+          this.root,
+          (fd) => {
+            const snapshot = this.#publicationSnapshot(plan)
+            ensure(this.#digest(snapshot) === plan.snapshot)
+            check()
+            attempted = true
+            return this.publishCandidate(this.#path(total), fd, {
+              snapshot,
+              updates,
+              options: gitOptions,
+              expiresAt: gate.expiresAt,
+              gate: gate.id,
+            })
+          },
+          this.signal,
+        )
+        if (outcome === 'rejected' && !this.target()) return 'invalidated'
+      } catch {
+        this.signal?.throwIfAborted()
+        if (!attempted) return 'invalidated'
+      }
+      try {
+        return this.#observePublication(plan)
+      } catch {
+        this.signal?.throwIfAborted()
+        return null
+      }
     }
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {

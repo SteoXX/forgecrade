@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Dashboard, type IntegrationDecision } from '@forgecrade/contracts'
+import { Dashboard, type DashboardStart, type IntegrationDecision } from '@forgecrade/contracts'
 
 const endpoint = '/api/beta'
 type Connection = 'loading' | 'online' | 'offline' | 'expired' | 'sending' | 'unknown'
@@ -11,28 +11,28 @@ export function useDashboard() {
   const [now, setNow] = useState(Date.now)
   const pending = useRef<AbortController | null>(null)
   const suspended = useRef(false)
-  const request = useCallback(async (decision?: IntegrationDecision) => {
-    if (pending.current && !decision) return
+  const request = useCallback(async (command?: IntegrationDecision | DashboardStart) => {
+    if (pending.current && !command) return
     pending.current?.abort()
     const controller = new AbortController()
     pending.current = controller
     const timeout = setTimeout(() => controller.abort(), 12000)
-    let uncertain = Boolean(decision)
-    if (decision) {
+    let uncertain = Boolean(command)
+    if (command) {
       setNotice('')
       setState('sending')
     }
     try {
       let response = await fetch(endpoint, {
         signal: controller.signal,
-        ...(decision && {
+        ...(command && {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Forgecrade': 'invoice-v1' },
-          body: JSON.stringify(decision),
+          body: JSON.stringify(command),
         }),
       })
       if (pending.current !== controller) return
-      if (decision && response.status === 409) {
+      if (command && response.status === 409) {
         uncertain = false
         const failure: unknown = await response.json()
         if (pending.current !== controller) return
@@ -86,6 +86,13 @@ export function useDashboard() {
     state,
     now,
     decide: request,
+    runPlanCommand: (action: DashboardStart['action']) =>
+      void request({
+        action,
+        project: 'invoice-toy',
+        key: crypto.randomUUID(),
+        run: data?.plan?.seed.run ?? crypto.randomUUID(),
+      }),
     refresh() {
       if (state === 'expired' || state === 'unknown') location.reload()
       else void request()

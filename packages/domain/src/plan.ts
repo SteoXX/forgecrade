@@ -49,6 +49,10 @@ export const invoiceGraph = validateGraph({
     { id: 'summary', needs: ['net'] },
   ],
 })
+export const codexInvoiceGraph = validateGraph({
+  ...invoiceGraph,
+  nodes: invoiceGraph.nodes.filter(({ id }) => id !== 'summary'),
+})
 
 export function council(review: Review) {
   requirePlan(review.scope.sha === review.sha && review.arithmetic.sha === review.sha)
@@ -94,13 +98,21 @@ export function nextWave(plan: PlanState) {
 
 export function requestIntegration(plan: PlanState, id: string, at: number): IntegrationGate {
   const { run, baseSha, graph } = plan.seed
+  const candidate = plan.candidate
+  if (plan.seed.runtime === 't3') requirePlan(candidate?.pass)
   const sources = graph.nodes.map(({ id }) => {
     const review = latest(plan, id)
     requirePlan(review && council(review))
     const { task, attempt, parents, sha } = review
     return { task, attempt, parents, sha }
   })
-  const command = { run, baseSha, destination, sources }
+  const command = {
+    run,
+    baseSha,
+    destination,
+    sources,
+    ...(candidate && { candidateSha: candidate.sha }),
+  }
   return IntegrationGate.parse({
     ...command,
     schema: 1,
@@ -112,6 +124,10 @@ export function requestIntegration(plan: PlanState, id: string, at: number): Int
     commandHash: createHash('sha256').update(JSON.stringify(command)).digest('hex'),
     expiresAt: at + approvalLifetimeMs,
   })
+}
+
+export function needsReviewer(plan: PlanState) {
+  return plan.seed.runtime === 't3' && !plan.candidate && !nextWave(plan).length
 }
 
 export function limitReason(plan: PlanState, at: number, jobs = 0) {
@@ -128,7 +144,10 @@ export function leaseExpired(plan: PlanState, at: number) {
 
 export function replayPlan(events: PlanEvent[]): Plan {
   const seed = events[0]
-  requirePlan(seed?.kind === 'planned' && same(validateGraph(seed.graph), invoiceGraph))
+  requirePlan(
+    seed?.kind === 'planned' &&
+      same(validateGraph(seed.graph), seed.runtime === 't3' ? codexInvoiceGraph : invoiceGraph),
+  )
   const controls = new Set<string>()
   const plan: PlanState = {
     paused: false,
@@ -146,13 +165,45 @@ export function replayPlan(events: PlanEvent[]): Plan {
     switch (event.kind) {
       case 'planned':
         throw new Conflict('Duplicate plan')
+      case 'dashboard-requested':
+        requirePlan(event.command.run === seed.run && !controls.has(event.command.key))
+        requirePlan(
+          event.command.action === 'start'
+            ? index === 1
+            : event.command.action === 'cancel'
+              ? seed.runtime === 't3'
+              : !!plan.hold,
+        )
+        controls.add(event.command.key)
+        break
+      case 'candidate-reserved':
+        requirePlan(
+          plan.status === 'running' &&
+            !plan.paused &&
+            needsReviewer(plan) &&
+            !limitReason(plan, at, 1) &&
+            event.lease.token === index + 1,
+        )
+        plan.turns++
+        delete plan.hold
+        plan.lease = { ...event.lease, expiresAt: at + leaseMs }
+        plan.status = 'reserved'
+        break
+      case 'unconfirmed':
+        requirePlan(seed.runtime === 't3' && plan.lease?.token === event.token)
+        delete plan.lease
+        plan.hold = 'unconfirmed'
+        break
       case 'controlled': {
         const { run, key, action } = event.command
         requirePlan(run === seed.run && !controls.has(key))
         controls.add(key)
         requirePlan(['running', 'reserved', 'awaiting_approval'].includes(plan.status))
         if (action === 'cancel') {
-          plan.status = plan.lease ? 'cancelling' : 'cancelled'
+          plan.status =
+            plan.lease || (seed.runtime === 't3' && plan.status === 'reserved')
+              ? 'cancelling'
+              : 'cancelled'
           plan.paused = false
         } else {
           requirePlan(plan.paused === (action === 'resume'))
@@ -169,14 +220,33 @@ export function replayPlan(events: PlanEvent[]): Plan {
         )
         plan.lease.expiresAt = at + leaseMs
         break
+      case 'reclaimed':
+        requirePlan(
+          seed.runtime === 't3' &&
+            plan.status === 'reserved' &&
+            !plan.lease &&
+            !plan.paused &&
+            !limitReason(plan, at) &&
+            event.lease.token === index + 1,
+        )
+        delete plan.hold
+        plan.lease = { ...event.lease, expiresAt: at + leaseMs }
+        break
       case 'stopped':
-        requirePlan(plan.lease?.token === event.token)
+        requirePlan(
+          plan.lease?.token === event.token ||
+            (plan.status === 'cancelling' &&
+              !plan.lease &&
+              event.reason === 'cancel' &&
+              event.token === index + 1),
+        )
         if (event.reason === 'cancel') {
           requirePlan(plan.status === 'cancelling')
+          delete plan.hold
           plan.status = 'cancelled'
         } else {
           requirePlan(plan.status === 'reserved')
-          if (event.reason === 'expired') requirePlan(at >= plan.lease.expiresAt)
+          if (event.reason === 'expired') requirePlan(plan.lease && at >= plan.lease.expiresAt)
           plan.hold = event.reason
         }
         delete plan.lease
@@ -184,8 +254,11 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'limited':
         requirePlan(!plan.lease && (plan.status === 'running' || plan.status === 'reserved'))
         requirePlan(
-          limitReason(plan, at, plan.status === 'running' ? nextWave(plan).length : 0) ===
-            event.reason,
+          limitReason(
+            plan,
+            at,
+            plan.status === 'running' ? (needsReviewer(plan) ? 1 : nextWave(plan).length) : 0,
+          ) === event.reason,
         )
         plan.status = 'budget_exhausted'
         plan.limit = event.reason
@@ -213,6 +286,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
           const { task, attempt, parents } = review
           requirePlan(same(plan.pending.shift(), { task, attempt, parents }))
           requirePlan(!plan.reviews.some((r) => r.sha === review.sha))
+          requirePlan(seed.runtime === 't3' ? !!review.turn : !review.turn)
           council(review)
           plan.reviews.push(review)
         }
@@ -221,6 +295,41 @@ export function replayPlan(events: PlanEvent[]): Plan {
           : event.reviews.some((r) => !council(r) && r.attempt === 2)
             ? 'exhausted'
             : 'running'
+        break
+      case 'candidate-reviewed':
+        // Historical journals predate the reviewer lease. Count that turn on replay too.
+        if (plan.status === 'running') {
+          requirePlan(
+            !seed.reviewerLease &&
+              !events.slice(0, index).some((e) => e.kind === 'candidate-reserved'),
+          )
+          plan.turns++
+        } else {
+          requirePlan(
+            plan.status === 'reserved' &&
+              plan.lease &&
+              !plan.pending.length &&
+              !leaseExpired(plan, at),
+          )
+          delete plan.lease
+          plan.status = 'running'
+        }
+        requirePlan(
+          seed.runtime === 't3' &&
+            plan.status === 'running' &&
+            !plan.candidate &&
+            !nextWave(plan).length &&
+            event.review.sha === latest(plan, 'total')?.sha &&
+            event.review.turn.inputSha === event.review.sha &&
+            plan.reviews.every((review) => review.turn?.threadId !== event.review.turn.threadId),
+        )
+        delete plan.hold
+        plan.candidate = event.review
+        if (!event.review.pass) plan.status = 'invalidated'
+        break
+      case 'candidate-paused':
+        requirePlan(seed.runtime === 't3' && plan.status === 'running' && !plan.candidate)
+        plan.hold = 'uncertain'
         break
       case 'requested':
         requirePlan(
@@ -239,6 +348,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
             same(plan.gate, event.decision.gate) &&
             at < event.decision.gate.expiresAt,
         )
+        if (event.snapshot) plan.snapshot = event.snapshot
         plan.decision = event.decision
         plan.status = event.decision.choice === 'approve' ? 'approved' : 'rejected'
         break
@@ -252,7 +362,10 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'conflict':
         requirePlan(plan.status === 'approved')
         plan.status = event.kind
-        if (event.kind === 'integrated') plan.integratedSha = event.sha
+        if (event.kind === 'integrated') {
+          requirePlan(!plan.gate?.candidateSha || event.sha === plan.gate.candidateSha)
+          plan.integratedSha = event.sha
+        }
         break
     }
   }

@@ -27,7 +27,7 @@ const connection = {
   online: 'Connesso · ogni 2 s',
   offline: 'Dati non aggiornati · riconnessione…',
   expired: 'Sessione scaduta',
-  sending: 'Invio della decisione…',
+  sending: 'Invio della richiesta…',
   unknown: 'Esito non confermato. Rileggi il registro.',
 }
 const statuses: Record<BrowserPlan['status'], string> = {
@@ -53,18 +53,25 @@ const eventNames: Record<Entry['kind'], string> = {
   stopped: 'Gruppo fermato',
   limited: 'Limite raggiunto',
   reviewed: 'Controlli registrati',
+  'candidate-reserved': 'Turno di revisione prenotato',
+  'dashboard-requested': 'Comando Dashboard registrato',
+  unconfirmed: 'Arresto del turno da verificare',
+  reclaimed: 'Riconciliazione avviata',
+  'candidate-reviewed': 'Revisione del candidato registrata',
+  'candidate-paused': 'Revisione in pausa',
   requested: 'Integrazione richiesta',
   decided: 'Decisione registrata',
   conflict: 'Conflitto rilevato',
   invalidated: 'Evidenza invalidata',
   integrated: 'Riferimento creato',
 }
-const details: Record<NonNullable<Entry['detail']>, string> = {
+const details: Record<NonNullable<Entry['detail'] | BrowserPlan['hold']>, string> = {
   pause: 'pausa',
   resume: 'ripresa',
   cancel: 'annullamento',
   approve: 'approvazione',
   reject: 'rifiuto',
+  unconfirmed: 'termine del turno da confermare',
   uncertain: 'esito incerto',
   expired: 'scadenza',
   interrupted: 'interruzione',
@@ -73,7 +80,8 @@ const details: Record<NonNullable<Entry['detail']>, string> = {
 }
 function planStatus(plan: Dashboard['plan'], now: number) {
   if (!plan) return 'Da avviare'
-  if (plan.hold && plan.status === 'reserved') return 'Da riconciliare · ' + details[plan.hold]
+  if (plan.hold && ['reserved', 'running', 'cancelling'].includes(plan.status))
+    return 'Da riconciliare · ' + details[plan.hold]
   if (plan.status === 'awaiting_approval' && plan.gate && now >= plan.gate.expiresAt)
     return 'Decisione scaduta'
   if (plan.paused && ['reserved', 'running', 'awaiting_approval'].includes(plan.status))
@@ -156,7 +164,7 @@ function Modules({ plan }: { plan: BrowserPlan }) {
             ' ms'
           : 'non registrati'}
       </p>
-      {(reserved || plan.status === 'approved') && (
+      {!plan.seed.runtime && (reserved || plan.status === 'approved') && (
         <p>
           Verifica la prenotazione prima di proseguire. Per riconciliare usa il comando{' '}
           <code>plan</code> sullo stesso host.
@@ -171,15 +179,34 @@ function Modules({ plan }: { plan: BrowserPlan }) {
           SHA integrato <code>{plan.integratedSha}</code>
         </p>
       )}
+      {plan.candidate && (
+        <p>
+          Test sui totali superati · Revisione indipendente{' '}
+          {plan.candidate.pass ? 'favorevole' : 'contraria'} · <code>{plan.candidate.sha}</code>
+        </p>
+      )}
     </>
   )
 }
 
 function Reviews({ plan }: { plan: BrowserPlan }) {
+  const first = plan.reviews.find((r) => r.task === 'net' && r.attempt === 1)?.turn
+  const second = plan.reviews.find((r) => r.task === 'tax' && r.attempt === 1)?.turn
   return (
     <>
       <p>Modifiche ai file per tentativo · SHA verificati nel registro</p>
       {!plan.reviews.length && <p>Nessun test registrato.</p>}
+      {first && second && (
+        <p>
+          Sovrapposizione dei turni produttori{' '}
+          {Math.max(
+            0,
+            Math.min(first.completedAt, second.completedAt) -
+              Math.max(first.startedAt, second.startedAt),
+          ).toLocaleString('it-IT')}{' '}
+          ms
+        </p>
+      )}
       {plan.reviews.map((r) => (
         <div className="evidence" key={r.sha}>
           <div className="between">
@@ -192,6 +219,13 @@ function Reviews({ plan }: { plan: BrowserPlan }) {
             </span>
           </div>
           <code>{r.sha}</code>
+          {r.turn && (
+            <p>
+              Thread <code>{r.turn.threadId}</code> · Run <code>{r.turn.runId}</code>
+              <br />
+              SHA di partenza <code>{r.turn.inputSha}</code>
+            </p>
+          )}
           {r.change ? (
             <pre>
               {r.change.file}.txt{' '}
@@ -209,6 +243,21 @@ function Reviews({ plan }: { plan: BrowserPlan }) {
           )}
         </div>
       ))}
+      {plan.candidate && (
+        <div className="evidence">
+          <div className="between">
+            <b>Revisione del candidato</b>
+            <span className={plan.candidate.pass ? 'positive' : 'warning'}>
+              {plan.candidate.pass ? 'Favorevole' : 'Contraria'}
+            </span>
+          </div>
+          <code>{plan.candidate.sha}</code>
+          <p>
+            Thread <code>{plan.candidate.turn.threadId}</code> · Run{' '}
+            <code>{plan.candidate.turn.runId}</code>
+          </p>
+        </div>
+      )}
     </>
   )
 }
@@ -282,7 +331,7 @@ const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
 export default function Beta() {
-  const { data, now, state, refresh, decide, notice } = useDashboard()
+  const { data, now, state, refresh, decide, runPlanCommand, notice } = useDashboard()
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -343,10 +392,20 @@ export default function Beta() {
               : 'Registro non disponibile. Verifica il servizio locale e aggiorna.'}
           </p>
         ) : (
-          <Board data={data} now={now} state={state} decide={decide} />
+          <Board
+            data={data}
+            now={now}
+            state={state}
+            decide={decide}
+            runPlanCommand={runPlanCommand}
+          />
         )}
         <footer className="between">
-          <p>Solo su questo computer · Nessun provider esterno</p>
+          <p>
+            {data?.planner
+              ? 'Dashboard locale · Codex per la fixture Invoice'
+              : 'Solo su questo computer · Nessun provider esterno'}
+          </p>
           <a href="/workspace">
             Archivio fixture M1 <ArrowUpRight />
           </a>
@@ -361,8 +420,15 @@ function Board({
   now,
   state,
   decide,
-}: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide'> & { data: Dashboard }) {
+  runPlanCommand,
+}: Pick<ReturnType<typeof useDashboard>, 'now' | 'state' | 'decide' | 'runPlanCommand'> & {
+  data: Dashboard
+}) {
   const result = useRef<HTMLSpanElement>(null)
+  function runPlan() {
+    result.current?.focus()
+    runPlanCommand(data.plan ? 'reconcile' : 'start')
+  }
   const inboxButton = useRef<HTMLButtonElement>(null)
   const rowRef = useCallback((row: HTMLButtonElement | null) => {
     if (!row) return
@@ -373,7 +439,7 @@ function Board({
   const [selected, setPicked] = useState<Selection>(() => {
     if (location.hash === '#atlas') return 'atlas'
     if (location.hash === '#invoice') return 'invoice'
-    return data.plan && data.task.events.at(-1)?.status !== 'awaiting_approval'
+    return (data.planner || data.plan) && data.task.events.at(-1)?.status !== 'awaiting_approval'
       ? 'invoice'
       : 'atlas'
   })
@@ -462,7 +528,8 @@ function Board({
       <section aria-labelledby="selected" className="inspector">
         <div className="between">
           <span className="mono muted">
-            {active.name} / {invoice ? 'Worker locali' : 'Peer sintetico'}
+            {active.name} /{' '}
+            {invoice ? (data.planner ? 'T3 Code / Codex' : 'Worker locali') : 'Peer sintetico'}
           </span>
           <span
             ref={result}
@@ -503,14 +570,34 @@ function Board({
             <Atlas task={data.task} />
           ) : !plan ? (
             <>
-              <p>
-                Avvia il piano con la CLI dalla radice del progetto. I quattro moduli verranno
-                eseguiti nel repository sintetico. La dashboard si aggiorna automaticamente.
-              </p>
-              <pre>node apps/local/dist/cli.js plan</pre>
+              <p>Il piano calcola e verifica una fattura nel repository sintetico Invoice Toy.</p>
+              <Button variant="accent" disabled={state !== 'online'} onClick={runPlan}>
+                {data.planner ? 'Avvia piano con Codex' : 'Avvia piano sintetico'}
+              </Button>
             </>
           ) : section === 'Piano' ? (
-            <Modules plan={plan} />
+            <>
+              <Modules plan={plan} />
+              {data.planner && ['running', 'reserved'].includes(plan.status) && (
+                <Button
+                  variant="outline"
+                  disabled={state !== 'online'}
+                  onClick={() => {
+                    result.current?.focus()
+                    runPlanCommand('cancel')
+                  }}
+                >
+                  Annulla piano
+                </Button>
+              )}
+              {data.planner &&
+                plan.hold &&
+                ['reserved', 'running', 'cancelling'].includes(plan.status) && (
+                  <Button variant="outline" disabled={state !== 'online'} onClick={runPlan}>
+                    Riconcilia piano
+                  </Button>
+                )}
+            </>
           ) : (
             <Reviews plan={plan} />
           )}

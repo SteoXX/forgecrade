@@ -18,19 +18,26 @@ export class PlanJournal {
         return PlanEvent.parse(JSON.parse(body))
       })
   }
-  change(make: (plan: Plan | undefined, now: () => number, version: number) => PlanEvent | null) {
+  change(
+    make: (
+      plan: Plan | undefined,
+      now: () => number,
+      version: number,
+    ) => PlanEvent | PlanEvent[] | null,
+  ) {
     return transaction(this.db, 'IMMEDIATE', () => {
       const events = this.events()
       const version = events.length
       const current = version ? replayPlan(events) : undefined
       const change = make(current, this.clock, version)
       if (!change) return { plan: current, version, appended: false }
-      const event = PlanEvent.parse(change)
-      const plan = replayPlan([...events, event])
-      this.db
-        .prepare('INSERT INTO plan_events(sequence,body) VALUES(?,?)')
-        .run(version + 1, JSON.stringify(event))
-      return { plan, version: version + 1, appended: true }
+      const added = PlanEvent.array()
+        .min(1)
+        .parse(Array.isArray(change) ? change : [change])
+      const plan = replayPlan([...events, ...added])
+      const insert = this.db.prepare('INSERT INTO plan_events(sequence,body) VALUES(?,?)')
+      for (const [i, event] of added.entries()) insert.run(version + i + 1, JSON.stringify(event))
+      return { plan, version: version + added.length, appended: true }
     })
   }
 }

@@ -69,6 +69,11 @@ export function PlanReview({
               Rischio locale · <code>{gate.destination}</code>
             </p>
             <p>Scadenza {new Date(gate.expiresAt).toLocaleString('it-IT')}</p>
+            {gate.candidateSha && (
+              <p>
+                SHA candidato <code>{gate.candidateSha}</code>
+              </p>
+            )}
             {plan.reviews.some((r) => !r.change) && <p>Una o più modifiche non sono leggibili.</p>}
           </div>
           <button
@@ -113,6 +118,12 @@ export function PlanReview({
             </dd>
             <dt>Base</dt>
             <dd>{selected.baseSha}</dd>
+            {selected.candidateSha && (
+              <>
+                <dt>SHA candidato testato e revisionato</dt>
+                <dd>{selected.candidateSha}</dd>
+              </>
+            )}
             {selected.sources.map((s) => (
               <div key={s.task}>
                 <dt>
