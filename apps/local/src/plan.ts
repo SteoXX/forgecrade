@@ -4,11 +4,13 @@ import {
   Scenario,
   PlanControl,
   PlanLimits,
+  type CandidateReview,
   type PlanEvent,
   type Review,
 } from '@forgecrade/contracts'
 import {
   Conflict,
+  codexInvoiceGraph,
   defaultLimits,
   leaseMs,
   limitReason,
@@ -33,7 +35,9 @@ type Repository = Pick<
   | 'commit'
   | 'review'
   | 'integrate'
->
+> & {
+  reviewCandidate?: (plan: Plan) => Promise<CandidateReview>
+}
 
 function required(plan: Plan | undefined) {
   if (!plan) throw new Conflict('Missing plan')
@@ -65,11 +69,14 @@ export class Planner {
 
   async run(input: unknown = 'standard', policy?: unknown): Promise<Plan> {
     const scenario = Scenario.parse(input)
+    const runtime = this.git.reviewCandidate ? 't3' : undefined
+    if (runtime && scenario !== 'standard') throw new Conflict('Unsupported T3 scenario')
     const limits = PlanLimits.parse(policy === undefined ? defaultLimits : policy)
     const initial = this.journal.change((plan, now) => {
       if (plan) {
         if (
           plan.seed.scenario !== scenario ||
+          plan.seed.runtime !== runtime ||
           (policy !== undefined && !same(plan.seed.limits, limits))
         )
           throw new Conflict('Existing run')
@@ -78,7 +85,8 @@ export class Planner {
       return {
         kind: 'planned',
         at: now(),
-        graph: invoiceGraph,
+        graph: runtime ? codexInvoiceGraph : invoiceGraph,
+        ...(runtime && { runtime }),
         run: randomUUID(),
         baseSha: this.git.provision(),
         scenario,
@@ -93,7 +101,32 @@ export class Planner {
       plan = this.#stop(plan.lease.token, 'interrupted')
     }
     if (plan.status === 'reserved') plan = this.#collect()
+    if (runtime && plan.status === 'reserved' && !plan.lease && !plan.paused) {
+      const claim = this.journal.change((current, now, version) => {
+        const at = now()
+        if (current?.status !== 'reserved' || current.lease || current.paused) return null
+        if (limitReason(current, at)) return { kind: 'limited', reason: 'duration', at }
+        return { kind: 'reclaimed', at, lease: { pid: this.owner.pid, token: version + 1 } }
+      })
+      if (claim.appended && claim.plan?.lease)
+        plan = await this.#execute(claim.plan.lease.token, true)
+      else plan = required(claim.plan)
+    }
     while (plan.status === 'running' && !plan.paused) {
+      if (this.git.reviewCandidate && !plan.candidate && !nextWave(plan).length) {
+        const observed = await this.git.reviewCandidate(plan).catch(() => undefined)
+        plan = required(
+          this.journal.change((current, now) => {
+            if (current?.status !== 'running' || current.candidate) return null
+            const at = now()
+            if (!observed) return current.hold ? null : { kind: 'candidate-paused', at }
+            if (!this.#valid(current)) return { kind: 'invalidated', at }
+            return { kind: 'candidate-reviewed', at, review: observed }
+          }).plan,
+        )
+        if (!plan.candidate) return plan
+        continue
+      }
       const claim = this.journal.change((current, now, version) => {
         if (current?.status !== 'running' || current.paused) return null
         if (!this.#valid(current)) return { kind: 'invalidated', at: now() }
@@ -129,7 +162,7 @@ export class Planner {
     )
   }
 
-  async #execute(token: number) {
+  async #execute(token: number, recovering = false) {
     const controller = new AbortController()
     const active = (plan: Plan | undefined, at: number): plan is Plan =>
       plan?.status === 'reserved' &&
@@ -159,13 +192,24 @@ export class Planner {
     try {
       this.journal.change((plan, now) => {
         if (!active(plan, now())) return null
-        for (const job of plan.pending) {
-          if (!active(plan, now())) return null
-          this.git.prepare(job, guard(plan, now))
+        if (!recovering) {
+          for (const job of plan.pending) {
+            if (!active(plan, now())) return null
+            this.git.prepare(job, guard(plan, now))
+          }
         }
         for (const job of plan.pending) {
           if (!active(plan, now())) break
-          workers.push(this.git.compute(plan, job, controller.signal, guard(plan, now)))
+          if (recovering) {
+            try {
+              this.git.review(plan, job)
+              workers.push(Promise.reject(new Conflict('Existing commit')))
+              continue
+            } catch {
+              // Reconcile the original dispatch for this job.
+            }
+          }
+          workers.push(this.git.compute(plan, job, controller.signal, guard(plan, now), recovering))
         }
         return null
       })

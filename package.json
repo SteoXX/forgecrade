@@ -23,6 +23,7 @@
     "migrate": "pnpm compile:node && node apps/local/dist/cli.js migrate",
     "fixture": "pnpm compile:node && node apps/local/dist/cli.js seed",
     "local": "pnpm build && node apps/local/dist/cli.js serve",
+    "local:t3": "pnpm build && node apps/local/dist/cli.js serve-t3",
     "check": "pnpm lint && pnpm format && pnpm test"
   },
   "dependencies": {

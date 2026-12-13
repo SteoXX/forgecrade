@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifySchema } from 'fastify'
 import fastifyStatic from '@fastify/static'
 import { z } from 'zod'
-import { Dashboard, IntegrationDecision, ProjectId, Projection } from '@forgecrade/contracts'
+import {
+  Dashboard,
+  DashboardStart,
+  IntegrationDecision,
+  ProjectId,
+  Projection,
+} from '@forgecrade/contracts'
 
 import { Conflict } from '@forgecrade/domain'
 import type { dashboard } from './dashboard.js'
@@ -114,6 +120,10 @@ export function createServer(
       }
       routes.get(betaPath, { schema }, async (request) => beta.read(request.signal))
       routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
+        if (DashboardStart.safeParse(request.body).success) {
+          beta.start()
+          return reply.send(await beta.read(request.signal))
+        }
         const decision = IntegrationDecision.safeParse(request.body)
         if (!decision.success) return reply.code(400).send({ code: 'invalid_decision' })
         try {

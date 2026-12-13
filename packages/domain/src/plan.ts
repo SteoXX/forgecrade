@@ -49,6 +49,10 @@ export const invoiceGraph = validateGraph({
     { id: 'summary', needs: ['net'] },
   ],
 })
+export const codexInvoiceGraph = validateGraph({
+  ...invoiceGraph,
+  nodes: invoiceGraph.nodes.filter(({ id }) => id !== 'summary'),
+})
 
 export function council(review: Review) {
   requirePlan(review.scope.sha === review.sha && review.arithmetic.sha === review.sha)
@@ -94,13 +98,21 @@ export function nextWave(plan: PlanState) {
 
 export function requestIntegration(plan: PlanState, id: string, at: number): IntegrationGate {
   const { run, baseSha, graph } = plan.seed
+  const candidate = plan.candidate
+  if (plan.seed.runtime === 't3') requirePlan(candidate?.pass)
   const sources = graph.nodes.map(({ id }) => {
     const review = latest(plan, id)
     requirePlan(review && council(review))
     const { task, attempt, parents, sha } = review
     return { task, attempt, parents, sha }
   })
-  const command = { run, baseSha, destination, sources }
+  const command = {
+    run,
+    baseSha,
+    destination,
+    sources,
+    ...(candidate && { candidateSha: candidate.sha }),
+  }
   return IntegrationGate.parse({
     ...command,
     schema: 1,
@@ -128,7 +140,10 @@ export function leaseExpired(plan: PlanState, at: number) {
 
 export function replayPlan(events: PlanEvent[]): Plan {
   const seed = events[0]
-  requirePlan(seed?.kind === 'planned' && same(validateGraph(seed.graph), invoiceGraph))
+  requirePlan(
+    seed?.kind === 'planned' &&
+      same(validateGraph(seed.graph), seed.runtime === 't3' ? codexInvoiceGraph : invoiceGraph),
+  )
   const controls = new Set<string>()
   const plan: PlanState = {
     paused: false,
@@ -168,6 +183,18 @@ export function replayPlan(events: PlanEvent[]): Plan {
             !limitReason(plan, at),
         )
         plan.lease.expiresAt = at + leaseMs
+        break
+      case 'reclaimed':
+        requirePlan(
+          seed.runtime === 't3' &&
+            plan.status === 'reserved' &&
+            !plan.lease &&
+            !plan.paused &&
+            !limitReason(plan, at) &&
+            event.lease.token === index + 1,
+        )
+        delete plan.hold
+        plan.lease = { ...event.lease, expiresAt: at + leaseMs }
         break
       case 'stopped':
         requirePlan(plan.lease?.token === event.token)
@@ -213,6 +240,7 @@ export function replayPlan(events: PlanEvent[]): Plan {
           const { task, attempt, parents } = review
           requirePlan(same(plan.pending.shift(), { task, attempt, parents }))
           requirePlan(!plan.reviews.some((r) => r.sha === review.sha))
+          requirePlan(seed.runtime === 't3' ? !!review.turn : !review.turn)
           council(review)
           plan.reviews.push(review)
         }
@@ -221,6 +249,24 @@ export function replayPlan(events: PlanEvent[]): Plan {
           : event.reviews.some((r) => !council(r) && r.attempt === 2)
             ? 'exhausted'
             : 'running'
+        break
+      case 'candidate-reviewed':
+        requirePlan(
+          seed.runtime === 't3' &&
+            plan.status === 'running' &&
+            !plan.candidate &&
+            !nextWave(plan).length &&
+            event.review.sha === latest(plan, 'total')?.sha &&
+            event.review.turn.inputSha === event.review.sha &&
+            plan.reviews.every((review) => review.turn?.threadId !== event.review.turn.threadId),
+        )
+        delete plan.hold
+        plan.candidate = event.review
+        if (!event.review.pass) plan.status = 'invalidated'
+        break
+      case 'candidate-paused':
+        requirePlan(seed.runtime === 't3' && plan.status === 'running' && !plan.candidate)
+        plan.hold = 'uncertain'
         break
       case 'requested':
         requirePlan(
@@ -252,7 +298,10 @@ export function replayPlan(events: PlanEvent[]): Plan {
       case 'conflict':
         requirePlan(plan.status === 'approved')
         plan.status = event.kind
-        if (event.kind === 'integrated') plan.integratedSha = event.sha
+        if (event.kind === 'integrated') {
+          requirePlan(!plan.gate?.candidateSha || event.sha === plan.gate.candidateSha)
+          plan.integratedSha = event.sha
+        }
         break
     }
   }

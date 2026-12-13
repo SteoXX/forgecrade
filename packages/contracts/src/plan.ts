@@ -21,11 +21,30 @@ const job = z.strictObject({
 })
 export type Job = z.infer<typeof job>
 const vote = z.strictObject({ sha, pass: z.boolean() })
+const threadId = z.string().regex(/^[a-zA-Z0-9:%-]{1,100}$/)
+export const PlanTurn = z.strictObject({
+  projectId: threadId,
+  threadId,
+  runId: threadId,
+  worktree: z.string().regex(/^[a-z0-9-]{1,160}$/),
+  inputSha: sha,
+  startedAt: time,
+  completedAt: time,
+})
+export type PlanTurn = z.infer<typeof PlanTurn>
+export const CandidateReview = z.strictObject({
+  sha,
+  tests: z.literal('invoice-arithmetic'),
+  pass: z.boolean(),
+  turn: PlanTurn,
+})
+export type CandidateReview = z.infer<typeof CandidateReview>
 export const Review = job.extend({
   sha,
   scope: vote,
   arithmetic: vote,
   unchanged: z.literal(true).optional(),
+  turn: PlanTurn.optional(),
 })
 export type Review = z.infer<typeof Review>
 export const destination = 'refs/forgecrade/private/invoice'
@@ -39,7 +58,8 @@ export const IntegrationGate = z.strictObject({
   risk: z.literal('local'),
   actor: z.literal('local-reviewer'),
   baseSha: sha,
-  sources: z.array(job.extend({ sha })).length(4),
+  sources: z.array(job.extend({ sha })).min(3).max(4),
+  candidateSha: sha.optional(),
   commandHash: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: time,
 })
@@ -73,6 +93,7 @@ export const PlanEvent = z.discriminatedUnion('kind', [
     scenario: Scenario,
     graph: Graph,
     limits: PlanLimits.optional(),
+    runtime: z.literal('t3').optional(),
   }),
   event.extend({
     kind: z.literal('reserved'),
@@ -80,6 +101,7 @@ export const PlanEvent = z.discriminatedUnion('kind', [
     lease: lease.optional(),
   }),
   event.extend({ kind: z.literal('heartbeat'), token }),
+  event.extend({ kind: z.literal('reclaimed'), lease }),
   event.extend({ kind: z.literal('controlled'), command: PlanControl }),
   event.extend({
     kind: z.literal('stopped'),
@@ -88,6 +110,8 @@ export const PlanEvent = z.discriminatedUnion('kind', [
   }),
   event.extend({ kind: z.literal('limited'), reason: z.enum(['turns', 'duration']) }),
   event.extend({ kind: z.literal('reviewed'), reviews: z.array(Review).min(1).max(2) }),
+  event.extend({ kind: z.literal('candidate-reviewed'), review: CandidateReview }),
+  event.extend({ kind: z.literal('candidate-paused') }),
   event.extend({ kind: z.literal('requested'), gate: IntegrationGate }),
   event.extend({ kind: z.literal('decided'), decision: IntegrationDecision }),
   event.extend({ kind: z.literal('conflict') }),
@@ -119,6 +143,7 @@ const state = z.strictObject({
   limit: z.enum(['duration', 'turns']).optional(),
   seed: PlanEvent.options[0],
   reviews: z.array(Review).max(8),
+  candidate: CandidateReview.optional(),
   pending: z.array(job).max(2),
   status: PlanStatus,
   gate: IntegrationGate.optional(),

@@ -216,7 +216,22 @@ export class InvoiceRepository {
     this.#write(this.toy.repo, ['worktree', 'add', '-q', '--detach', path, input], check)
     ensure(this.#head(job) === input && this.#clean(job))
   }
-  async compute(plan: Plan, job: Job, interrupt?: AbortSignal, check?: () => void) {
+  prepared(job: Job) {
+    const head = this.#head(job)
+    this.#verifyInput(job, head)
+    ensure(this.#clean(job))
+    return { path: this.#path(job), sha: head }
+  }
+  reviewedInput(sha: string) {
+    return oid(this.#git('show', '-s', '--format=%P', oid(sha)))
+  }
+  async compute(
+    plan: Plan,
+    job: Job,
+    interrupt?: AbortSignal,
+    check?: () => void,
+    _recovering?: boolean,
+  ) {
     const path = directory(this.#path(job))
     const read = (id: 'net' | 'tax') => {
       const file = join(path, id + '.txt')
@@ -297,7 +312,7 @@ export class InvoiceRepository {
   // Authenticate the attempt before classifying a missing or misnamed output as a veto.
   review(plan: Plan, job: Job): Review {
     const sha = this.#head(job)
-    const input = oid(this.#git('show', '-s', '--format=%P', sha))
+    const input = this.reviewedInput(sha)
     this.#verifyInput(job, input)
     ensure(this.#git('show', '-s', '--format=%s', sha) === plan.seed.run + ' ' + name(job))
     const file = moduleFile(plan, job.task)
@@ -347,6 +362,39 @@ export class InvoiceRepository {
       const { task, attempt, parents } = review
       ensure(same(this.review(plan, { task, attempt, parents }), review))
     }
+  }
+  testedCandidate(plan: Plan) {
+    this.verify(plan)
+    const review = plan.reviews
+      .slice()
+      .reverse()
+      .find(({ task, arithmetic }) => task === 'total' && arithmetic.pass)
+    if (!review) throw new Error('Missing candidate')
+    const { task, attempt, sha } = review
+    const files = snapshotFiles.filter((file) => file !== 'summary.txt')
+    ensure(this.#readableSnapshot(sha, files))
+    ensure(this.#git('ls-tree', '-r', '--name-only', sha) === files.join('\n'))
+    const values = ['net', 'tax', 'total'].map((id) => {
+      const value = this.#git('show', sha + ':' + id + '.txt')
+      ensure(/^\d{1,3}$/.test(value))
+      return Number(value)
+    })
+    const [net, tax, total] = values
+    ensure(net === expected.net && tax === expected.tax && total === net + tax)
+    for (const source of plan.reviews.filter((item) => item.arithmetic.pass))
+      this.#git('merge-base', '--is-ancestor', source.sha, sha)
+    return { path: this.#path({ task, attempt, parents: review.parents }), sha }
+  }
+  verifyAgentWorktree(path: string, branch: string, sha: string) {
+    const local = (...args: string[]) => git(path, args).out
+    ensure(
+      local('rev-parse', '--show-toplevel') === path &&
+        local('rev-parse', '--path-format=absolute', '--git-common-dir') ===
+          join(this.toy.repo, '.git') &&
+        local('symbolic-ref', 'HEAD') === 'refs/heads/' + branch &&
+        local('rev-parse', 'HEAD') === sha &&
+        local('status', '--porcelain', '--untracked-files=all', '--ignored') === '',
+    )
   }
   #candidate(plan: Plan, run: RunGit) {
     const decision = plan.decision
@@ -444,10 +492,10 @@ export class InvoiceRepository {
   }
   // Read the original commit, root tree and all five blobs without checkout
   // filters. Verify each batch header again before hashing its raw bytes.
-  #readableSnapshot(sha: string) {
+  #readableSnapshot(sha: string, files = snapshotFiles) {
     try {
       this.#localObjects()
-      const specs = [oid(sha), sha + '^{tree}', ...snapshotFiles.map((file) => sha + ':' + file)]
+      const specs = [oid(sha), sha + '^{tree}', ...files.map((file) => sha + ':' + file)]
       const input = specs.join('\n') + '\n'
       this.signal?.throwIfAborted()
       const rows = git(this.toy.repo, ['cat-file', '--batch-check'], input).out.split('\n')
@@ -492,6 +540,59 @@ export class InvoiceRepository {
     } catch (error) {
       if (error instanceof SymbolicDestination) return 'invalidated'
       throw error
+    }
+    if (gate.candidateSha) {
+      if (current) {
+        if (owner || current !== gate.candidateSha) return 'invalidated'
+        return this.#readableSnapshot(
+          current,
+          snapshotFiles.filter((f) => f !== 'summary.txt'),
+        )
+          ? current
+          : null
+      }
+      const check = () => {
+        this.signal?.throwIfAborted()
+        if (this.testedCandidate(plan).sha !== gate.candidateSha || now() >= gate.expiresAt)
+          throw new ExpiredGate()
+      }
+      try {
+        if (!owner) {
+          check()
+          return null
+        }
+        const total = gate.sources.find((job) => job.task === 'total')
+        ensure(total?.sha === gate.candidateSha)
+        if (!total) return 'invalidated'
+        const refs = plan.reviews.map((review) => {
+          if (!review.turn) throw new Error('Missing agent worktree')
+          return (
+            'verify refs/heads/factory/' +
+            plan.seed.run +
+            '-' +
+            name(review) +
+            ' ' +
+            oid(review.turn.inputSha)
+          )
+        })
+        refs.push('verify refs/heads/factory/' + plan.seed.run + '-review ' + gate.candidateSha)
+        this.#write(
+          this.#path(total),
+          ['update-ref', '--no-deref', '--stdin'],
+          check,
+          [
+            'verify refs/heads/main ' + oid(gate.baseSha),
+            'verify HEAD ' + oid(gate.candidateSha),
+            ...refs,
+            'create ' + destination + ' ' + oid(gate.candidateSha),
+            '',
+          ].join('\n'),
+        )
+        return this.target() === gate.candidateSha ? gate.candidateSha : null
+      } catch {
+        this.signal?.throwIfAborted()
+        return 'invalidated'
+      }
     }
     // Reconcile a published effect from approved objects even if a checkout has since changed.
     if (current) {

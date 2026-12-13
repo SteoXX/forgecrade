@@ -1,0 +1,30 @@
+default_permissions = "forgecrade_read"
+approval_policy = "never"
+web_search = "disabled"
+cli_auth_credentials_store = "file"
+
+[permissions.forgecrade_read.filesystem]
+":root" = "read"
+"/codex-data" = "deny"
+"/egress" = "deny"
+"/proc" = "deny"
+
+[permissions.forgecrade_read.network]
+enabled = false
+
+[shell_environment_policy]
+include_only = ["PATH", "LANG", "LC_ALL"]
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[agents]
+enabled = false
+
+[features]
+multi_agent_v2 = false
+apps = false
+plugins = false

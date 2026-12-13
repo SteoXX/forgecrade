@@ -1,0 +1,105 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, test } from '@playwright/test'
+
+const destination = 'refs/forgecrade/private/invoice'
+const scenarios = ['lost', 'unknown', 'mutated'] as const
+
+for (const [index, scenario] of scenarios.entries()) {
+  test('Invoice T3 da Dashboard con peer controllato · ' + scenario, async ({ page }, info) => {
+    test.skip(info.project.name !== 'desktop')
+    const root = mkdtempSync(join(tmpdir(), 'forgecrade-t3-browser-'))
+    const port = 4191 + index
+    let child: ChildProcess | undefined
+    const base = 'http://127.0.0.1:' + port
+    async function start() {
+      const running = spawn(
+        process.execPath,
+        ['apps/local/dist/tests/t3-board.js', root, String(port), scenario],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      )
+      child = running
+      await Promise.race([
+        once(running.stdout, 'data'),
+        once(running, 'exit').then(() => {
+          throw new Error('Fixture server exited before ready')
+        }),
+      ])
+    }
+    async function stop(signal: NodeJS.Signals) {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill(signal)
+      await exited
+    }
+    try {
+      await start()
+      await page.goto(base)
+      await page.getByRole('link', { name: 'Beta locale' }).click()
+      await page.getByRole('button', { name: 'Avvia piano con Codex' }).click()
+      if (scenario !== 'mutated') {
+        const effect = join(root, 'effects', 'controlled-tax-1.json')
+        await expect.poll(() => existsSync(effect)).toBe(true)
+        const receipts = join(root, 'invoice', 't3-receipts')
+        expect(readdirSync(receipts).some((name) => name.endsWith('tax-1.receipt'))).toBe(false)
+        await stop('SIGKILL')
+        await start()
+        await page.goto(base)
+        await page.getByRole('link', { name: 'Beta locale' }).click()
+      }
+      const repo = join(root, 'invoice', 'repo')
+      const observed = (name: string) =>
+        readFileSync(join(root, name + '.log'), 'utf8')
+          .trim()
+          .split('\n')
+          .sort()
+      if (scenario === 'unknown') {
+        await expect(page.getByRole('button', { name: 'Riconcilia piano' })).toBeVisible()
+        await page.getByRole('button', { name: 'Riconcilia piano' }).click()
+        await expect(
+          page.getByRole('button', { name: /Invoice Toy.*Da riconciliare/ }),
+        ).toBeVisible()
+        expect(readdirSync(join(root, 'effects'))).toHaveLength(2)
+        expect(observed('submissions')).toEqual(['net-1', 'tax-1'])
+        expect(
+          execFileSync('git', ['-C', repo, 'for-each-ref', destination], { encoding: 'utf8' }),
+        ).toBe('')
+        await page.screenshot({ path: info.outputPath('pausa.png') })
+        return
+      }
+      await page.getByRole('button', { name: 'Esamina richiesta' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Integra la fattura' })
+      const fields = await dialog.locator('dt,dd').allTextContents()
+      const candidate = fields[fields.indexOf('SHA candidato testato e revisionato') + 1]
+      expect(candidate).toMatch(/^[a-f0-9]{40}$/)
+      await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
+      if (scenario === 'mutated') {
+        await expect(page.getByText('Integrazione invalidata.', { exact: false })).toBeVisible()
+        expect(JSON.parse(readFileSync(join(root, 'mutation.json'), 'utf8'))).toBe(candidate)
+        expect(
+          execFileSync('git', ['-C', repo, 'for-each-ref', destination], { encoding: 'utf8' }),
+        ).toBe('')
+      } else {
+        await expect(page.getByText(/SHA integrato/)).toContainText(candidate ?? '')
+        expect(
+          execFileSync('git', ['-C', repo, 'rev-parse', destination], { encoding: 'utf8' }).trim(),
+        ).toBe(candidate)
+        expect(
+          execFileSync('git', ['-C', repo, 'rev-list', '--all', '--count'], {
+            encoding: 'utf8',
+          }).trim(),
+        ).toBe('5')
+      }
+      expect(readdirSync(join(root, 'effects'))).toHaveLength(4)
+      expect(observed('submissions')).toEqual(['net-1', 'review', 'tax-1', 'total-1'])
+      expect(observed('commits')).toEqual(['net', 'tax', 'total'])
+      await page.screenshot({ path: info.outputPath(scenario + '.png') })
+    } finally {
+      await stop('SIGTERM')
+      rmSync(root, { recursive: true })
+    }
+  })
+}

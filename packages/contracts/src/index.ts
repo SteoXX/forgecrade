@@ -201,8 +201,11 @@ export const BackupSummary = z.strictObject({
 
 import { BrowserPlan } from './plan.js'
 import { BrowserTask } from './slice.js'
+export const DashboardStart = z.strictObject({ action: z.literal('start') })
+export type DashboardStart = z.infer<typeof DashboardStart>
 export const Dashboard = z.strictObject({
   schema: z.literal(1),
+  planner: z.literal('t3').optional(),
   task: BrowserTask,
   plan: BrowserPlan.nullable(),
 })

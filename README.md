@@ -14,6 +14,8 @@ pnpm run local
 
 Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutti i pacchetti già in cache puoi installare con `pnpm install --offline --frozen-lockfile`. Il workspace esclude il postinstall di esbuild 0.28.2 e usa il binario di piattaforma incluso tra le dipendenze opzionali fissate dal lockfile.
 
+Per avviare Invoice Toy dalla Dashboard con il provider reale, segui la [guida T3 e Codex](docs/LOCAL-T3.md).
+
 ## Beta locale M5
 
 La [guida alla beta](docs/M5.md) descrive installazione offline, tre prove ripetibili, benchmark e recupero. Con le dipendenze già installate usa `pnpm run local` e apri [Attività locali](http://127.0.0.1:4317/beta). La dashboard legge i registri SQLite del task e del piano sintetici. Le decisioni possono modificare lo stato locale. La demo su `/app` resta separata.
@@ -37,7 +39,7 @@ pnpm run local
 
 Apri [Task locale](http://127.0.0.1:4317/task) per registrare il progetto sintetico, eseguire un task in un worktree Git e decidere sul diff verificato. Il browser usa un peer simulato. La [guida M2](docs/M2.md) descrive anche la prova separata con T3 reale in isolamento.
 
-Apri [http://127.0.0.1:4317/workspace](http://127.0.0.1:4317/workspace) per leggere lo stato e gli eventi della fixture sintetica persistiti in SQLite. L'API M1 è in sola lettura. Il servizio non avvia agenti reali. Con `pnpm check` esegui lint, formattazione, build e test.
+Apri [http://127.0.0.1:4317/workspace](http://127.0.0.1:4317/workspace) per leggere lo stato e gli eventi della fixture sintetica persistiti in SQLite. L'API M1 è in sola lettura e usa dati sintetici. Con `pnpm check` esegui lint, formattazione, build e test.
 
 ## Demo M0
 
