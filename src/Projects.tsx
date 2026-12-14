@@ -16,8 +16,7 @@ import {
   CircleAlert,
   GitCommitHorizontal,
   Terminal,
-  ArrowUp,
-  PanelsTopLeft,
+  ChevronDown,
 } from 'lucide-react'
 import {
   IntakeCommand,
@@ -108,7 +107,8 @@ function values(event: FormEvent<HTMLFormElement>) {
   event.preventDefault()
   return Object.fromEntries(new FormData(event.currentTarget))
 }
-export default function Projects() {
+export default function Projects({ online }: { online: boolean }) {
+  const [expanded, setExpanded] = useState(false)
   const [list, setList] = useState<ProjectList>()
   const [project, setProject] = useState<ProjectView>()
   const [wanted, setWanted] = useState<string>()
@@ -217,6 +217,11 @@ export default function Projects() {
     void load()
     return () => pending.current?.abort()
   }, [load])
+  // Keep the last snapshot read-only until an explicit read succeeds after reconnect.
+  useEffect(() => {
+    if (!online)
+      setError((current) => current || 'Dati non aggiornati. Rileggi lo stato alla riconnessione.')
+  }, [online])
   const checking = project?.runs.some(
     (run) =>
       run.status === 'checking' ||
@@ -226,12 +231,21 @@ export default function Projects() {
   )
   const gated = project?.runs.some((run) => run.workflow?.status === 'gate')
   useEffect(() => {
-    if ((!checking && !gated) || !project || error || busy) return
+    if (!online || (!checking && !gated) || !project || error || busy) return
     const timer = setTimeout(() => void load(project.id, undefined, true), checking ? 800 : 5000)
     return () => clearTimeout(timer)
-  }, [checking, gated, busy, project, error, load])
-  const disabled = busy || !!error
+  }, [online, checking, gated, busy, project, error, load])
+  const disabled = !online || busy || !!error
+  // A missing checkout or an invalid folder must not lock the entire registry.
+  const registryDisabled =
+    busy ||
+    !online ||
+    (!!error && error !== errors.project_unavailable && error !== errors.registration_failed)
   async function add(event: FormEvent<HTMLFormElement>) {
+    if (registryDisabled) {
+      event.preventDefault()
+      return
+    }
     const form = event.currentTarget
     const parsed = Registration.safeParse({
       ...values(event),
@@ -251,7 +265,12 @@ export default function Projects() {
       {error && (
         <div role="alert" id="projects-error" tabIndex={-1} className="project-alert between">
           <span>{error}</span>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !online}
+            onClick={() => void load()}
+          >
             Rileggi lo stato
           </Button>
         </div>
@@ -265,82 +284,91 @@ export default function Projects() {
         <aside aria-label="Repository locali" className="repo-rail">
           <div className="between">
             <h2 id="repositories" tabIndex={-1}>
-              Repository <span className="mono">{list?.projects.length ?? '–'}</span>
+              <span className="repo-label">Repository</span>
+              {project && (
+                <Button
+                  variant="ghost"
+                  className="repo-toggle"
+                  aria-expanded={expanded}
+                  aria-controls="repo-options"
+                  onClick={() => setExpanded(!expanded)}
+                >
+                  Repository locali <ChevronDown />
+                </Button>
+              )}
+              <span className="mono">{list?.projects.length ?? '–'}</span>
             </h2>
             <Button
               variant="ghost"
               aria-label="Rileggi progetti"
               title="Rileggi progetti"
               size="icon"
-              disabled={busy}
+              disabled={busy || !online}
               onClick={() => void load()}
             >
               <RefreshCw />
             </Button>
           </div>
-          <div className="repo-list">
-            {list?.projects.map((item) => (
-              <Button
-                key={item.id}
-                variant="ghost"
-                aria-pressed={item.id === wanted}
-                disabled={busy}
-                onClick={() => void load(item.id)}
-              >
-                <FolderGit2 />
-                {item.name}
-                {item.id === wanted && <ChevronRight />}
+          <div id="repo-options">
+            <div className="repo-list">
+              {list?.projects.map((item) => (
+                <Button
+                  key={item.id}
+                  variant="ghost"
+                  aria-pressed={item.id === wanted}
+                  disabled={busy || !online}
+                  onClick={() => void load(item.id)}
+                >
+                  <FolderGit2 />
+                  {item.name}
+                  {item.id === wanted && <ChevronRight />}
+                </Button>
+              ))}
+              {list && !list.projects.length && (
+                <p className="muted">Nessun repository registrato.</p>
+              )}
+            </div>
+
+            <form onSubmit={add}>
+              <label>
+                Cartella Git
+                <input
+                  id="repo-folder"
+                  aria-invalid={folderError}
+                  aria-describedby="repo-hint"
+                  onChange={() => setFolderError(false)}
+                  name="name"
+                  disabled={registryDisabled}
+                  placeholder="nome-repository"
+                  required
+                  maxLength={80}
+                />
+              </label>
+              <small id="repo-hint">
+                {folderError ? (
+                  <span className="warning" role="alert">
+                    Inserisci il nome di una sottocartella diretta, senza percorso.
+                  </span>
+                ) : (
+                  'Nome della cartella nella root autorizzata all’avvio.'
+                )}
+              </small>
+              <Button variant="outline" disabled={registryDisabled || !list}>
+                <Plus /> Registra progetto
               </Button>
-            ))}
-            {list && !list.projects.length && (
-              <p className="muted">Nessun repository registrato.</p>
-            )}
+            </form>
+            <RestoreHistory disabled={registryDisabled} />
           </div>
           <p role="status" className="project-notice">
             {operation || notice}
           </p>
-          <form onSubmit={add}>
-            <label>
-              Cartella Git
-              <input
-                id="repo-folder"
-                aria-invalid={folderError}
-                aria-describedby="repo-hint"
-                onChange={() => setFolderError(false)}
-                name="name"
-                disabled={busy}
-                placeholder="nome-repository"
-                required
-                maxLength={80}
-              />
-            </label>
-            <small id="repo-hint">
-              {folderError ? (
-                <span className="warning" role="alert">
-                  Inserisci il nome di una sottocartella diretta, senza percorso.
-                </span>
-              ) : (
-                'Nome della cartella nella root autorizzata all’avvio.'
-              )}
-            </small>
-            <Button variant="outline" disabled={busy || !list}>
-              <Plus /> Registra progetto
-            </Button>
-          </form>
-          <RestoreHistory />
-          {project && (
-            <Button variant="ghost" className="mobile-back" onClick={() => moveTo('project-name')}>
-              <ArrowUp />
-              Torna al progetto
-            </Button>
-          )}
         </aside>
         {project ? (
           <Project
             key={project.id}
             data={project}
             disabled={disabled}
-            send={(cmd) => load(project.id, cmd)}
+            send={(cmd) => (disabled ? Promise.resolve(false) : load(project.id, cmd))}
           />
         ) : busy || (!list && !error) ? (
           <div className="project-welcome">
@@ -520,15 +548,6 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           </h2>
         </div>
         <div className="actions project-tools">
-          <Button
-            className="repo-jump"
-            size="icon"
-            variant="outline"
-            aria-label="Repository locali"
-            onClick={() => moveTo('repositories')}
-          >
-            <PanelsTopLeft />
-          </Button>
           {data.runs.length > 0 && (
             <label className="request-history">
               <History />
@@ -567,6 +586,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             <Button
               variant="outline"
               className="request-jump"
+              title="Nuova richiesta"
               disabled={disabled}
               onClick={() => {
                 goToRequest.current = true
@@ -575,7 +595,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
               }}
             >
               <Plus />
-              Nuova richiesta
+              <span>Nuova richiesta</span>
             </Button>
           )}
         </div>

@@ -217,7 +217,15 @@ type WorkProps = {
 }
 type Flow = NonNullable<IntakeRun['workflow']>
 
-const CandidateDiff = memo(function CandidateDiff({ sha, diff }: { sha: string; diff: string }) {
+const CandidateDiff = memo(function CandidateDiff({
+  sha,
+  diff,
+  disabled,
+}: {
+  sha: string
+  diff: string
+  disabled: boolean
+}) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [visible, setVisible] = useState(false)
   return (
@@ -251,6 +259,11 @@ const CandidateDiff = memo(function CandidateDiff({ sha, diff }: { sha: string; 
           </Button>
         </div>
         <code>{sha}</code>
+        {visible && disabled && (
+          <p role="status" className="warning">
+            Decisione sospesa. Chiudi il diff e verifica lo stato del progetto.
+          </p>
+        )}
         {visible && (
           <pre>
             {diff.split('\n').map((line, i, lines) => (
@@ -424,7 +437,7 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
   const [now, setNow] = useState(Date.now)
   const [accepted, setAccepted] = useState('')
   const status = useRef<HTMLHeadingElement>(null)
-  const gateFocus = useCallback((element: HTMLDivElement | null) => {
+  const resultFocus = useCallback((element: HTMLElement | null) => {
     if (!element) return
     return () => {
       if (!element.contains(document.activeElement)) return
@@ -575,6 +588,7 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             )}
             {flow.status === 'running' && (
               <Button
+                ref={resultFocus}
                 variant="outline"
                 disabled={disabled}
                 onClick={() => void send({ ...scope(), action: 'pause', run: run.id })}
@@ -611,8 +625,13 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
                   </p>
                 )}
                 {awaiting && flow.diff && (
-                  <div className="gate-actions" ref={gateFocus}>
-                    <CandidateDiff key={gate.candidate} sha={gate.candidate} diff={flow.diff} />
+                  <div className="gate-actions" ref={resultFocus}>
+                    <CandidateDiff
+                      key={gate.candidate}
+                      sha={gate.candidate}
+                      diff={flow.diff}
+                      disabled={disabled}
+                    />
                     <p>
                       <Clock3 />
                       Scade alle {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}. Il branch e

@@ -1,5 +1,5 @@
 import { Minutes } from './Minutes'
-import { lazy, Suspense, useCallback, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Activity,
   ArrowUpRight,
@@ -331,6 +331,11 @@ function Metrics({ events, plan }: { events: { at: number }[]; plan: Dashboard['
   )
 }
 
+const wrappedHeader = matchMedia('(max-width: 940px)')
+function watchHeader(update: () => void) {
+  wrappedHeader.addEventListener('change', update)
+  return () => wrappedHeader.removeEventListener('change', update)
+}
 const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
@@ -345,6 +350,15 @@ export default function Beta() {
   }
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
+  const wrapped = useSyncExternalStore(watchHeader, () => wrappedHeader.matches)
+  const tools = (
+    <div className="actions brand-tools">
+      <a href="/app">
+        Demo <ArrowUpRight />
+      </a>
+      <ThemeSwitch />
+    </div>
+  )
   const controls = (
     <div className="actions board-controls">
       <span role="status" className={state === 'online' ? 'positive' : 'warning'}>
@@ -378,6 +392,7 @@ export default function Beta() {
       <header>
         <div className="beta-frame between">
           <Brand />
+          {wrapped && tools}
           {data?.projectsEnabled && (
             <nav aria-label="Dashboard locale" className="board-nav">
               <button type="button" aria-pressed={projects} onClick={() => navigate(true)}>
@@ -391,12 +406,7 @@ export default function Beta() {
             </nav>
           )}
           {projects && controls}
-          <div className="actions brand-tools">
-            <a href="/app">
-              Demo <ArrowUpRight />
-            </a>
-            <ThemeSwitch />
-          </div>
+          {!wrapped && tools}
         </div>
       </header>
       <main id="main" className="beta-frame" tabIndex={-1}>
@@ -426,7 +436,7 @@ export default function Beta() {
               </p>
             }
           >
-            <Projects />
+            <Projects online={state === 'online'} />
           </Suspense>
         ) : (
           <>

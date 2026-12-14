@@ -8,7 +8,7 @@ import { expect, test } from '@playwright/test'
 import { labelRepository, namespacesAvailable } from '../apps/local/dist/tests/project-fixture.js'
 
 test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page }, info) => {
-  test.setTimeout(65000)
+  test.setTimeout(80000)
   test.skip(!namespacesAvailable(), 'Requires Bubblewrap')
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-projects-'))
   const port = info.project.name === 'desktop' ? 4186 : 4187
@@ -129,17 +129,63 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     const draft = second.getByLabel('Profilo di verifica')
     await draft.selectOption('build')
     await button('Avvia piano locale').press('Enter')
+    const pause = button('Sospendi senza reinvio')
+    await pause.focus()
+    await expect(pause).toBeFocused()
     await expect(work).toContainText('Decisione richiesta', { timeout: 15000 })
+    const gateStatus = work.getByRole('heading', { name: 'Decisione richiesta' })
+    await expect(gateStatus).toBeFocused()
+    await expect(gateStatus).toBeInViewport()
     await second.getByRole('button', { name: 'Rileggi progetti' }).press('Enter')
     await expect(second.getByRole('button', { name: 'Integra nella ref locale' })).toBeEnabled()
     await expect(second.getByRole('button', { name: 'Rifiuta integrazione' })).toBeEnabled()
     await expect(draft).toHaveValue('build')
+    // Only the dashboard poll loses its session. The independent project endpoint stays healthy.
+    const writes: string[] = []
+    second.on('request', (req) => {
+      if (req.method() === 'POST') writes.push(req.method())
+    })
+    const mobile = info.project.name === 'mobile'
+    const otherButton = (name: string) => second.getByRole('button', { name, exact: true })
+    if (mobile) await otherButton('Repository locali').press('Enter')
+    await second.getByText('Ripristina una copia storica').press('Enter')
+    await otherButton('Diff del candidato').press('Enter')
+    let session: 'offline' | 'online' | 'expired' = 'offline'
+    await second.route(base + '/api/beta', (route) =>
+      session === 'online'
+        ? route.continue()
+        : route.fulfill({ status: session === 'expired' ? 401 : 503 }),
+    )
+    await expect(second.getByText(/Dati non aggiornati · riconnessione/)).toBeAttached()
+    await expect(second.getByRole('dialog')).toContainText('Decisione sospesa')
+    await second.keyboard.press('Escape')
+    const blocked = async () => {
+      for (const name of [
+        'Integra nella ref locale',
+        'Rifiuta integrazione',
+        'Ripristina separatamente',
+        'Registra progetto',
+      ])
+        await expect(otherButton(name)).toBeDisabled()
+    }
+    await blocked()
+    session = 'online'
+    await expect(second.getByText('Servizio connesso')).toBeVisible()
+    await blocked()
+    await otherButton('Rileggi progetti').press('Enter')
+    await expect(otherButton('Integra nella ref locale')).toBeEnabled()
+    await expect(draft).toHaveValue('build')
+    session = 'expired'
+    await expect(second.getByText('Sessione scaduta')).toBeVisible()
+    await blocked()
+    session = 'online'
+    await otherButton('Riapri sessione').press('Enter')
+    await expect(otherButton('Integra nella ref locale')).toBeEnabled()
+    expect(writes).toEqual([])
     await second.close()
     await expect(work).toContainText('QA · Tentativo 1 · Requisito non soddisfatto')
     await expect(work).toContainText('Minuscole · Tentativo 2 · Commit verificato')
     await expect(work).toContainText('Review · Tentativo 1 · Approvato')
-    const gateStatus = work.getByRole('heading', { name: 'Decisione richiesta' })
-    await expect(gateStatus).toBeFocused()
     const timeline = work.getByRole('region', { name: 'Cronologia del lavoro' })
     await expect(timeline.getByRole('listitem')).toHaveCount(7)
     await button('Verifiche').press('Enter')
@@ -161,7 +207,6 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     await expect(dialog.getByRole('button', { name: 'Chiudi diff' })).toBeFocused()
     await expect(work.locator('pre')).toContainText('+++ b/label.test.mjs')
     await expect(work.locator('pre')).toContainText('+++ b/label.mjs')
-    const mobile = info.project.name === 'mobile'
     for (const width of mobile ? [320, 390] : [768, 851, 1024, 1440]) {
       await page.setViewportSize({ width, height: 520 })
       await fits()
@@ -175,6 +220,61 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     for (const width of mobile ? [320, 390] : [768, 851, 1024, 1100, 1440]) {
       await page.setViewportSize({ width, height: mobile ? 844 : 900 })
       await fits()
+    }
+    await page.setViewportSize({ width: mobile ? 320 : 1440, height: 844 })
+    const toggle = button('Repository locali')
+    const reload = button('Rileggi progetti')
+    const history = panel.getByLabel('Storico richieste')
+    const theme = page.getByRole('button', { name: 'Usa tema chiaro' })
+    const compact = page.getByRole('button', { name: 'Vista compatta' })
+    const previous = mobile ? compact : theme
+    await previous.focus()
+    if (mobile) {
+      await page.keyboard.press('Tab')
+      await expect(toggle).toBeFocused()
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      await page.keyboard.press('Enter')
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    }
+    const sequence = [
+      reload,
+      button('Letters'),
+      panel.getByLabel('Cartella Git'),
+      button('Registra progetto'),
+      panel.getByText('Ripristina una copia storica'),
+      history,
+      button('Configurazione'),
+      button('Nuova richiesta'),
+      diff,
+    ]
+    let lastY = 0
+    for (const target of sequence) {
+      await page.keyboard.press('Tab')
+      await expect(target).toBeFocused()
+      await expect(target).toBeInViewport()
+      if (mobile) {
+        const y = await target.evaluate((el) => el.getBoundingClientRect().top + window.scrollY)
+        expect(y).toBeGreaterThanOrEqual(lastY - 1)
+        expect(y - lastY).toBeLessThan(844)
+        lastY = y
+      }
+    }
+    for (const target of [...sequence.slice(0, -1).reverse(), mobile ? toggle : previous]) {
+      await page.keyboard.press('Shift+Tab')
+      await expect(target).toBeFocused()
+      await expect(target).toBeInViewport()
+    }
+    if (mobile) {
+      await page.keyboard.press('Space')
+      await expect(toggle).toBeFocused()
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      await page.keyboard.press('Tab')
+      await expect(reload).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(history).toBeFocused()
+      await page.keyboard.press('Shift+Tab')
+      await expect(reload).toBeFocused()
+      expect(await page.evaluate(() => window.scrollY)).toBeLessThan(400)
     }
     const candidate = await work
       .getByText(/SHA esaminato/)
