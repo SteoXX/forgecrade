@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Planner } from '../plan.js'
 import { test, type TestContext } from 'node:test'
 import { IntakeCommand } from '@forgecrade/contracts'
-import { InvoiceRepository, LocalProjects } from '@forgecrade/runtime'
+import { durable, InvoiceRepository, LocalProjects } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { Projects } from '../projects.js'
 import { repository, namespacesAvailable } from './project-fixture.js'
@@ -442,4 +442,92 @@ test('branch change during stack detection invalidates the displayed base', asyn
     /Branch changed/,
   )
   assert.equal(store.projects.read(git.scope, a).state.runs.length, 0)
+})
+
+for (const outcome of ['passed', 'failed'] as const) {
+  for (const durationMs of [5000, 5001]) {
+    test(
+      'five-second budget · ' + outcome + ' receipt and journal at ' + durationMs + ' ms',
+      async (t) => {
+        const { store, service, git, a, configure, start, authorize } = await setup(t)
+        await configure('test')
+        const cmd = start()
+        await service.command(a, cmd)
+        const allow = authorize(cmd.key)
+        const pending = store.projects.command(git.scope, allow, () => {})
+        assert.ok(pending)
+        const result = { outcome, exit: outcome === 'passed' ? 0 : 1, durationMs }
+        const event = {
+          action: 'result',
+          project: a,
+          run: cmd.key,
+          authorization: allow.key,
+          result,
+        }
+        const path = store.projects.databasePath + '.check-' + allow.key + '.json'
+        durable(path, { ...event, root: git.scope, sha: cmd.sha })
+        if (durationMs === 5000) {
+          service.recover()
+          service.recover()
+          assert.equal(existsSync(path), false)
+          const view = await service.command(a, allow)
+          assert.deepEqual(view.runs[0]?.result, result)
+          assert.equal(view.audit.filter((e) => e.kind === 'result').length, 1)
+          const backup = store.backup()
+          try {
+            assert.equal(backup.restore().version, 5)
+          } finally {
+            backup.dispose()
+          }
+        } else {
+          assert.throws(() => service.recover(), /Stale intake/)
+          assert.equal(existsSync(path), true)
+          assert.equal((await service.read(a)).runs[0]?.status, 'checking')
+          const db = new DatabaseSync(store.projects.databasePath)
+          try {
+            db.prepare(
+              'INSERT INTO project_events(project,version,at,key,body) VALUES(?,?,?,NULL,?)',
+            ).run(a, pending.version + 1, Date.now(), JSON.stringify(event))
+          } finally {
+            db.close()
+          }
+          assert.throws(() => store.projects.read(git.scope, a), /Stale intake/)
+          assert.throws(() => store.backup(), /Stale intake/)
+        }
+        assert.equal(git.calls, 0)
+      },
+    )
+  }
+}
+
+test('completion just outside the deadline is persisted and replayed as interrupted', async (t) => {
+  const { root, store, signal, a, service, configure, start, authorize } = await setup(t)
+  await configure('test')
+  const cmd = start()
+  await service.command(a, cmd)
+  const allow = authorize(cmd.key)
+  let now = 0
+  class Late extends LocalProjects {
+    protected override readonly run = async () => {
+      now += 5000.01
+      return { started: true, status: 0, stdout: '' }
+    }
+  }
+  const projects = new Projects(store.projects, new Late(root, root), signal)
+  const clock = t.mock.method(performance, 'now', () => now)
+  try {
+    await projects.command(a, allow)
+    await projects.wait()
+  } finally {
+    clock.mock.restore()
+  }
+  service.recover()
+  const view = await service.command(a, allow)
+  assert.deepEqual(view.runs[0]?.result, { outcome: 'interrupted', durationMs: 5001, exit: -1 })
+  const backup = store.backup()
+  try {
+    assert.equal(backup.restore().version, 5)
+  } finally {
+    backup.dispose()
+  }
 })

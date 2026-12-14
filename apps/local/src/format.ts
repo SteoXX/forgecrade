@@ -273,8 +273,7 @@ export class FormatService {
       }
       const gate = this.read('gate', FormatGate)
       if (!choice && gate) view.status = 'invalidated'
-      const historical = choice?.action === 'approve'
-      if (historical) {
+      if (choice) {
         ensure(p.repo === this.repo && p.inode === String(statSync(directory(this.repo)).ino))
         if (original(this.repo, p.base, true).draftChanged) view.draftChanged = true
       } else ensure(isDeepStrictEqual(p, this.project()))

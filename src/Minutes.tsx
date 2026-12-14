@@ -40,11 +40,14 @@ export function Minutes({
   const gateFocus = useCallback((element: HTMLDivElement | null) => {
     if (!element) return
     return () => {
-      if (element.contains(document.activeElement)) label.current?.focus({ preventScroll: true })
+      if (!element.contains(document.activeElement)) return
+      label.current?.focus({ preventScroll: true })
+      label.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     }
   }, [])
   function submit(command: FormatCommand) {
-    label.current?.focus({ preventScroll: true })
+    if (command.action !== 'approve' && command.action !== 'reject')
+      label.current?.focus({ preventScroll: true })
     send(command)
   }
   return (

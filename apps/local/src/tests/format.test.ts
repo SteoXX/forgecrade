@@ -257,7 +257,7 @@ test('Slow Minutes runner keeps the Invoice lease alive and filters output', asy
 })
 
 test('Minutes rejection is final and the checkout remains dirty', async (t) => {
-  const { current, start, git } = await fixture(t)
+  const { current, start, git, repo, service } = await fixture(t)
   await current.command(start)
   await current.wait()
   const gate = current.view().gate
@@ -266,6 +266,12 @@ test('Minutes rejection is final and the checkout remains dirty', async (t) => {
   await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
   assert.equal(git('status', '--porcelain'), 'M format.mjs')
+  writeFileSync(join(repo, 'format.mjs'), '// later draft\n')
+  const historical = service().view()
+  assert.equal(historical.status, 'rejected')
+  assert.equal(historical.draftChanged, true)
+  assert.equal(historical.gate, undefined)
+  assert.equal(historical.evidence?.candidate, gate.candidate)
 })
 
 test('Minutes detects edits within scope after review', async (t) => {

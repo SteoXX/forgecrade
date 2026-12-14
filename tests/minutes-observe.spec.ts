@@ -67,7 +67,7 @@ test('Minutes · revisione sospesa conserva il diff e ritira i comandi', async (
     candidate,
     exit: 0,
     output: '# pass 1',
-    diff: 'format.test.mjs',
+    diff: Array.from({ length: 160 }, (_, i) => '+ format.test.mjs ' + i).join('\n'),
   }
   const reviewer = {
     ...implementation,
@@ -98,19 +98,46 @@ test('Minutes · revisione sospesa conserva il diff e ritira i comandi', async (
   await page.goto(base)
   await page.getByRole('link', { name: 'Beta locale' }).click()
   const panel = page.getByRole('region', { name: 'Minutes' })
-  await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeEnabled()
-  await panel.getByText('Diff del modulo e del test').press('Enter')
-  await panel.getByRole('button', { name: 'Approva consegna locale' }).focus()
+  const approve = panel.getByRole('button', { name: 'Approva consegna locale' })
+  const label = panel.getByRole('status')
+  const summary = panel.getByText('Diff del modulo e del test')
+  async function focusGate() {
+    await approve.focus()
+    await approve.evaluate((el) => el.scrollIntoView({ block: 'start', behavior: 'instant' }))
+    await expect(approve).toBeFocused()
+    await expect(approve).toBeInViewport()
+    await expect(label).not.toBeInViewport()
+  }
+  await expect(approve).toBeEnabled()
+  await summary.press('Enter')
+  await summary.evaluate((el) => el.scrollIntoView({ block: 'start', behavior: 'instant' }))
+  await expect(summary).toBeFocused()
+  await expect(label).not.toBeInViewport()
+  const position = await page.evaluate(() => window.scrollY)
+  gate.expiresAt = Date.now() - 1
+  await expect(approve).toBeDisabled()
+  await expect(summary).toBeFocused()
+  expect(await page.evaluate(() => window.scrollY)).toBe(position)
+  status = 'invalidated'
+  await expect(approve).toHaveCount(0)
+  await expect(summary).toBeFocused()
+  expect(await page.evaluate(() => window.scrollY)).toBe(position)
+  status = 'review'
+  gate.expiresAt = Date.now() + 60000
+  await expect(approve).toBeEnabled()
+  await focusGate()
   gate.expiresAt = Date.now() - 1
   await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeDisabled()
   await expect(panel.getByRole('status')).toContainText('Approvazione scaduta')
-  await expect(panel.getByRole('status')).toBeFocused()
+  await expect(label).toBeFocused()
+  await expect(label).toBeInViewport({ ratio: 1 })
   gate.expiresAt = Date.now() + 60000
   await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeEnabled()
-  await panel.getByRole('button', { name: 'Approva consegna locale' }).focus()
+  await focusGate()
   status = 'invalidated'
   await expect(panel.getByRole('status')).toContainText('Approvazione sospesa')
-  await expect(panel.getByRole('status')).toBeFocused()
+  await expect(label).toBeFocused()
+  await expect(label).toBeInViewport({ ratio: 1 })
   await expect(panel.getByRole('button')).toHaveCount(0)
   await expect(panel.locator('pre')).toHaveText(evidence.diff)
   await expect(panel.getByText(/SHA candidato/)).toContainText(candidate)
