@@ -19,6 +19,7 @@ import { FormatCommand, formatBrief, formatRef } from '@forgecrade/contracts'
 import { Planner } from '../plan.js'
 import { inventory, Store } from '@forgecrade/store'
 import { InvoiceRepository, env, gitOptions, type T3PlanPort } from '@forgecrade/runtime'
+import { instrument, fingerprint } from './reply-loss.js'
 import { FormatService } from '../format.js'
 import { runTests, withStableDeliveryRef } from '../format-git.js'
 
@@ -139,8 +140,51 @@ async function fixture(
   const project = (await current.command({ action: 'register' })).project
   assert.ok(project)
   const start = { action: 'start', ...project, ...formatBrief } as const
-  return { root, repo, git, calls, current, service, project, start }
+  return {
+    root,
+    repo,
+    git,
+    calls,
+    current,
+    service,
+    project,
+    start,
+    forgetHistory: () => sessions.clear(),
+  }
 }
+
+for (const missing of [false, true])
+  test(
+    'Minutes withholds a completed review before receipt, history missing: ' + missing,
+    async (t) => {
+      const { root, git, calls, current, service, project, start, forgetHistory } = await fixture(t)
+      instrument(t.mock, root, true)
+      await current.command(start)
+      await current.wait()
+      const prefix = join(root, 't3-receipts', project.run + '-inspect')
+      assert.equal(current.view().status, 'paused')
+      assert.ok(existsSync(prefix + '.intent') && existsSync(join(root, 'held')))
+      assert.ok(!existsSync(prefix + '.receipt'))
+      t.mock.restoreAll()
+      instrument(t.mock, root, false)
+      const restarted = service()
+      if (missing) forgetHistory()
+      await restarted.command({ action: 'reconcile', ...project })
+      await restarted.wait()
+      assert.deepEqual(calls, ['minutes', 'inspect'])
+      assert.ok(!existsSync(join(root, 'blocked')))
+      assert.equal(git('for-each-ref', formatRef), '')
+      if (missing) {
+        assert.equal(restarted.view().status, 'paused')
+        assert.ok(!restarted.view().gate && !existsSync(prefix + '.receipt'))
+      } else {
+        assert.equal(restarted.view().status, 'review')
+        const digest = fingerprint(JSON.parse(readFileSync(prefix + '.receipt', 'utf8')))
+        for (const file of ['held', 'observed'])
+          assert.equal(readFileSync(join(root, file), 'utf8'), digest)
+      }
+    },
+  )
 
 test('Minutes peer recovers a missing receipt without repeating a turn or commit', async (t) => {
   const { root, git, calls, current, service, project, start, repo } = await fixture(t)

@@ -1,6 +1,14 @@
 # Forgecrade · Stato delle milestone
 
-## M11 · Candidato locale in verifica
+## M13–M16 · Preparazione alla produzione
+
+La [roadmap e la procedura M13](PRODUCTION.md) distinguono affidabilità, prove su scala, controlli operativi e backlog nativo. Il rilascio rimane un candidato locale Linux x64.
+
+## M11b e M12 · Integrate
+
+[QA e diagnostica](M11b.md) e [preflight del motore Linux](M12.md) integrati. La qualifica desktop di Windows e macOS rimane aperta.
+
+## M11 · Benchmark iniziale
 
 La [qualificazione Linux](M11.md) copre installazione offline, prerequisiti, Dashboard e confronto limitato con un turno Codex. Tre casi completi con peer, uno su tre con esecuzione reale. Due sospensioni richiedono diagnosi. macOS non qualificato.
 

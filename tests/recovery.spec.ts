@@ -82,7 +82,16 @@ test('Recupero · limiti, annullamento, arresto improvviso e copie separate', as
     ] as const) {
       await ask(text, criterion)
       await expect(detail).toContainText(result)
+      const expected = result === 'Quota esaurita' ? 2 : 1
+      expect(starts()).toBe(expected)
+      await stop()
+      await start()
+      await open()
+      await expect(detail).toContainText(result)
+      await expect(button('Suggerisci con peer locale')).toHaveCount(0)
       await expect(button('Avvia piano locale')).toHaveCount(0)
+      expect(starts()).toBe(expected)
+      expect(sample.snapshot()).toEqual(before)
       await button('Nuova richiesta').press('Enter')
     }
     await ask('Togli gli spazi esterni.', '" blu " → "blu"')
