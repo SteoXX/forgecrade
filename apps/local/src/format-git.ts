@@ -262,23 +262,37 @@ function object(repo: string, kind: 'commit' | 'tree' | 'blob', id: string) {
   return bytes
 }
 
-export function confirm(repo: string, run: string, commit: string, base: string) {
-  const message = 'Minutes ' + run
-  ensure(
-    git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', formatRef]) ===
-      formatRef + ' ' + commit &&
-      git(repo, ['reflog', 'show', '--format=%gs', formatRef]) === message,
-  )
+export function withStableDeliveryRef(
+  repo: string,
+  run: string,
+  commit: string,
+  readObjects: () => void,
+) {
+  const checkRef = () =>
+    ensure(
+      git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', formatRef]) ===
+        formatRef + ' ' + commit &&
+        git(repo, ['reflog', 'show', '--format=%H %gs', formatRef]) === commit + ' Minutes ' + run,
+    )
 
-  const header = object(repo, 'commit', commit).toString('utf8').split('\n')
-  ensure(header[1] === 'parent ' + base && header[2]?.startsWith('author ') === true)
-  const tree = sha.parse(/^tree ([0-9a-f]{40})$/.exec(header[0] ?? '')?.[1])
-  object(repo, 'tree', tree)
-  const entries = git(repo, ['ls-tree', tree]).split('\n')
-  ensure(entries.length === files.length)
-  for (const [index, name] of files.entries()) {
-    const match = /^100644 blob ([0-9a-f]{40})\t(.+)$/.exec(entries[index] ?? '')
-    ensure(match?.[2] === name)
-    object(repo, 'blob', sha.parse(match?.[1]))
-  }
+  checkRef()
+  readObjects()
+  // The ref or its attribution could have changed while we read the objects.
+  checkRef()
+}
+
+export function confirm(repo: string, run: string, commit: string, base: string) {
+  withStableDeliveryRef(repo, run, commit, () => {
+    const header = object(repo, 'commit', commit).toString('utf8').split('\n')
+    ensure(header[1] === 'parent ' + base && header[2]?.startsWith('author ') === true)
+    const tree = sha.parse(/^tree ([0-9a-f]{40})$/.exec(header[0] ?? '')?.[1])
+    object(repo, 'tree', tree)
+    const entries = git(repo, ['ls-tree', tree]).split('\n')
+    ensure(entries.length === files.length)
+    for (const [index, name] of files.entries()) {
+      const match = /^100644 blob ([0-9a-f]{40})\t(.+)$/.exec(entries[index] ?? '')
+      ensure(match?.[2] === name)
+      object(repo, 'blob', sha.parse(match?.[1]))
+    }
+  })
 }

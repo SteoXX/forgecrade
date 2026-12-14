@@ -31,6 +31,7 @@ const scenarios = [
   'replace',
   'postindex',
   'duplicate',
+  'claimed',
 ] as const
 
 for (const [index, scenario] of scenarios.entries()) {
@@ -117,7 +118,7 @@ for (const [index, scenario] of scenarios.entries()) {
           .trim()
           .split('\n')
           .sort()
-      if (scenario === 'unknown' || scenario === 'duplicate') {
+      if (scenario === 'unknown' || scenario === 'duplicate' || scenario === 'claimed') {
         await expect(page.getByRole('button', { name: 'Riconcilia piano' })).toBeVisible()
         await page.getByRole('button', { name: 'Riconcilia piano' }).click()
         await expect(

@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { setTimeout } from 'node:timers/promises'
 import { z } from 'zod'
-import { CandidateReview, PlanTurn, type Job } from '@forgecrade/contracts'
+import { CandidateReview, PlanTurn, parseMinutesVerdict, type Job } from '@forgecrade/contracts'
 import { same, type Plan } from '@forgecrade/domain'
 import { withFixtureLock } from './fixture-lock.js'
 import { InvoiceRepository, agentBranch } from './invoice.js'
@@ -28,18 +28,18 @@ const row = z.object({
   latestRunId: PlanTurn.shape.runId.nullable(),
 })
 // A title is only a selector. Reject ambiguous identities even under unrelated titles.
-const threadList = z.array(row).refine((rows) => {
+const threadList = z.array(row).transform((rows) => {
   const threads = new Set<string>()
-  const runs = new Set<string>()
+  const owners = new Map<string, string>()
   for (const item of rows) {
-    if (threads.has(item.threadId)) return false
+    ensure(!threads.has(item.threadId))
     threads.add(item.threadId)
     if (item.latestRunId !== null) {
-      if (runs.has(item.latestRunId)) return false
-      runs.add(item.latestRunId)
+      ensure(!owners.has(item.latestRunId))
+      owners.set(item.latestRunId, item.threadId)
     }
   }
-  return true
+  return { rows, owners }
 })
 const detail = z.object({
   thread: row.extend({
@@ -253,16 +253,15 @@ export class T3Turns {
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(submit ? 150_000 : 15_000)])
     while (!deadline.aborted) {
-      const matches = threadList
-        .parse(
-          JSON.parse(
-            await this.port.cli(
-              ['thread', 'list', '--project', join(this.root, 'repo'), '--json'],
-              deadline,
-            ),
+      const { rows, owners } = threadList.parse(
+        JSON.parse(
+          await this.port.cli(
+            ['thread', 'list', '--project', join(this.root, 'repo'), '--json'],
+            deadline,
           ),
-        )
-        .filter((item) => item.title === title)
+        ),
+      )
+      const matches = rows.filter((item) => item.title === title)
       if (!submit && !matches.length) throw new Error('Unconfirmed T3 dispatch')
       ensure(matches.length <= 1)
       const found = matches[0]
@@ -285,10 +284,18 @@ export class T3Turns {
             thread.pendingRequestCount === 0 &&
             error === null,
         )
+        // List and detail may straddle the start of a turn. A newly visible run
+        // must not already belong to a different thread in this same snapshot.
+        if (thread.latestRunId !== null) {
+          const owner = owners.get(thread.latestRunId)
+          ensure(
+            (owner === undefined || owner === found.threadId) &&
+              (found.latestRunId === null || found.latestRunId === thread.latestRunId),
+          )
+        }
         if (thread.status === 'completed') {
           ensure(thread.runCount === 1 && thread.branch === branch)
           const runId = PlanTurn.shape.runId.parse(thread.latestRunId)
-          if (found.latestRunId !== null) ensure(found.latestRunId === runId)
           const worktreePath = z.string().parse(thread.worktreePath)
           const worktree = PlanTurn.shape.worktree.parse(basename(worktreePath))
           ensure(worktreePath === join(this.port.worktrees, worktree))
@@ -312,6 +319,8 @@ export class T3Turns {
               completedAt,
             },
           })
+          // Never persist arbitrary reviewer prose as a Minutes receipt.
+          if (binding.key.endsWith('-inspect')) parseMinutesVerdict(result.output, binding.sha)
           withFixtureLock(
             this.root,
             () => {
@@ -438,7 +447,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
             await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], signal),
           ),
         )
-        .filter((r) => r.title === title)
+        .rows.filter((r) => r.title === title)
       const found = rows[0]
       if (rows.length !== 1 || !found || !found.latestRunId) return false
       const { thread } = detail.parse(

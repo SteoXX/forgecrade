@@ -9,6 +9,17 @@ export const formatBrief = {
 } as const
 export const formatRef = 'refs/forgecrade/private/minutes'
 const sha = PlanTurn.shape.inputSha
+export const MinutesReason = z.enum(['LOGIC', 'TESTS', 'SCOPE', 'UNREADABLE', 'OTHER'])
+export function parseMinutesVerdict(output: string, candidate: string) {
+  const expected = sha.parse(candidate)
+  if (output === 'APPROVE ' + expected) return { pass: true } as const
+  // Historical vetoes without a code remain vetoes.
+  if (output === 'REJECT ' + expected) return { pass: false } as const
+  const [, , reason] = z
+    .tuple([z.literal('REJECT'), z.literal(expected), MinutesReason])
+    .parse(output.split(' '))
+  return { pass: false, reason } as const
+}
 export const FormatProject = z.strictObject({ run: z.uuid(), base: sha })
 export const FormatStart = FormatProject.extend({
   action: z.literal('start'),
@@ -46,12 +57,14 @@ export const FormatView = z.strictObject({
     'failed',
     'review',
     'expired',
+    'invalidated',
     'rejected',
     'delivered',
   ]),
   project: FormatProject.optional(),
   evidence: FormatEvidence.optional(),
   reviewer: PlanTurn.optional(),
+  reason: MinutesReason.optional(),
   gate: FormatGate.optional(),
 })
 export type FormatView = z.infer<typeof FormatView>

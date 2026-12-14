@@ -2,6 +2,13 @@ import { useRef } from 'react'
 import { formatBrief, type FormatCommand, type FormatView } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
+const reasons = {
+  LOGIC: 'Risultato non conforme',
+  TESTS: 'Test di regressione insufficienti',
+  SCOPE: 'Modifiche fuori ambito',
+  UNREADABLE: 'File non leggibili',
+  OTHER: 'Altro problema bloccante',
+}
 const labels = {
   empty: 'Da registrare',
   registered: 'Pronto',
@@ -11,6 +18,7 @@ const labels = {
   failed: 'Verifica non superata',
   review: 'In attesa di approvazione',
   expired: 'Approvazione scaduta',
+  invalidated: 'Revisione da verificare · Approvazione sospesa',
   rejected: 'Consegna rifiutata',
   delivered: 'Consegnato nella ref locale',
 }
@@ -97,7 +105,12 @@ export function Minutes({
           Review indipendente in sola lettura · <code>{reviewer.inputSha}</code>
         </p>
       )}
-      {gate && (
+      {view.reason && (
+        <p>
+          Veto del reviewer · {reasons[view.reason]} ({view.reason})
+        </p>
+      )}
+      {status === 'review' && gate && (
         <>
           <p>
             Solo creazione locale di <code>{gate.destination}</code> · Scade alle{' '}

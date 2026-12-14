@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
+  existsSync,
   renameSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +18,7 @@ import { Planner } from '../plan.js'
 import { Store } from '@forgecrade/store'
 import { InvoiceRepository, env, gitOptions, type T3PlanPort } from '@forgecrade/runtime'
 import { FormatService } from '../format.js'
-import { runTests } from '../format-git.js'
+import { runTests, withStableDeliveryRef } from '../format-git.js'
 
 const source = `export function formatMinutes(m) {
   return [Math.floor(m/60),m%60].map(n=>String(n).padStart(2,'0')).join(':')
@@ -30,7 +31,15 @@ test('minutes',()=>assert.equal(formatMinutes(65),'01:05'))
 `
 async function fixture(
   t: TestContext,
-  fault?: 'uncertain' | 'duplicate' | 'duplicate-run',
+  fault?:
+    | 'uncertain'
+    | 'duplicate'
+    | 'duplicate-run'
+    | 'owned'
+    | 'new-run'
+    | 'veto'
+    | 'legacy'
+    | 'unstructured',
   runner: typeof runTests = async () => ({ exit: 0, output: 'synthetic', accepted: true }),
   testSource = spec,
 ) {
@@ -72,11 +81,30 @@ async function fixture(
         }
         if (fault === 'uncertain' && title) throw new Error('Peer unavailable')
         const row = { title, threadId: role, projectId: 'test', latestRunId: role }
+        if (args[1] === 'list' && title && (fault === 'owned' || fault === 'new-run')) {
+          return JSON.stringify([
+            { ...row, latestRunId: null },
+            {
+              ...row,
+              title: 'Other',
+              threadId: 'other',
+              latestRunId: fault === 'owned' ? role : 'previous',
+            },
+          ])
+        }
         if (args[1] === 'list' && title && fault === 'duplicate-run')
           return JSON.stringify([row, { ...row, threadId: 'other', title: 'Unrelated' }])
         if (args[1] === 'list' && title && fault === 'duplicate')
           return JSON.stringify([row, { ...row, title: 'Other thread', latestRunId: null }])
         if (args[1] === 'list') return JSON.stringify(title ? [row] : [])
+        const verdict =
+          fault === 'veto'
+            ? 'REJECT ' + sha + ' TESTS'
+            : fault === 'legacy'
+              ? 'REJECT ' + sha
+              : fault === 'unstructured'
+                ? 'REJECT ' + sha + ' free text'
+                : 'APPROVE ' + sha
         return JSON.stringify({
           thread: {
             ...row,
@@ -92,7 +120,7 @@ async function fixture(
             {
               role: 'assistant',
               runId: role,
-              text: role === 'minutes' ? 'DONE' : 'APPROVE ' + sha,
+              text: role === 'minutes' ? 'DONE' : verdict,
             },
           ],
           error: null,
@@ -246,7 +274,13 @@ test('Minutes detects edits within scope after review', async (t) => {
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
+  const before = current.view()
   writeFileSync(join(root, 'minutes', 'trees', 'minutes', 'format.mjs'), source + '// updated\n')
+  const after = current.view()
+  assert.equal(after.status, 'invalidated')
+  assert.equal(after.gate, undefined)
+  assert.deepEqual(after.evidence, before.evidence)
+  assert.deepEqual(after.reviewer, before.reviewer)
   await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
 })
@@ -336,4 +370,74 @@ test('Minutes needs readable commit, tree and both blobs at the delivered SHA', 
     assert.equal(service().view().status, 'delivered')
     assert.equal(git('reflog', 'show', formatRef), reflog)
   }
+})
+
+test('Minutes pauses when detail claims another thread’s run and never resends', async (t) => {
+  const { root, project, current, start, service, calls } = await fixture(t, 'owned')
+  await current.command(start)
+  await current.wait()
+  assert.equal(current.view().status, 'paused')
+  const restarted = service()
+  await restarted.command({ ...project, action: 'reconcile' })
+  await restarted.wait()
+  assert.equal(restarted.view().status, 'paused')
+  assert.equal(existsSync(join(root, 't3-receipts', project.run + '-minutes.receipt')), false)
+  assert.deepEqual(calls, ['minutes'])
+})
+
+test('Minutes accepts an unclaimed run first seen in the detail', async (t) => {
+  const { current, start, calls } = await fixture(t, 'new-run')
+  await current.command(start)
+  await current.wait()
+  assert.equal(current.view().status, 'review')
+  assert.deepEqual(calls, ['minutes', 'inspect'])
+})
+
+for (const fault of ['veto', 'legacy'] as const)
+  test('Minutes retains final ' + fault + ' rejection across restart', async (t) => {
+    const { current, start, service, calls, project, git } = await fixture(t, fault)
+    await current.command(start)
+    await current.wait()
+    const restart = service()
+    const observed = restart.view()
+    assert.equal(observed.status, 'failed')
+    assert.equal(observed.reason, fault === 'veto' ? 'TESTS' : undefined)
+    assert.equal(observed.reviewer?.inputSha, observed.evidence?.candidate)
+    assert.equal(observed.gate, undefined)
+    await assert.rejects(restart.command({ ...project, action: 'reconcile' }))
+    assert.deepEqual(calls, ['minutes', 'inspect'])
+    assert.equal(git('for-each-ref', formatRef), '')
+  })
+
+test('Minutes never stores arbitrary review text as a receipt', async (t) => {
+  const { current, start, root, project } = await fixture(t, 'unstructured')
+  await current.command(start)
+  await current.wait()
+  assert.equal(current.view().status, 'paused')
+  assert.equal(existsSync(join(root, 't3-receipts', project.run + '-inspect.receipt')), false)
+})
+
+test('Minutes rechecks the publication and its attribution after reading objects', async (t) => {
+  const { current, start, repo, project } = await fixture(t)
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  assert.equal((await current.command({ ...gate, action: 'approve' })).status, 'delivered')
+  for (const relative of [formatRef, 'logs/' + formatRef]) {
+    const path = join(repo, '.git', relative)
+    let read = false
+    try {
+      assert.throws(() =>
+        withStableDeliveryRef(repo, project.run, gate.candidate, () => {
+          renameSync(path, path + '.saved')
+          read = true
+        }),
+      )
+      assert.equal(read, true)
+    } finally {
+      if (read) renameSync(path + '.saved', path)
+    }
+  }
+  assert.equal(current.view().status, 'delivered')
 })
