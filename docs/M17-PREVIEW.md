@@ -85,7 +85,7 @@ node "$CLI" plan-preview-confirm "$STATE" "$PROJECTS" "$RUN" 1 "$DIGEST"
 node "$CLI" plan-run "$STATE" "$PROJECTS" "$RUN" 1 "$DIGEST" "$STAGE/tape.json"
 ```
 
-Verifica la preview e il file del peer prima di invocare `plan-run`. L'invocazione autorizza una singola esecuzione sul digest passato e fissa anche l'impronta della risposta del peer. Una richiesta identica rilegge l'esecuzione esistente. Dopo 15 minuti dalla presa visione l'autorizzazione scade, con un tetto di 12 minuti per l'esecuzione. Il journal conta gli intenti di pianificazione già registrati e riserva il margine per la review. L'esecuzione C usa al massimo tre autori complessivi, due contemporanei e zero correzioni automatiche.
+Verifica la preview e il file del peer prima di invocare `plan-run`. L'invocazione autorizza una singola esecuzione sul digest passato e fissa anche l'impronta della risposta del peer. Una richiesta identica rilegge l'esecuzione esistente. Dopo 15 minuti dalla presa visione l'autorizzazione scade, con un tetto di 12 minuti per l'esecuzione. Il journal consuma il budget per run alla prenotazione, prima di ogni invio al planner o a un autore. Il limite attraversa revisioni e riavvii, comprende gli intenti privi di ricevuta e riserva un tentativo per la review quando l'esecuzione è autorizzata. L'esecuzione C usa al massimo tre autori complessivi, due contemporanei e zero correzioni automatiche.
 
 La proiezione Coda del brief e del manifest applicativi viene ricostruita dai dati del banco. `source` lega il brief e la suite originali di Coda. Il record applicativo conserva i digest dei byte canonici delle proiezioni, la stessa identità di caso, base e ambiente. Le ricevute CheckV1 mantengono il digest dello specifico controllo sul candidato. Per le suite visibili comprende i test effettivamente letti da quello SHA. Le firme di Q1 sono nel brief fissato prima della proposta. Il peer a file fornisce sostituzioni di file già autorizzati con assert sui digest di letture e preimmagini. Gli SHA dei genitori rimangono nel contesto e nella traccia di ogni tentativo.
 
@@ -99,9 +99,11 @@ Da un secondo terminale, con le stesse variabili e la stessa directory di lavoro
 node "$CLI" plan-run-status "$STATE" "$RUN" 1
 node "$CLI" plan-run-stop "$STATE" "$RUN" 1
 node "$CLI" plan-run-status "$STATE" "$RUN" 1
-node "$CLI" plan-run-reconcile "$STATE" "$RUN" 1
+node "$CLI" plan-run-reconcile "$STATE" "$RUN" 1 "$PROJECTS"
 ```
 
-`plan-run-stop` registra uno stop durevole. `stopping` indica che l'owner sta ancora terminando. `stopped` indica che i processi attesi sono usciti. Il lock QA copre le sole attività pesanti, una alla volta per root condivisa. La ref e il piano vengono ricontrollati dopo ogni attesa del lock. Se l'owner manca e la traccia è incompleta, `plan-run-reconcile` registra `paused` con `unknown_result`. Conserva journal, worktree e ref private per osservazione. L'assenza di una ricevuta lascia il tentativo incerto anche quando un commit è visibile. Ulteriori richieste sul medesimo run non riutilizzano quell'autorizzazione.
+`plan-run-stop` registra uno stop durevole. `stopping` indica che l'owner sta ancora terminando. `stopped` indica che i processi attesi sono usciti. Git usa processi cancellabili anche durante la creazione del repository privato. Il lock QA copre le sole attività pesanti, una alla volta per host e operatore, anche con root e journal diversi. Bubblewrap conserva il lock fino all'uscita del sandbox. La ref e il piano vengono ricontrollati dopo ogni attesa del lock. La transazione finale verifica proprietario, piano, revisione, scadenza e stop.
+
+Se l'owner manca dopo la registrazione di un esito QA positivo, `plan-run-reconcile` usa `PROJECTS` per ricontrollare la ref, gli oggetti e i digest delle ricevute già registrate. Può confermare lo SHA entro l'autorizzazione originale. Con traccia incompleta o prove discordanti registra `paused` con `unknown_result` e conserva journal, worktree e ref private per l'ispezione. L'assenza di una ricevuta lascia il tentativo incerto anche quando un commit è visibile o un altro tentativo è fallito con un esito noto. La ripresa rilegge gli effetti osservati e mantiene l'autorizzazione monouso.
 
 `plan-run`, `status` e `reconcile` restituiscono exit 2 per esecuzioni fallite o sospese. La versione 2 del journal della preview resta leggibile. L'estensione al primo `plan-run` registra gli eventi di esecuzione con sequenza per revisione. `plan-preview-events` continua a mostrare le sole ricevute della preview.

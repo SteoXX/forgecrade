@@ -7,44 +7,47 @@ const version = z.literal(1)
 const owner = z.uuid()
 const checkIds = z.array(PreviewId).max(64)
 
+const check = z.strictObject({
+  version,
+  caseId: PreviewId,
+  candidateSha: sha,
+  suiteDigest: PreviewDigest,
+  checkId: PreviewId,
+  exitCode: z.int().nullable(),
+  passed: z.int().nonnegative().nullable(),
+  total: z.int().nonnegative().nullable(),
+  durationMs: millis.nullable(),
+  reason: PreviewId,
+})
+const counted = { passed: z.int().nonnegative(), total: z.int().positive(), durationMs: millis }
 export const CheckV1 = z
-  .strictObject({
-    version,
-    caseId: PreviewId,
-    candidateSha: sha,
-    suiteDigest: PreviewDigest,
-    checkId: PreviewId,
-    status: z.enum(['pass', 'fail', 'timeout', 'error', 'skipped']),
-    exitCode: z.int().nullable(),
-    passed: z.int().nonnegative().nullable(),
-    total: z.int().nonnegative().nullable(),
-    durationMs: millis.nullable(),
-    reason: PreviewId.nullable(),
-  })
-  .superRefine((check, context) => {
-    const { status, exitCode, reason, passed, total, durationMs } = check
-    if (
-      (passed !== null && (total === null || passed > total)) ||
-      (status === 'pass'
-        ? reason !== null ||
-          exitCode !== 0 ||
-          passed === null ||
-          passed !== total ||
-          passed === 0 ||
-          durationMs === null
-        : reason === null) ||
-      (status === 'fail' &&
-        (exitCode !== 1 ||
-          passed === null ||
-          total === null ||
-          passed >= total ||
-          durationMs === null)) ||
-      (status === 'timeout' && exitCode !== null) ||
-      (status === 'skipped' &&
-        [exitCode, passed, total, durationMs].some((value) => value !== null))
-    )
-      context.addIssue({ code: 'custom', message: 'Inconsistent check evidence' })
-  })
+  .discriminatedUnion('status', [
+    check
+      .extend({
+        ...counted,
+        status: z.literal('pass'),
+        exitCode: z.literal(0),
+        reason: z.null(),
+      })
+      .refine(({ passed, total }) => passed === total),
+    check
+      .extend({
+        ...counted,
+        status: z.literal('fail'),
+        exitCode: z.literal(1),
+      })
+      .refine(({ passed, total }) => passed < total),
+    check.extend({ status: z.literal('timeout'), exitCode: z.null() }),
+    check.extend({ status: z.literal('error') }),
+    check.extend({
+      status: z.literal('skipped'),
+      exitCode: z.null(),
+      passed: z.null(),
+      total: z.null(),
+      durationMs: z.null(),
+    }),
+  ])
+  .refine(({ passed, total }) => passed === null || (total !== null && passed <= total))
 export type CheckV1 = z.infer<typeof CheckV1>
 
 export const AttemptV1 = PreviewKey.extend({
@@ -97,6 +100,7 @@ export const ExecutionReason = z.enum([
   'peer_mismatch',
   'check_failed',
   'unknown_result',
+  'budget',
 ])
 export type ExecutionReason = z.infer<typeof ExecutionReason>
 
@@ -149,7 +153,34 @@ export const ExecutionEvent = z.discriminatedUnion('kind', [
     attemptId: owner,
     passed: z.boolean(),
   }),
+  event.extend({
+    kind: z.literal('attempt_failure'),
+    attemptId: owner,
+    reason: ExecutionReason.exclude(['completed']),
+  }),
   event.extend({ kind: z.literal('stop') }),
   event.extend({ kind: z.literal('finish'), reason: ExecutionReason, candidate: sha.nullable() }),
 ])
 export type ExecutionEvent = z.infer<typeof ExecutionEvent>
+
+const [firstEvent, ...remainingEvents] = ExecutionEvent.options
+const sequence = z.int().positive()
+const SequencedExecutionEvent = z.discriminatedUnion('kind', [
+  firstEvent.extend({ sequence }),
+  ...remainingEvents.map((event) => event.extend({ sequence })),
+])
+export const ExecutionResultV1 = PreviewKey.extend({
+  version,
+  kind: z.literal('result'),
+  planDigest: PreviewDigest,
+  status: z.enum(['running', 'stopping', 'qa_passed', 'stopped', 'paused', 'failed']),
+  reason: ExecutionReason.nullable(),
+  candidateSha: sha.nullable(),
+  events: z.array(SequencedExecutionEvent).min(1).max(512),
+}).refine(
+  ({ status, reason, candidateSha, events }) =>
+    (status === 'qa_passed'
+      ? reason === 'completed' && candidateSha !== null
+      : candidateSha === null) && events.every(({ sequence }, index) => sequence === index + 1),
+)
+export type ExecutionResultV1 = z.infer<typeof ExecutionResultV1>

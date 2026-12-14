@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -15,10 +16,13 @@ import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { PlanV1, PreviewContextV1, ExecutionEvent } from '@forgecrade/contracts'
 import { previewDigest, previewJson } from '@forgecrade/domain'
-import { acquireDirectory, env } from '@forgecrade/runtime'
+import { env, tryAcquireHostQa } from '@forgecrade/runtime'
+import { PreviewJournal } from '@forgecrade/store'
+import { executeDag } from '../dag.js'
 import { DagCollision, DagGit } from '../dag-git.js'
+import { PreviewProjects } from '../preview.js'
 import { codaPlan, codaTape } from './coda/dag-fixture.js'
-import { codaDagAvailable, codaInputs } from './coda/dag-profile.js'
+import { codaDagAvailable, codaDagProfile, codaInputs } from './coda/dag-profile.js'
 import { baseSha, generate, git, type CaseId } from './coda/fixture.js'
 import { check, manifest } from './coda/oracle.js'
 
@@ -112,12 +116,15 @@ function setup(t: TestContext, caseId: CaseId, variant = 'normal') {
   const plan = codaPlan(context, caseId)
   if (variant === 'unordered') plan.nodes.at(-1)?.needs.pop()
   if (variant === 'active-stop') plan.limits.maxAuthors = 1
+  if (variant === 'small-budget') plan.limits.maxAttempts = 6
+  if (variant === 'mixed-reverse') plan.nodes.reverse()
   const tape = codaTape(repo, codaPlan(context, caseId), caseId)
   const first = tape.nodes[0]
   assert.ok(first)
   const suite = first.edits[1]
   assert.ok(suite)
-  if (variant === 'failure') suite.text += "\ntest('regression', () => assert.fail('synthetic'))\n"
+  if (variant === 'failure' || variant.startsWith('mixed'))
+    suite.text += "\ntest('regression', () => assert.fail('synthetic'))\n"
   if (variant === 'timeout' || variant === 'active-stop')
     suite.text += "\ntest('slow', () => new Promise(resolve => setTimeout(resolve, 8000)))\n"
   if (variant === 'outside') suite.path = 'unlisted.mjs'
@@ -174,6 +181,12 @@ function setup(t: TestContext, caseId: CaseId, variant = 'normal') {
     tape,
     tapePath,
     policy,
+    brief,
+    replyPath,
+    manifestPath,
+    briefPath,
+    digest,
+    key,
     unchanged: () => assert.deepEqual(inventory(), before),
   }
 }
@@ -390,7 +403,8 @@ test(
   async (t) => {
     const f = setup(t, 'q1')
     f.confirm()
-    const lock = acquireDirectory(f.projects)
+    const lock = tryAcquireHostQa()
+    assert.ok(lock !== null)
     const first = launch(f.run)
     try {
       await waitFor(f.status, (events) =>
@@ -427,7 +441,8 @@ test(
   async (t) => {
     const f = setup(t, 'q1')
     f.confirm()
-    const lock = acquireDirectory(f.projects)
+    const lock = tryAcquireHostQa()
+    assert.ok(lock !== null)
     const active = launch(f.run)
     try {
       await waitFor(f.status, (events) =>
@@ -450,36 +465,43 @@ test(
 test('one execution deadline covers time waiting for the shared QA lock', namespace, async (t) => {
   const f = setup(t, 'q1')
   f.confirm()
-  const marker = join(f.root, 'deadline')
-  const preload = join(f.root, 'deadline.mjs')
-  writeFileSync(
-    preload,
-    `
-    import { existsSync } from 'node:fs'
-    const now = Date.now
-    Date.now = () => now() + (existsSync(${JSON.stringify(marker)}) ? 721000 : 0)
-  `,
+  const lock = tryAcquireHostQa()
+  assert.ok(lock !== null)
+  const journal = new PreviewJournal(join(f.state, 'preview.sqlite'), 'execute')
+  const projects = new PreviewProjects(
+    f.projects,
+    new URL('../../../../', import.meta.url).pathname,
   )
-  const lock = acquireDirectory(f.projects)
-  const active = launch(f.run, preload)
+  let now = Date.now()
+  const active = executeDag(
+    journal,
+    projects,
+    f.state,
+    f.key,
+    f.digest,
+    f.tape,
+    codaDagProfile('q1'),
+    {
+      now: () => now,
+    },
+  )
   try {
     await waitFor(f.status, (events) =>
       events.some((event) => event.kind === 'commit' && event.paths.length > 0),
     )
-    writeFileSync(marker, '')
-    const done = await active.done
-    assert.equal(done.code, 2, done.stderr || done.stdout)
-    const expired = report(JSON.parse(done.stdout))
-    assert.equal('reason' in expired && expired.reason, 'deadline')
+    now += 721_000
+    const expired = await active
+    assert.equal(expired.reason, 'deadline')
     assert.ok(!expired.events.some(({ kind }) => kind === 'check_intent'))
     assert.ok(
       !expired.events.some((event) => event.kind === 'dispatch' && event.attempt.nodeId === 'wire'),
     )
     f.unchanged()
   } finally {
+    now += 721_000
+    await active.catch(() => {})
+    journal.close()
     closeSync(lock)
-    active.child.kill()
-    await active.done
   }
 })
 
@@ -599,3 +621,460 @@ test('a Git merge collision preserves both exact private commits', async (t) => 
     )
   f.unchanged()
 })
+
+function revision(f: ReturnType<typeof setup>, number: number) {
+  writeFileSync(f.briefPath, previewJson({ ...f.brief, revision: number }))
+  const output = sync(['plan-preview-context', f.projects, f.briefPath, f.manifestPath])
+  assert.ok(output && typeof output === 'object' && 'contextDigest' in output)
+  writeFileSync(
+    f.replyPath,
+    previewJson({
+      version: 1,
+      kind: 'question',
+      question: 'Quale scenario usare?',
+      contextDigest: output.contextDigest,
+    }),
+  )
+  return ['plan-preview', f.state, f.projects, f.briefPath, f.manifestPath, f.replyPath]
+}
+
+async function untilFile(path: string) {
+  const end = performance.now() + 10_000
+  while (!existsSync(path) && performance.now() < end) await delay(20)
+  assert.ok(existsSync(path), 'Expected the child to reach the barrier')
+}
+
+function preload(f: ReturnType<typeof setup>, code: string) {
+  const path = join(f.root, 'instrument.mjs')
+  writeFileSync(path, code)
+  return path
+}
+
+test('the tenth planner reservation after restart dispatches no peer', async (t) => {
+  const f = setup(t, 'q1')
+  for (let number = 2; number <= 9; number++) sync(revision(f, number))
+  const marker = join(f.root, 'tenth-dispatch')
+  const result = await launch(
+    revision(f, 10),
+    preload(
+      f,
+      `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const open = fs.openSync
+    fs.openSync = function (path, ...args) {
+      if (path === ${JSON.stringify(f.replyPath)})
+        fs.writeFileSync(${JSON.stringify(marker)}, '')
+      return open.call(this, path, ...args)
+    }
+    syncBuiltinESMExports()
+  `,
+    ),
+  ).done
+  assert.equal(result.code, 2, result.stderr || result.stdout)
+  refusal(JSON.parse(result.stdout), 'budget')
+  assert.equal(existsSync(marker), false)
+  const events = sync(['plan-preview-events', f.state, f.target[0] ?? '', '0'])
+  assert.ok(
+    events && typeof events === 'object' && 'receipts' in events && Array.isArray(events.receipts),
+  )
+  assert.equal(events.receipts.length, 18)
+})
+
+for (const mode of ['stopped', 'deadline'] as const) {
+  test(mode + ' during bootstrap prevents the next Git command', namespace, async (t) => {
+    const f = setup(t, 'q1')
+    f.confirm()
+    const hit = join(f.root, 'init')
+    const release = join(f.root, 'release')
+    const extra = join(f.root, 'extra')
+    const child = launch(
+      f.run,
+      preload(
+        f,
+        `
+      import cp from 'node:child_process'
+      import fs from 'node:fs'
+      import { syncBuiltinESMExports } from 'node:module'
+      const hit = ${JSON.stringify(hit)}
+      const release = ${JSON.stringify(release)}
+      const now = Date.now
+      if (${JSON.stringify(mode)} === 'deadline')
+        Date.now = () => now() + (fs.existsSync(release) ? 721000 : 0)
+      function relevant(file, args, options) {
+        return file === '/usr/bin/git' && options.cwd === ${JSON.stringify(f.work)}
+      }
+      function seen(args) {
+        if (args.includes('init')) fs.writeFileSync(hit, '')
+        else fs.writeFileSync(${JSON.stringify(extra)}, '')
+      }
+      const syncGit = cp.execFileSync
+      cp.execFileSync = function (file, args, options) {
+        if (relevant(file, args, options)) {
+          seen(args)
+          if (args.includes('init')) {
+            while (!fs.existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+          }
+        }
+        return syncGit.call(this, file, args, options)
+      }
+      const asyncGit = cp.execFile
+      cp.execFile = function (file, args, options, cb) {
+        if (!relevant(file, args, options)) return asyncGit.call(this, file, args, options, cb)
+        seen(args)
+        return asyncGit.call(this, file, args, options, (...result) => {
+          if (!args.includes('init')) return cb(...result)
+          const held = setInterval(() => {
+            if (fs.existsSync(release)) { clearInterval(held); cb(...result) }
+          }, 20)
+        })
+      }
+      syncBuiltinESMExports()
+    `,
+      ),
+    )
+    try {
+      await untilFile(hit)
+      if (mode === 'stopped') sync(['plan-run-stop', f.state, ...f.target])
+      writeFileSync(release, '')
+      const result = await child.done
+      assert.equal(result.code, mode === 'stopped' ? 0 : 2, result.stderr || result.stdout)
+      refusal(JSON.parse(result.stdout), mode)
+      assert.equal(existsSync(extra), false, 'Git ran after bootstrap was invalidated')
+      f.unchanged()
+    } finally {
+      writeFileSync(release, '')
+      child.child.kill()
+      await child.done
+    }
+  })
+}
+
+test(
+  'QA contends with a second execution under a different project and state root',
+  namespace,
+  async (t) => {
+    const first = setup(t, 'q1')
+    const second = setup(t, 'q2')
+    first.confirm()
+    second.confirm()
+    const entered = join(first.root, 'holding-qa')
+    const released = join(first.root, 'release-qa')
+    const lockProbe = join(second.root, 'lock-probe')
+    const a = launch(
+      first.run,
+      preload(
+        first,
+        `
+    import { DatabaseSync } from 'node:sqlite'
+    import fs from 'node:fs'
+    const prepare = DatabaseSync.prototype.prepare
+    DatabaseSync.prototype.prepare = function (sql) {
+      const stmt = prepare.call(this, sql)
+      if (sql.startsWith('INSERT INTO execution_events')) {
+        const run = stmt.run
+        stmt.run = function (...args) {
+          if (JSON.parse(args[3]).kind === 'check_intent' && !fs.existsSync(${JSON.stringify(entered)})) {
+            fs.writeFileSync(${JSON.stringify(entered)}, '')
+            while (!fs.existsSync(${JSON.stringify(released)}))
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+          }
+          return run.apply(this, args)
+        }
+      }
+      return stmt
+    }
+  `,
+      ),
+    )
+    await untilFile(entered)
+    const b = launch(
+      second.run,
+      preload(
+        second,
+        `
+    import cp from 'node:child_process'
+    import fs from 'node:fs'
+    import { DatabaseSync } from 'node:sqlite'
+    import { syncBuiltinESMExports } from 'node:module'
+    let workCommitted = false
+    const prepare = DatabaseSync.prototype.prepare
+    DatabaseSync.prototype.prepare = function (sql) {
+      const stmt = prepare.call(this, sql)
+      if (sql.startsWith('INSERT INTO execution_events')) {
+        const run = stmt.run
+        stmt.run = function (...args) {
+          const event = JSON.parse(args[3])
+          if (event.kind === 'commit' && event.paths.length) workCommitted = true
+          return run.apply(this, args)
+        }
+      }
+      return stmt
+    }
+    const original = cp.spawnSync
+    cp.spawnSync = function (file, ...args) {
+      const result = original.call(this, file, ...args)
+      if (file === 'flock' && workCommitted && !fs.existsSync(${JSON.stringify(lockProbe)}))
+        fs.writeFileSync(${JSON.stringify(lockProbe)}, String(result.status))
+      return result
+    }
+    syncBuiltinESMExports()
+  `,
+      ),
+    )
+    try {
+      await untilFile(lockProbe)
+      assert.equal(readFileSync(lockProbe, 'utf8'), '75')
+      assert.ok(!report(sync(second.status)).events.some(({ kind }) => kind === 'check_intent'))
+      writeFileSync(released, '')
+      for (const result of await Promise.all([a.done, b.done]))
+        assert.equal(result.code, 0, result.stderr || result.stdout)
+    } finally {
+      writeFileSync(released, '')
+      a.child.kill()
+      b.child.kill()
+      await Promise.all([a.done, b.done])
+    }
+  },
+)
+
+for (const variant of ['mixed-forward', 'mixed-reverse']) {
+  test(
+    variant + ' preserves uncertainty alongside a known assertion failure',
+    namespace,
+    async (t) => {
+      const f = setup(t, 'q1', variant)
+      f.confirm()
+      const child = launch(
+        f.run,
+        preload(
+          f,
+          `
+      import { DatabaseSync } from 'node:sqlite'
+      const prepare = DatabaseSync.prototype.prepare
+      DatabaseSync.prototype.prepare = function (sql) {
+        const stmt = prepare.call(this, sql)
+        if (sql.startsWith('INSERT INTO execution_events')) {
+          const run = stmt.run
+          stmt.run = function (...args) {
+            const event = JSON.parse(args[3])
+            if (event.kind === 'commit' && event.paths.includes('src/summary.mjs'))
+              throw new Error('injected receipt loss')
+            return run.apply(this, args)
+          }
+        }
+        return stmt
+      }
+    `,
+        ),
+      )
+      const result = await child.done
+      assert.equal(result.code, 2, result.stderr || result.stdout)
+      const observed = report(JSON.parse(result.stdout))
+      assert.ok(observed.events.some((event) => event.kind === 'settle' && !event.passed))
+      refusal(observed, 'unknown_result')
+      const interrupted = observed.events.filter((event) => event.kind === 'attempt_failure')
+      assert.deepEqual(interrupted.map(({ reason }) => reason).sort(), [
+        'check_failed',
+        'unknown_result',
+      ])
+      assert.deepEqual(sync(f.run, 2), observed)
+    },
+  )
+}
+
+function finishBarrier(f: ReturnType<typeof setup>, mode?: 'crash' | 'owner') {
+  const hit = join(f.root, 'before-finish')
+  const release = join(f.root, 'release-finish')
+  const expired = join(f.root, 'expired-finish')
+  const script = preload(
+    f,
+    `
+    import { DatabaseSync } from 'node:sqlite'
+    import { createHash } from 'node:crypto'
+    import fs from 'node:fs'
+    const now = Date.now
+    if (${mode !== 'owner'})
+      Date.now = () => now() + (fs.existsSync(${JSON.stringify(expired)}) ? 721000 : 0)
+    const prepare = DatabaseSync.prototype.prepare
+    const exec = DatabaseSync.prototype.exec
+    let aggregate
+    let settled = false
+    let waiting = true
+    DatabaseSync.prototype.prepare = function (sql) {
+      const stmt = prepare.call(this, sql)
+      if (${mode === 'owner'} && !waiting && sql.startsWith('SELECT sequence,body,hash FROM execution_events')) {
+        const all = stmt.all
+        stmt.all = function (...args) {
+          const [grant, ...events] = all.apply(this, args)
+          const body = JSON.parse(grant.body)
+          body.owner = '00000000-0000-4000-8000-000000000022'
+          grant.body = JSON.stringify(body)
+          grant.hash = createHash('sha256').update(grant.body).digest('hex')
+          return [grant, ...events]
+        }
+      }
+      if (sql.startsWith('INSERT INTO execution_events')) {
+        const run = stmt.run
+        stmt.run = function (...args) {
+          const event = JSON.parse(args[3])
+          const result = run.apply(this, args)
+          if (event.kind === 'reserve' && event.role === 'aggregate') aggregate = event.attemptId
+          if (event.kind === 'settle' && event.attemptId === aggregate && event.passed) settled = true
+          return result
+        }
+      }
+      return stmt
+    }
+    DatabaseSync.prototype.exec = function (sql) {
+      if (settled && waiting && sql === 'BEGIN IMMEDIATE') {
+        waiting = false
+        fs.writeFileSync(${JSON.stringify(hit)}, '')
+        if (${mode === 'crash'}) process.kill(process.pid, 'SIGKILL')
+        while (!fs.existsSync(${JSON.stringify(release)}))
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
+      return exec.call(this, sql)
+    }
+  `,
+  )
+  return { hit, release, expired, script }
+}
+
+for (const mode of ['revision_conflict', 'deadline', 'stopped'] as const) {
+  test('finish verifies ' + mode + ' inside the write transaction', namespace, async (t) => {
+    const f = setup(t, 'q1')
+    f.confirm()
+    const barrier = finishBarrier(f)
+    const run = launch(f.run, barrier.script)
+    try {
+      await untilFile(barrier.hit)
+      if (mode === 'revision_conflict') sync(revision(f, 2))
+      if (mode === 'deadline') writeFileSync(barrier.expired, '')
+      if (mode === 'stopped') sync(['plan-run-stop', f.state, ...f.target])
+      writeFileSync(barrier.release, '')
+      const done = await run.done
+      assert.equal(done.code, mode === 'stopped' ? 0 : 2, done.stderr || done.stdout)
+      const value = report(JSON.parse(done.stdout))
+      refusal(value, mode)
+      assert.equal('candidateSha' in value && value.candidateSha, null)
+      assert.ok(
+        value.events.some((event) => 'passed' in event && event.kind === 'settle' && event.passed),
+      )
+      assert.deepEqual(sync(f.run, mode === 'stopped' ? 0 : 2), value)
+    } finally {
+      writeFileSync(barrier.release, '')
+      run.child.kill()
+      await run.done
+    }
+  })
+}
+
+for (const discordant of [false, true]) {
+  test('recovery after durable QA settle, divergent ref = ' + discordant, namespace, async (t) => {
+    const f = setup(t, 'q1')
+    f.confirm()
+    const barrier = finishBarrier(f, 'crash')
+    const result = await launch(f.run, barrier.script).done
+    assert.equal(result.signal, 'SIGKILL', result.stderr || result.stdout)
+    const observed = report(sync(f.status))
+    const qa = observed.events.find(
+      (event) => event.kind === 'reserve' && event.role === 'aggregate',
+    )
+    assert.ok(qa?.kind === 'reserve')
+    const commit = observed.events.find(
+      (event) => event.kind === 'commit' && event.attemptId === qa.attemptId,
+    )
+    assert.ok(commit?.kind === 'commit')
+    if (discordant)
+      git(f.work, 'update-ref', 'refs/forgecrade/attempts/' + qa.attemptId, baseSha, commit.sha)
+    const recovered = report(
+      sync(['plan-run-reconcile', f.state, ...f.target, f.projects], discordant ? 2 : 0),
+    )
+    assert.equal(recovered.status, discordant ? 'paused' : 'qa_passed')
+    refusal(recovered, discordant ? 'unknown_result' : 'completed')
+    assert.deepEqual(recovered.events.slice(0, -1), observed.events)
+    assert.deepEqual(sync(f.run, discordant ? 2 : 0), recovered)
+    f.unchanged()
+  })
+}
+
+test('the run budget carries author reservations into later planner revisions', namespace, (t) => {
+  const f = setup(t, 'q1', 'small-budget')
+  f.confirm()
+  const done = report(sync(f.run))
+  assert.equal(done.status, 'qa_passed')
+  assert.equal(
+    done.events.filter((event) => event.kind === 'reserve' && event.role === 'author').length,
+    3,
+  )
+  sync(revision(f, 2))
+  refusal(sync(revision(f, 3), 2), 'budget')
+  assert.deepEqual(sync(f.run), done)
+})
+
+test('stop reaps the active bootstrap process before settling', namespace, async (t) => {
+  const f = setup(t, 'q1')
+  f.confirm()
+  const marker = join(f.root, 'active-bootstrap')
+  const child = launch(
+    f.run,
+    preload(
+      f,
+      `
+    import cp from 'node:child_process'
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const command = cp.execFile
+    cp.execFile = function (file, args, options, cb) {
+      if (file !== '/usr/bin/git' || options.cwd !== ${JSON.stringify(f.work)} || !args.includes('init'))
+        return command.call(this, file, args, options, cb)
+      const held = command.call(this, '/usr/bin/sleep', ['20'], options, cb)
+      fs.writeFileSync(${JSON.stringify(marker)}, String(held.pid))
+      return held
+    }
+    syncBuiltinESMExports()
+  `,
+    ),
+  )
+  try {
+    await untilFile(marker)
+    const pid = Number(readFileSync(marker, 'utf8'))
+    assert.ok(pid > 0)
+    sync(['plan-run-stop', f.state, ...f.target])
+    const result = await child.done
+    assert.equal(result.code, 0, result.stderr || result.stdout)
+    refusal(JSON.parse(result.stdout), 'stopped')
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  } finally {
+    child.child.kill()
+    await child.done
+  }
+})
+
+test(
+  'finish refuses a lost owner without consuming or replaying the settled candidate',
+  namespace,
+  async (t) => {
+    const f = setup(t, 'q1')
+    f.confirm()
+    const barrier = finishBarrier(f, 'owner')
+    const run = launch(f.run, barrier.script)
+    try {
+      await untilFile(barrier.hit)
+      writeFileSync(barrier.release, '')
+      const done = await run.done
+      assert.equal(done.code, 2, done.stderr || done.stdout)
+      refusal(JSON.parse(done.stdout), 'execution_busy')
+      const previous = report(sync(f.status))
+      assert.ok(!previous.events.some(({ kind }) => kind === 'finish'))
+      const recovered = report(sync(['plan-run-reconcile', f.state, ...f.target, f.projects]))
+      assert.equal(recovered.status, 'qa_passed')
+      assert.deepEqual(recovered.events.slice(0, -1), previous.events)
+    } finally {
+      writeFileSync(barrier.release, '')
+      run.child.kill()
+      await run.done
+    }
+  },
+)

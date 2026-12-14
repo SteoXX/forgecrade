@@ -3,7 +3,8 @@ import { PreviewBriefV1, PreviewManifestV1, type PreviewKey } from '@forgecrade/
 import { PreviewError, previewDigest, previewJson } from '@forgecrade/domain'
 import { env } from '@forgecrade/runtime'
 import type { DagProfile } from '../../dag.js'
-import { generate, visible, type CaseId } from './fixture.js'
+import { dagGitCommand } from '../../work-git.js'
+import { readCommit, seedCoda, visible, type CaseId } from './fixture.js'
 import { check, expectedSuiteDigest, manifest } from './oracle.js'
 
 const checkTimeoutMs = 15_000
@@ -114,10 +115,33 @@ export function codaDagProfile(caseId: string): DagProfile {
         throw new PreviewError('plan_binding')
       if (!codaDagAvailable()) throw new PreviewError('execution_unavailable')
     },
-    seed: generate,
+    seed(repo, signal, guard) {
+      return seedCoda(
+        repo,
+        async (args) =>
+          (
+            await dagGitCommand(
+              repo,
+              [
+                '-c',
+                'user.name=Coda',
+                '-c',
+                'user.email=coda@example.invalid',
+                '-c',
+                'commit.gpgSign=false',
+                ...args,
+              ],
+              signal,
+            )
+          )
+            .toString()
+            .trimEnd(),
+        guard,
+      )
+    },
     aggregateChecks: ['unit', 'cli', 'legacy'],
     timeout: () => checkTimeoutMs,
-    async check(git, sha, id, signal, guard) {
+    async check(git, sha, id, signal, guard, lockFd) {
       if (id !== 'unit' && id !== 'cli' && id !== 'legacy') throw new PreviewError('check_scope')
       const files = id === 'legacy' ? [] : visible[id].slice(1)
       const hashes = new Map(
@@ -126,13 +150,31 @@ export function codaDagProfile(caseId: string): DagProfile {
         ),
       )
       await guard()
-      const { receipt } = await check(git.repo, sha, caseId, id, signal, guard)
+      const { receipt } = await check(git.repo, sha, caseId, id, signal, guard, lockFd)
       if (
         (receipt.status === 'pass' || receipt.status === 'fail') &&
         receipt.suiteDigest !== expectedSuiteDigest(caseId, id, (path) => hashes.get(path))
       )
         throw new PreviewError('digest_mismatch')
       return receipt
+    },
+    async verifyQa(repo, sha, receipts, signal) {
+      const snapshot = await readCommit(repo, sha, signal)
+      for (const receipt of receipts) {
+        const id = receipt.checkId
+        if (id !== 'unit' && id !== 'cli' && id !== 'legacy') throw new PreviewError('check_scope')
+        const digest = expectedSuiteDigest(caseId, id, (path) => {
+          const bytes = snapshot.get(path)
+          return bytes && previewDigest(bytes)
+        })
+        if (
+          receipt.status !== 'pass' ||
+          receipt.caseId !== caseId ||
+          receipt.candidateSha !== sha ||
+          receipt.suiteDigest !== digest
+        )
+          throw new PreviewError('digest_mismatch')
+      }
     },
   }
 }

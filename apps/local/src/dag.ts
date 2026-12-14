@@ -12,21 +12,22 @@ import {
   type PreviewKey,
 } from '@forgecrade/contracts'
 import { PreviewError, previewDigest, previewJson } from '@forgecrade/domain'
-import { directory, tryAcquireDirectory } from '@forgecrade/runtime'
+import { directory, tryAcquireDirectory, tryAcquireHostQa } from '@forgecrade/runtime'
 import type { PreviewJournal } from '@forgecrade/store'
 import { DagCollision, DagGit, type GitEvidence } from './dag-git.js'
 import type { PreviewProjects } from './preview.js'
+import { WorkGitError } from './work-git.js'
 
 type Node = PlanV1['nodes'][number]
 type Reservation = Extract<ExecutionEvent, { kind: 'reserve' }>
 type Authorization = Extract<ExecutionEvent, { kind: 'authorize' }>
-type Finish = Extract<ExecutionEvent, { kind: 'finish' }>
+type Failure = Exclude<ExecutionReason, 'completed'>
 type Records = Pick<PreviewJournal, 'lookup' | 'execution' | 'executionChange'>
 export type ExecutionInput = NonNullable<ReturnType<Records['lookup']>>['intent']
 
 export interface DagProfile {
   validate(intent: ExecutionInput): void
-  seed(repo: string): string
+  seed(repo: string, signal: AbortSignal, guard: () => Promise<void>): Promise<string>
   aggregateChecks: readonly string[]
   timeout(id: string): number
   check(
@@ -35,13 +36,94 @@ export interface DagProfile {
     id: string,
     signal: AbortSignal,
     guard: () => Promise<void>,
-  ): Promise<CheckV1>
+    lockFd: number,
+  ): Promise<unknown>
+  verifyQa(repo: string, sha: string, receipts: CheckV1[], signal: AbortSignal): Promise<void>
 }
 
 class Halt extends Error {
-  constructor(readonly reason: ExecutionReason) {
+  constructor(readonly reason: Failure) {
     super(reason)
   }
+}
+
+type Clock = { now: () => number }
+const systemClock: Clock = { now: () => Date.now() }
+
+function failureReason(error: unknown, signal?: AbortSignal): Failure {
+  if (error instanceof Halt) return error.reason
+  if (error instanceof DagCollision) return 'collision'
+  if (
+    error instanceof PreviewError &&
+    (error.reason === 'base_drift' ||
+      error.reason === 'revision_conflict' ||
+      error.reason === 'budget')
+  )
+    return error.reason
+  if (
+    signal?.aborted &&
+    signal.reason instanceof Halt &&
+    ((error instanceof Error && error.name === 'AbortError') ||
+      (error instanceof WorkGitError && error.exit === 'ABORT_ERR'))
+  )
+    return signal.reason.reason
+  return 'unknown_result'
+}
+
+function owns(history: ExecutionEvent[], grant: Authorization) {
+  const recorded = history[0]
+  if (
+    recorded?.kind !== 'authorize' ||
+    recorded.owner !== grant.owner ||
+    recorded.operatorDigest !== grant.operatorDigest ||
+    recorded.planDigest !== grant.planDigest ||
+    recorded.expiresAt !== grant.expiresAt ||
+    history.at(-1)?.kind === 'finish'
+  )
+    throw new PreviewError('execution_busy')
+}
+
+function finishDag(
+  journal: Records,
+  key: PreviewKey,
+  grant: Authorization,
+  clock: Clock,
+  candidate: string | null,
+  failure: Failure = 'unknown_result',
+) {
+  if (candidate) {
+    try {
+      const events = journal.executionChange(
+        key,
+        (history) => {
+          owns(history, grant)
+          const at = clock.now()
+          if (history.some(({ kind }) => kind === 'stop')) throw new Halt('stopped')
+          if (at >= grant.expiresAt) throw new Halt('deadline')
+          return { kind: 'finish', at, reason: 'completed', candidate }
+        },
+        grant.planDigest,
+      )
+      return executionResult(key, events)
+    } catch (error) {
+      failure = failureReason(error)
+    }
+  }
+  const events = journal.executionChange(key, (history) => {
+    owns(history, grant)
+    const stopped = failure !== 'unknown_result' && history.some(({ kind }) => kind === 'stop')
+    return {
+      kind: 'finish',
+      at: clock.now(),
+      reason: stopped ? 'stopped' : failure,
+      candidate: null,
+    }
+  })
+  return executionResult(key, events)
+}
+
+function workspace(state: string, key: PreviewKey) {
+  return join(state, 'dag-' + previewDigest(previewJson(key)))
 }
 
 export function executionResult(key: PreviewKey, events: ExecutionEvent[]) {
@@ -60,6 +142,7 @@ export function executionResult(key: PreviewKey, events: ExecutionEvent[]) {
             completed: 'qa_passed',
             stopped: 'stopped',
             deadline: 'paused',
+            budget: 'paused',
             base_drift: 'paused',
             revision_conflict: 'paused',
             workspace: 'paused',
@@ -78,25 +161,70 @@ export function executionResult(key: PreviewKey, events: ExecutionEvent[]) {
   }
 }
 
-export function stopDag(journal: Records, key: PreviewKey) {
+export function stopDag(journal: Records, key: PreviewKey, clock: Clock = systemClock) {
   const events = journal.executionChange(key, (history) =>
     history.length && !history.some(({ kind }) => kind === 'stop' || kind === 'finish')
-      ? { kind: 'stop', at: Date.now() }
+      ? { kind: 'stop', at: clock.now() }
       : undefined,
   )
   return executionResult(key, events)
 }
 
-export function reconcileDag(journal: Records, state: string, key: PreviewKey) {
+export async function reconcileDag(
+  journal: Records,
+  state: string,
+  key: PreviewKey,
+  recovery?: { projects: PreviewProjects; profile: (caseId: string) => DagProfile },
+  clock: Clock = systemClock,
+) {
   const fd = tryAcquireDirectory(state)
   if (fd === null) return executionResult(key, journal.execution(key))
   try {
-    const events = journal.executionChange(key, (history) =>
-      history.length && history.at(-1)?.kind !== 'finish'
-        ? { kind: 'finish', at: Date.now(), reason: 'unknown_result', candidate: null }
-        : undefined,
+    const history = journal.execution(key)
+    const grant = history[0]
+    if (grant?.kind !== 'authorize' || history.at(-1)?.kind === 'finish')
+      return executionResult(key, history)
+    const qa = history.find((event) => event.kind === 'reserve' && event.role === 'aggregate')
+    if (qa?.kind !== 'reserve') return finishDag(journal, key, grant, clock, null)
+    const settled = history.some(
+      (event) => event.kind === 'settle' && event.attemptId === qa.attemptId && event.passed,
     )
-    return executionResult(key, events)
+    const commit = history.find(
+      (event) => event.kind === 'commit' && event.attemptId === qa.attemptId,
+    )
+    if (!settled || commit?.kind !== 'commit') return finishDag(journal, key, grant, clock, null)
+    if (!recovery) throw new PreviewError('repository_unavailable')
+    try {
+      const { projects, profile } = recovery
+      const record = journal.lookup(key)
+      if (!record) throw new Halt('unknown_result')
+      const port = profile(record.intent.context.case.caseId)
+      const receipts = history.flatMap((event) =>
+        event.kind === 'check_receipt' && event.attemptId === commit.attemptId ? [event.check] : [],
+      )
+      if (previewJson(receipts.map(({ checkId }) => checkId)) !== previewJson(port.aggregateChecks))
+        throw new Halt('unknown_result')
+      const signal = AbortSignal.timeout(10_000)
+      const current = async () => {
+        await projects.current(record.intent, signal)
+      }
+      const git = new DagGit(
+        workspace(state, key),
+        record.intent.context.case.baseSha,
+        signal,
+        current,
+      )
+      await current()
+      await git.verify({ sha: commit.sha, attemptId: commit.attemptId })
+      await port.verifyQa(git.repo, commit.sha, receipts, signal)
+      const paths = await git.diff(record.intent.context.case.baseSha, commit.sha)
+      if (previewJson(paths) !== previewJson(commit.paths)) throw new Halt('unknown_result')
+      await git.verify({ sha: commit.sha, attemptId: commit.attemptId })
+      await current()
+    } catch (error) {
+      return finishDag(journal, key, grant, clock, null, failureReason(error))
+    }
+    return finishDag(journal, key, grant, clock, commit.sha)
   } finally {
     closeSync(fd)
   }
@@ -127,6 +255,7 @@ export async function executeDag(
   planDigest: string,
   tape: ExecutionTapeV1,
   profile: DagProfile,
+  clock: Clock = systemClock,
 ) {
   const peerDigest = previewDigest(previewJson(tape))
   const existing = () => {
@@ -166,7 +295,7 @@ export async function executeDag(
     if (authorMs + qaMs > plan.limits.executionMs) throw new PreviewError('budget')
     await projects.current(intent, AbortSignal.timeout(5000))
 
-    const started = Date.now()
+    const started = clock.now()
     const expiresAt = Math.min(started + plan.limits.executionMs, confirmation.at + 900_000)
     if (expiresAt <= started) throw new PreviewError('budget')
     const uid = process.getuid?.()
@@ -182,8 +311,18 @@ export async function executeDag(
       aggregateChecks: [...profile.aggregateChecks],
     }
     journal.executionChange(key, () => grant, planDigest)
-    const root = join(state, 'dag-' + previewDigest(previewJson(key)))
-    const runner = new DagExecution(journal, projects, intent, key, plan, grant, root, profile)
+    const root = workspace(state, key)
+    const runner = new DagExecution(
+      journal,
+      projects,
+      intent,
+      key,
+      plan,
+      grant,
+      root,
+      profile,
+      clock,
+    )
     return await runner.run(tape)
   } finally {
     closeSync(fd)
@@ -205,22 +344,17 @@ class DagExecution {
     private readonly grant: Authorization,
     private readonly root: string,
     private readonly profile: DagProfile,
+    private readonly clock: Clock,
   ) {
     this.git = new DagGit(root, plan.case.baseSha, this.signal, () => this.guard())
   }
 
   private active(history: ExecutionEvent[], effect: boolean) {
-    const grant = history[0]
-    if (
-      grant?.kind !== 'authorize' ||
-      grant.owner !== this.grant.owner ||
-      history.at(-1)?.kind === 'finish'
-    )
-      throw new Halt('unknown_result')
+    owns(history, this.grant)
     if (effect && history.some(({ kind }) => kind === 'stop')) throw new Halt('stopped')
     if (effect) {
       this.signal.throwIfAborted()
-      if (Date.now() >= this.grant.expiresAt) throw new Halt('deadline')
+      if (this.clock.now() >= this.grant.expiresAt) throw new Halt('deadline')
     }
   }
 
@@ -238,7 +372,11 @@ class DagExecution {
   private async guard() {
     this.signal.throwIfAborted()
     this.active(this.journal.execution(this.key, this.grant.planDigest), true)
-    await this.projects.current(this.intent, this.signal)
+    try {
+      await this.projects.current(this.intent, this.signal)
+    } finally {
+      this.signal.throwIfAborted()
+    }
     this.active(this.journal.execution(this.key, this.grant.planDigest), true)
   }
 
@@ -246,7 +384,10 @@ class DagExecution {
     await this.guard()
     const attemptId = randomUUID()
     const parentShas = parents.map(({ sha }) => sha)
-    this.record({ kind: 'reserve', at: Date.now(), role, nodeId, attemptId, parentShas }, true)
+    this.record(
+      { kind: 'reserve', at: this.clock.now(), role, nodeId, attemptId, parentShas },
+      true,
+    )
     return { attemptId, parentShas }
   }
 
@@ -257,20 +398,30 @@ class DagExecution {
       let fd: number | null = null
       while (fd === null) {
         this.signal.throwIfAborted()
-        fd = tryAcquireDirectory(this.projects.root, this.signal)
+        fd = tryAcquireHostQa(this.signal)
         if (fd === null) await delay(50, undefined, { signal: this.signal })
       }
       try {
         await this.guard()
-        this.record({ kind: 'check_intent', at: Date.now(), attemptId, checkId: id, sha }, true)
+        this.record(
+          { kind: 'check_intent', at: this.clock.now(), attemptId, checkId: id, sha },
+          true,
+        )
         const bound = this.intent.manifest.checks.find((entry) => entry.id === id)?.timeoutMs
         const timeout = Math.min(this.profile.timeout(id), bound ?? Infinity)
         const signal = AbortSignal.any([this.signal, AbortSignal.timeout(timeout)])
         const receipt = CheckV1.parse(
-          await this.profile.check(this.git, sha, id, signal, async () => {
-            await this.git.verify({ attemptId, sha })
-            await this.guard()
-          }),
+          await this.profile.check(
+            this.git,
+            sha,
+            id,
+            signal,
+            async () => {
+              await this.git.verify({ attemptId, sha })
+              await this.guard()
+            },
+            fd,
+          ),
         )
         if (
           receipt.checkId !== id ||
@@ -278,7 +429,7 @@ class DagExecution {
           receipt.caseId !== this.plan.case.caseId
         )
           throw new Halt('unknown_result')
-        this.record({ kind: 'check_receipt', at: Date.now(), attemptId, check: receipt })
+        this.record({ kind: 'check_receipt', at: this.clock.now(), attemptId, check: receipt })
         if (receipt.status !== 'pass') return false
       } finally {
         closeSync(fd)
@@ -294,6 +445,22 @@ class DagExecution {
       return result
     })
     const { attemptId, parentShas } = await this.reserve('author', node.id, parents)
+    try {
+      await this.writeAuthor(node, response, parents, attemptId, parentShas)
+    } catch (error) {
+      const reason = failureReason(error, this.signal)
+      this.record({ kind: 'attempt_failure', at: this.clock.now(), attemptId, reason })
+      throw new Halt(reason)
+    }
+  }
+
+  private async writeAuthor(
+    node: Node,
+    response: ExecutionTapeV1['nodes'][number],
+    parents: GitEvidence[],
+    attemptId: string,
+    parentShas: string[],
+  ) {
     const inputSha = await this.git.input(parents)
     const paths = [...new Set([...node.reads, ...node.writes])]
     const files = await Promise.all(
@@ -326,7 +493,7 @@ class DagExecution {
       status: 'dispatched',
     })
     await this.guard()
-    this.record({ kind: 'dispatch', at: Date.now(), attempt }, true)
+    this.record({ kind: 'dispatch', at: this.clock.now(), attempt }, true)
     const path = await this.git.checkout(attempt)
     // The file peer consumes only the immutable request and recorded file
     // assertions. Its reply is bound to this dispatch, including both parents.
@@ -336,17 +503,20 @@ class DagExecution {
     this.record(
       {
         kind: 'peer_receipt',
-        at: Date.now(),
+        at: this.clock.now(),
         ...binding,
         replyDigest: previewDigest(previewJson(reply)),
       },
       true,
     )
     const result = await this.git.write(attempt, path, edits)
-    this.record({ kind: 'commit', at: Date.now(), attemptId, ...result })
+    this.record({ kind: 'commit', at: this.clock.now(), attemptId, ...result })
     const passed = await this.checks(attemptId, result.sha, node.checkIds)
-    this.record({ kind: 'settle', at: Date.now(), attemptId, passed })
-    if (!passed) throw new Halt('check_failed')
+    this.record({ kind: 'settle', at: this.clock.now(), attemptId, passed })
+    if (!passed) {
+      this.signal.throwIfAborted()
+      throw new Halt('check_failed')
+    }
     this.completed.set(node.id, { sha: result.sha, attemptId })
   }
 
@@ -368,8 +538,24 @@ class DagExecution {
           await this.author(node, response)
         }),
       )
-      const failed = results.find((result) => result.status === 'rejected')
-      if (failed) throw failed.reason
+      const failures = results.flatMap((result) =>
+        result.status === 'rejected' ? [failureReason(result.reason, this.signal)] : [],
+      )
+      // Prioritize uncertainty even when a sibling's failure was already proven.
+      const priority: Failure[] = [
+        'unknown_result',
+        'stopped',
+        'deadline',
+        'revision_conflict',
+        'base_drift',
+        'budget',
+        'collision',
+        'workspace',
+        'peer_mismatch',
+        'check_failed',
+      ]
+      const failed = priority.find((reason) => failures.includes(reason))
+      if (failed) throw new Halt(failed)
     }
     const dependencies = new Set(this.plan.nodes.flatMap(({ needs }) => needs))
     const parents = this.plan.nodes
@@ -385,10 +571,13 @@ class DagExecution {
     const allowed = new Set(this.plan.nodes.flatMap(({ writes }) => writes))
     if (paths.some((name) => !allowed.has(name))) throw new Halt('workspace')
     await this.git.keep(attemptId, sha)
-    this.record({ kind: 'commit', at: Date.now(), attemptId, sha, paths })
+    this.record({ kind: 'commit', at: this.clock.now(), attemptId, sha, paths })
     const passed = await this.checks(attemptId, sha, this.profile.aggregateChecks)
-    this.record({ kind: 'settle', at: Date.now(), attemptId, passed })
-    if (!passed) throw new Halt('check_failed')
+    this.record({ kind: 'settle', at: this.clock.now(), attemptId, passed })
+    if (!passed) {
+      this.signal.throwIfAborted()
+      throw new Halt('check_failed')
+    }
     await this.git.verify({ attemptId, sha })
     await this.guard()
     return sha
@@ -397,7 +586,7 @@ class DagExecution {
   async run(tape: ExecutionTapeV1) {
     const timer = setTimeout(
       () => this.abort.abort(new Halt('deadline')),
-      this.grant.expiresAt - Date.now(),
+      this.grant.expiresAt - this.clock.now(),
     )
     const poll = setInterval(() => {
       try {
@@ -407,40 +596,25 @@ class DagExecution {
       }
     }, 50)
     let candidate: string | null = null
-    let reason: ExecutionReason
+    let failure: Failure = 'unknown_result'
     try {
       const { attemptId } = await this.reserve('setup', 'workspace')
       await this.guard()
       mkdirSync(this.root, { mode: 0o700 })
       await this.guard()
-      const sha = this.profile.seed(join(directory(this.root), 'repo'))
+      const sha = await this.profile.seed(join(directory(this.root), 'repo'), this.signal, () =>
+        this.guard(),
+      )
       if (sha !== this.plan.case.baseSha) throw new Halt('workspace')
-      this.record({ kind: 'commit', at: Date.now(), attemptId, sha, paths: [] })
+      this.record({ kind: 'commit', at: this.clock.now(), attemptId, sha, paths: [] })
       candidate = await this.graph(tape)
-      reason = 'completed'
     } catch (error) {
-      const failure: unknown = this.signal.aborted ? this.signal.reason : error
-      reason =
-        failure instanceof Halt
-          ? failure.reason
-          : failure instanceof DagCollision
-            ? 'collision'
-            : failure instanceof PreviewError &&
-                (failure.reason === 'base_drift' || failure.reason === 'revision_conflict')
-              ? failure.reason
-              : 'unknown_result'
+      failure = failureReason(error, this.signal)
     } finally {
       clearTimeout(timer)
       clearInterval(poll)
     }
-    const end: Finish = { kind: 'finish', at: Date.now(), reason, candidate }
-    const events = this.journal.executionChange(this.key, (history) => {
-      this.active(history, false)
-      if (history.some(({ kind }) => kind === 'stop'))
-        return { ...end, reason: 'stopped', candidate: null }
-      return end
-    })
-    return executionResult(this.key, events)
+    return finishDag(this.journal, this.key, this.grant, this.clock, candidate, failure)
   }
 }
 

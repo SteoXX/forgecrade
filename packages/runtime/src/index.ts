@@ -7,6 +7,7 @@ export { T3InvoiceRepository, type T3PlanPort } from './t3-plan.js'
 export {
   acquire as acquireDirectory,
   tryAcquire as tryAcquireDirectory,
+  tryAcquireHostQa,
   localOwner,
   withFixtureLock,
   withFixtureLockAsync,

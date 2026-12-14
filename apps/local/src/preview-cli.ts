@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import {
+  ExecutionResultV1,
   ExecutionTapeV1,
   PreviewBriefV1,
   PreviewDigest,
@@ -154,19 +155,28 @@ export async function previewCli(command: Command, args: string[], application: 
       (command === 'plan-run-status' ||
         command === 'plan-run-stop' ||
         command === 'plan-run-reconcile') &&
-      args.length === 3 &&
+      (args.length === 3 || (command === 'plan-run-reconcile' && args.length === 4 && d)) &&
       a &&
       b &&
       c
     ) {
       const target = key(b, c)
-      const records = journal(a, command === 'plan-run-status' ? 'read' : 'confirm')
+      const local = d ? projects(d, application) : undefined
+      const records = journal(a, command === 'plan-run-status' ? 'read' : 'confirm', local?.root)
       try {
         const result =
           command === 'plan-run-stop'
             ? stopDag(records, target)
             : command === 'plan-run-reconcile'
-              ? reconcileDag(records, resolve(a), target)
+              ? await reconcileDag(
+                  records,
+                  resolve(a),
+                  target,
+                  local && {
+                    projects: local,
+                    profile: (await import('./tests/coda/dag-profile.js')).codaDagProfile,
+                  },
+                )
               : executionResult(target, records.execution(target))
         printExecution(result)
       } finally {
@@ -254,6 +264,7 @@ function print(response: PreviewResponseV1) {
 }
 
 function printExecution(response: ReturnType<typeof executionResult>) {
-  console.log(JSON.stringify(response))
-  if (response.status === 'failed' || response.status === 'paused') process.exitCode = 2
+  const result = ExecutionResultV1.parse(response)
+  console.log(JSON.stringify(result))
+  if (result.status === 'failed' || result.status === 'paused') process.exitCode = 2
 }

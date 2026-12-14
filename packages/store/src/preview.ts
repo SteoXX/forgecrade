@@ -231,7 +231,7 @@ export class PreviewJournal {
   }
 
   #history(key: PreviewKey) {
-    if (!this.#execution) return []
+    if (!this.#executionReady()) return []
     try {
       const history = this.#db
         .prepare(
@@ -251,6 +251,57 @@ export class PreviewJournal {
       if (error instanceof Error && 'errcode' in error) journalError(error)
       throw new PreviewError('incompatible_replay')
     }
+  }
+
+  #executionReady() {
+    if (this.#execution) return true
+    // A long-lived preview connection can predate the optional DAG extension.
+    const objects = this.#db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'execution_*'")
+      .all()
+    if (!objects.length) return false
+    if (
+      objects.length !== executionSchema.length ||
+      executionSchema.some((sql) => !objects.some((object) => object.sql === sql))
+    )
+      throw new PreviewError('incompatible_replay')
+    this.#execution = true
+    return true
+  }
+
+  #attemptBudget(runId: string, limit: number, additional: number, reserveReview = false) {
+    const revisions = this.#db
+      .prepare("SELECT revision FROM preview_events WHERE run=? AND phase='intent' LIMIT 10")
+      .all(runId)
+    if (revisions.length + additional > limit) throw new PreviewError('budget')
+    for (const { revision } of revisions) {
+      if (typeof revision !== 'number') throw new PreviewError('incompatible_replay')
+      const prior = this.#read({ runId, revision })
+      if (!prior) throw new PreviewError('incompatible_replay')
+      limit = Math.min(limit, prior.intent.manifest.limits.maxAttempts)
+    }
+
+    let authors = 0
+    if (this.#executionReady()) {
+      const rows = this.#db
+        .prepare('SELECT revision FROM execution_events WHERE run=? AND sequence=1 LIMIT 2')
+        .all(runId)
+      const executionRevision = rows[0]?.revision
+      if (rows.length) {
+        if (rows.length !== 1 || typeof executionRevision !== 'number')
+          throw new PreviewError('incompatible_replay')
+        const key = { runId, revision: executionRevision }
+        const outcome = this.#read(key)?.outcome
+        if (outcome?.kind !== 'proposal') throw new PreviewError('incompatible_replay')
+        limit = Math.min(limit, outcome.plan.limits.maxAttempts)
+        authors = this.#history(key).filter(
+          (event) => event.kind === 'reserve' && event.role === 'author',
+        ).length
+        reserveReview = true
+      }
+    }
+    if (revisions.length + authors + additional + Number(reserveReview) > limit)
+      throw new PreviewError('budget')
   }
 
   #validateHistory(key: PreviewKey, history: ExecutionEvent[]) {
@@ -291,14 +342,18 @@ export class PreviewJournal {
           .prepare('SELECT 1 FROM execution_events WHERE run=? LIMIT 1')
           .get(key.runId)
         if (other) throw new PreviewError('revision_conflict')
-        const planning = this.#db
-          .prepare("SELECT count(*) AS attempts FROM preview_events WHERE run=? AND phase='intent'")
-          .get(key.runId)?.attempts
         const outcome = this.#read(key)?.outcome
-        if (typeof planning !== 'number' || outcome?.kind !== 'proposal')
-          throw new PreviewError('incompatible_replay')
-        if (planning + outcome.plan.nodes.length + 1 > outcome.plan.limits.maxAttempts)
-          throw new PreviewError('budget')
+        if (outcome?.kind !== 'proposal') throw new PreviewError('incompatible_replay')
+        this.#attemptBudget(
+          key.runId,
+          outcome.plan.limits.maxAttempts,
+          outcome.plan.nodes.length,
+          true,
+        )
+      } else if (parsed.kind === 'reserve' && parsed.role === 'author') {
+        const outcome = this.#read(key)?.outcome
+        if (outcome?.kind !== 'proposal') throw new PreviewError('incompatible_replay')
+        this.#attemptBudget(key.runId, outcome.plan.limits.maxAttempts, 1)
       }
       const events = [...history, parsed]
       this.#validateHistory(key, events)
@@ -334,6 +389,7 @@ export class PreviewJournal {
         )
           throw new PreviewError('revision_conflict')
       }
+      this.#attemptBudget(key.runId, intent.manifest.limits.maxAttempts, 1)
       this.#append(key, 'intent', intent)
       this.#read(key)
       return true

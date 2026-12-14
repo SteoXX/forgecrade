@@ -13,6 +13,7 @@ type Attempt = {
   checks: string[]
   checksPassed: boolean
   settled?: boolean
+  failed?: true
 }
 
 export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
@@ -30,6 +31,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
   const leaves = new Set(plan.nodes.flatMap(({ needs }) => needs))
   let stopped = false
   let finished = false
+  let uncertain = false
   let setup: Attempt | undefined
   let aggregate: Attempt | undefined
   let openAuthors = 0
@@ -73,6 +75,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
           !stopped &&
             work?.reservation.role === 'author' &&
             !work.dispatch &&
+            !work.failed &&
             work.reservation.nodeId === attempt.nodeId &&
             attempt.runId === plan.runId &&
             attempt.revision === plan.revision &&
@@ -92,6 +95,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
             work &&
             dispatch &&
             !work.received &&
+            !work.failed &&
             dispatch.contextDigest === event.contextDigest &&
             dispatch.inputSha === event.inputSha &&
             previewJson(dispatch.parentShas) === previewJson(event.parentShas),
@@ -101,7 +105,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
       }
       case 'commit': {
         const work = attempts.get(event.attemptId)
-        require(work && !work.commit)
+        require(work && !work.commit && !work.failed)
         const { role, nodeId } = work.reservation
         const paths =
           role === 'author' ? nodes.get(nodeId)?.writes : plan.nodes.flatMap(({ writes }) => writes)
@@ -122,6 +126,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
             work &&
             work.reservation.role !== 'setup' &&
             work.commit?.sha === event.sha &&
+            !work.failed &&
             !work.pending &&
             work.settled === undefined &&
             work.checksPassed &&
@@ -139,6 +144,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
         const work = attempts.get(event.attemptId)
         require(
           work?.pending?.sha === event.check.candidateSha &&
+            !work.failed &&
             work.pending.checkId === event.check.checkId &&
             event.check.caseId === plan.case.caseId,
         )
@@ -152,6 +158,7 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
         require(
           work?.commit &&
             !work.pending &&
+            !work.failed &&
             work.settled === undefined &&
             work.checks.length > 0 &&
             work.checksPassed === event.passed &&
@@ -167,11 +174,19 @@ export function validateExecution(events: ExecutionEvent[], plan: PlanV1) {
         } else if (event.passed) require(work.checks.length === grant.aggregateChecks.length)
         break
       }
+      case 'attempt_failure': {
+        const work = attempts.get(event.attemptId)
+        require(work?.reservation.role === 'author' && !work.failed && work.settled !== true)
+        work.failed = true
+        uncertain ||= event.reason === 'unknown_result'
+        break
+      }
       case 'stop':
         require(!stopped)
         stopped = true
         break
       case 'finish':
+        if (uncertain) require(event.reason === 'unknown_result')
         if (event.reason === 'completed')
           require(!stopped && aggregate?.settled && aggregate.commit?.sha === event.candidate)
         else require(event.candidate === null)

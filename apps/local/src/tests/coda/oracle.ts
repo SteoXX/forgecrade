@@ -212,6 +212,7 @@ async function run(
   input: string,
   timeout: number,
   signal?: AbortSignal,
+  lockFd?: number,
 ): Promise<Run> {
   if (signal?.aborted) return { status: 'error', exitCode: null, reason: 'aborted' }
   if (timeout <= 0) return { status: 'timeout', exitCode: null, reason: 'suite_timeout' }
@@ -237,6 +238,7 @@ async function run(
     ],
     input,
     budget,
+    { lockFd },
   )
   if (result.stopped === 'aborted') {
     return budget.reason === deadline.reason
@@ -274,8 +276,9 @@ async function visibleScore(
   stage: string,
   check: keyof typeof visible,
   signal?: AbortSignal,
+  lockFd?: number,
 ): Promise<CheckOutcome> {
-  const result = await run(stage, visible[check], '', timeoutMs, signal)
+  const result = await run(stage, visible[check], '', timeoutMs, signal, lockFd)
   if (result.status !== 'exited') return { ...result, passed: null, total: null }
   return visibleOutcome(result.stdout, result.exitCode)
 }
@@ -335,6 +338,7 @@ async function externalScore(
   vectors: Vector[],
   signal?: AbortSignal,
   beforeLaunch?: () => Promise<void>,
+  lockFd?: number,
 ) {
   const criteria = new Map<string, Omit<Count, 'criterion'>>()
   for (const { criterion } of vectors) {
@@ -358,6 +362,7 @@ async function externalScore(
       JSON.stringify(vector.input),
       budget,
       signal,
+      lockFd,
     )
     if (result.status !== 'exited') {
       return tally({ ...result, passed: completed ? passed : null, total: vectors.length })
@@ -392,6 +397,7 @@ export async function check(
   checkId: CheckId,
   signal?: AbortSignal,
   beforeLaunch?: () => Promise<void>,
+  lockFd?: number,
 ): Promise<Verdict> {
   if (!fullSha.test(candidateSha)) throw new Error('Expected full candidate SHA')
   const { suite } = manifest(caseId)
@@ -427,7 +433,7 @@ export async function check(
   const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
   const noCounts = { exitCode: null, passed: null, total: null }
   try {
-    snapshot = await readCommit(repo, candidateSha, readSignal)
+    snapshot = await readCommit(repo, candidateSha, readSignal, lockFd)
     readSignal.throwIfAborted()
   } catch {
     if (signal?.aborted) return finish({ status: 'error', ...noCounts, reason: 'aborted' })
@@ -455,13 +461,14 @@ export async function check(
     }
     if (visibleCheck) {
       await beforeLaunch?.()
-      return { score: await visibleScore(stage, checkId, signal) }
+      return { score: await visibleScore(stage, checkId, signal, lockFd) }
     }
     return externalScore(
       stage,
       checkId === 'legacy' ? legacy : sealed[caseId],
       signal,
       beforeLaunch,
+      lockFd,
     )
   }
   let result: Awaited<ReturnType<typeof checkStage>>
