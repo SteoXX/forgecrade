@@ -19,6 +19,7 @@ test('annullamento CLI durante una prenotazione da riconciliare', async ({ page 
   mkdirSync(invoice, { recursive: true })
   const store = new Store(join(state, 'state.sqlite'))
   try {
+    cpSync('scripts/engine.mjs', join(root, 'scripts/engine.mjs'))
     cpSync('apps/local/dist', join(app, 'dist'), { recursive: true })
     cpSync('apps/local/package.json', join(app, 'package.json'))
     symlinkSync(resolve('apps/local/node_modules'), join(app, 'node_modules'), 'dir')

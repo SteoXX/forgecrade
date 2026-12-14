@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, EngineError, inspectEngine, probeSandbox, report } from './engine.mjs'
+import { app, EngineError, inspectEngine, probeSandbox, probeLoopback, report } from './engine.mjs'
 
 try {
   process.umask(0o077)
@@ -12,6 +12,7 @@ try {
   process.chdir(app)
   const label = inspectEngine()
   if (args.length) {
+    await probeLoopback()
     probeSandbox()
     try {
       execFileSync('pnpm', ['build'], {

@@ -86,13 +86,13 @@ async function main() {
   const temporary = command === 'preview' || command === 'preview-mobile'
   const live = command === 'serve-t3'
   const lifetime = new AbortController()
-  if (live || command === 'serve' || command === 'migrate') {
+  if (!temporary) {
     process.umask(0o077)
     const { inspectEngine, probeSandbox, probeLoopback, report } =
       await import('../../../scripts/engine.mjs')
     try {
       inspectEngine(live)
-      if (command !== 'migrate') {
+      if (live || command === 'serve') {
         probeSandbox()
         await probeLoopback()
       }

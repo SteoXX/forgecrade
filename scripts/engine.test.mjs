@@ -1,10 +1,31 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
+import {
+  readdirSync,
+  readFileSync,
+  lstatSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { app, browserPath, checkBinaries, checkMounts, detect, probeSandbox } from './engine.mjs'
+import {
+  app,
+  browserPath,
+  checkManaged,
+  checkBinaries,
+  checkMounts,
+  detect,
+  probeSandbox,
+} from './engine.mjs'
 
 const x64 = { platform: 'linux', arch: 'x64', cpu: 'x86_64', kernel: '6.8.0-generic' }
 const arm = { ...x64, arch: 'arm64', cpu: 'aarch64' }
@@ -122,4 +143,122 @@ test('launcher rejects unexpected options and incomplete copies before opening a
     assert.ok(!result.stderr.includes(dir))
     assert.equal(existsSync(join(dir, '.forgecrade')), false)
   }
+})
+
+function inventory(root) {
+  return readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .sort()
+    .map((name) => {
+      const path = join(root, name)
+      const stat = lstatSync(path, { bigint: true })
+      return [
+        name,
+        stat.ino,
+        stat.mtimeNs,
+        stat.isDirectory() ? null : createHash('sha256').update(readFileSync(path)).digest('hex'),
+      ]
+    })
+}
+
+test('existing private directories and peer receipts pass without creating or changing files', (t) => {
+  const dir = scratch(t)
+  for (const live of [false, true]) {
+    const area = join(dir, live ? '.forgecrade/t3-plan' : '.forgecrade')
+    for (const name of [
+      'peer',
+      'invoice/repo',
+      'toy/state/worktrees/repo',
+      'projects',
+      'workflows/sample/t3-receipts',
+      'checks',
+      'snapshots',
+      'restored',
+    ]) {
+      mkdirSync(join(area, name), { recursive: true })
+    }
+    writeFileSync(join(area, 'peer', 'fixture.json'), '{}')
+    const before = inventory(dir)
+    checkManaged(dir, live)
+    assert.deepEqual(inventory(dir), before)
+  }
+})
+
+test('managed names require directories and peer receipts require regular files', (t) => {
+  for (const live of [false, true]) {
+    for (const name of [
+      'peer',
+      'invoice',
+      'invoice/repo',
+      'toy',
+      'toy/state/worktrees',
+      'workflows',
+      'checks',
+      'projects',
+      'snapshots',
+      'restored',
+      ...(live ? ['minutes', 't3-home', 't3-runtime', 'codex-data', 'intervals'] : []),
+    ]) {
+      const dir = scratch(t)
+      const area = join(dir, live ? '.forgecrade/t3-plan' : '.forgecrade')
+      mkdirSync(join(area, name, '..'), { recursive: true })
+      writeFileSync(join(area, name), 'fixture')
+      const before = inventory(dir)
+      assert.throws(() => checkManaged(dir, live), /Linux locali/)
+      assert.deepEqual(inventory(dir), before)
+    }
+  }
+  const dir = scratch(t)
+  mkdirSync(join(dir, '.forgecrade/peer/fixture.json'), { recursive: true })
+  assert.throws(() => checkManaged(dir), /Linux locali/)
+  const other = scratch(t)
+  mkdirSync(join(other, 'apps/local'), { recursive: true })
+  writeFileSync(join(other, 'apps/local/dist'), 'fixture')
+  assert.throws(() => checkManaged(other), /Linux locali/)
+})
+
+test('busy loopback stops pnpm run local before changing build outputs or state', async (t) => {
+  const dir = scratch(t)
+  const { scripts, packageManager } = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'))
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({
+      private: true,
+      packageManager,
+      scripts: { local: scripts.local, build: 'node build.mjs' },
+    }),
+  )
+  writeFileSync(
+    join(dir, 'build.mjs'),
+    "import {writeFileSync} from 'node:fs'; writeFileSync('dist/index.html','built')",
+  )
+  mkdirSync(join(dir, 'scripts'))
+  for (const file of ['scripts/desktop.mjs', 'scripts/engine.mjs']) {
+    copyFileSync(join(app, file), join(dir, file))
+  }
+  for (const folder of ['dist', 'apps/local/dist', 'packages/runtime/dist', '.forgecrade/peer']) {
+    mkdirSync(join(dir, folder), { recursive: true })
+    writeFileSync(join(dir, folder, 'fixture.json'), '{}')
+  }
+  const options = {
+    cwd: dir,
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      COREPACK_ENABLE_NETWORK: '0',
+      npm_config_offline: 'true',
+    },
+    timeout: 15000,
+    encoding: 'utf8',
+  }
+  const install = spawnSync('pnpm', ['install', '--offline', '--ignore-scripts'], options)
+  assert.equal(install.status, 0)
+  const server = createServer((socket) => socket.destroy())
+  t.after(() => server.close())
+  server.listen(4317, '127.0.0.1')
+  await once(server, 'listening')
+  const before = inventory(dir)
+  const result = spawnSync('pnpm', ['run', 'local'], options)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr + result.stdout, /4317 non disponibile/)
+  assert.deepEqual(inventory(dir), before)
 })

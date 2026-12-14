@@ -24,10 +24,10 @@
     "release:doctor": "node scripts/release-doctor.mjs",
     "release:smoke": "pnpm release:doctor && pnpm build && node apps/local/dist/tests/release-smoke.js",
     "benchmark": "pnpm compile:node && node apps/local/dist/benchmark.js",
-    "migrate": "pnpm compile:node && node apps/local/dist/cli.js migrate",
-    "fixture": "pnpm compile:node && node apps/local/dist/cli.js seed",
+    "migrate": "node scripts/prebuild.mjs && pnpm compile:node && node apps/local/dist/cli.js migrate",
+    "fixture": "node scripts/prebuild.mjs && pnpm compile:node && node apps/local/dist/cli.js seed",
     "local": "node scripts/desktop.mjs --build",
-    "local:t3": "pnpm build && node apps/local/dist/cli.js serve-t3",
+    "local:t3": "node scripts/prebuild.mjs --t3 && pnpm build && node apps/local/dist/cli.js serve-t3",
     "check": "pnpm lint && pnpm format && pnpm test",
     "desktop": "node scripts/desktop.mjs"
   },

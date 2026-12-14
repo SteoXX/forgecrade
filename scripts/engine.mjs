@@ -8,6 +8,7 @@ import {
   writeFileSync,
   openSync,
   readFileSync,
+  readdirSync,
   readSync,
   realpathSync,
 } from 'node:fs'
@@ -88,13 +89,83 @@ export function checkMounts(text, roots, scratch) {
 
 function canonical(path, optional = false, file = false) {
   const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (!stat && optional) return
+  if (!stat && optional) return false
   if (
     !stat ||
     (file ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()) ||
     realpathSync(path) !== path
   )
     throw storageError()
+  return true
+}
+
+// Only descend into application-owned trees. Never follow links, enumerate
+// registered repositories, or inspect unrelated data alongside the state.
+function managedTree(root, receipts = false) {
+  if (!canonical(root, true)) return
+  const pending = [root]
+  while (pending.length) {
+    const dir = pending.pop()
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && !receipts) {
+        canonical(path)
+        pending.push(path)
+      } else if (receipts) canonical(path, false, true)
+      else if (entry.isSymbolicLink()) throw storageError()
+    }
+  }
+}
+
+export function checkManaged(app, live = false) {
+  const state = join(app, '.forgecrade')
+  const area = live ? join(state, 't3-plan') : state
+  canonical(state, true)
+  const existing = canonical(area, true)
+  canonical(join(area, 'projects'), true)
+  for (const name of [
+    'peer',
+    'toy',
+    'invoice',
+    'checks',
+    'workflows',
+    'snapshots',
+    'restored',
+    ...(live ? ['minutes', 't3-home', 't3-runtime', 'codex-data', 'intervals'] : []),
+  ])
+    managedTree(join(area, name), name === 'peer')
+  for (const name of [
+    'toy/repo',
+    'toy/state',
+    'toy/state/worktrees',
+    'toy/state/worktrees/repo',
+    'invoice/repo',
+    'invoice/t3-receipts',
+    ...(live ? ['minutes/repo', 'minutes/t3-receipts', 't3-runtime/worktrees'] : []),
+  ])
+    canonical(join(area, name), true)
+  for (const suffix of ['', '-wal', '-shm', '-journal'])
+    canonical(join(area, 'state.sqlite' + suffix), true, true)
+  if (existing)
+    for (const name of readdirSync(area))
+      if (/^state\.sqlite\.(check|suggest)-.*\.json$/.test(name))
+        canonical(join(area, name), false, true)
+  for (const path of [
+    'dist',
+    'apps/local/dist',
+    'packages/contracts/dist',
+    'packages/domain/dist',
+    'packages/runtime/dist',
+    'packages/store/dist',
+  ]) {
+    const parts = path.split('/')
+    let parent = app
+    for (const part of parts.slice(0, -1)) {
+      parent = join(parent, part)
+      canonical(parent, true)
+    }
+    managedTree(join(app, path))
+  }
 }
 
 export function inspectEngine(live = false) {
@@ -112,11 +183,6 @@ export function inspectEngine(live = false) {
     const scratch = tmpdir()
     canonical(app)
     canonical(scratch)
-    canonical(state, true)
-    canonical(area, true)
-    canonical(join(area, 'projects'), true)
-    for (const suffix of ['', '-wal', '-shm', '-journal'])
-      canonical(join(area, 'state.sqlite' + suffix), true, true)
     const roots = [app]
     if (projects !== undefined) {
       if (
@@ -131,6 +197,7 @@ export function inspectEngine(live = false) {
       roots.push(projects)
     }
     checkMounts(readFileSync('/proc/self/mountinfo', 'utf8'), roots, scratch)
+    checkManaged(app, live)
   } catch {
     throw storageError()
   }
