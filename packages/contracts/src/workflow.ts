@@ -2,32 +2,37 @@ import { z } from './shared.js'
 import { PlanTurn } from './plan.js'
 
 const sha = PlanTurn.shape.inputSha
-const task = z.enum(['spaces', 'upper', 'examples', 'qa', 'review'])
+const task = z.enum(['spaces', 'trim', 'upper', 'lower', 'examples', 'qa', 'review'])
 export type WorkTask = z.infer<typeof task>
 export const workFiles = ['index.mjs', 'index.test.mjs'] as const
 export const workSeed = [
   'export function format(value) { return value }\n',
   '// Add regression tests here.\n',
 ] as const
-export const briefs = [
-  {
-    request: 'Normalizza gli spazi.',
-    criterion: 'Rimuovi gli spazi esterni e riduci ogni sequenza di spazi bianchi a uno spazio.',
-    ops: ['spaces'],
-  },
-  {
-    request: 'Converti in maiuscolo.',
-    criterion: 'Converti le lettere in maiuscolo senza cambiare gli spazi.',
-    ops: ['upper'],
-  },
-  {
-    request: 'Normalizza gli spazi e converti in maiuscolo.',
-    criterion:
-      'Normalizza gli spazi bianchi, elimina quelli esterni e restituisci il testo in maiuscolo.',
-    ops: ['spaces', 'upper'],
-  },
-] as const
+export const labelFiles = ['label.mjs', 'label.test.mjs'] as const
+const allowedFile = z.enum([...workFiles, ...labelFiles])
+const exampleText = z
+  .string()
+  .max(80)
+  .regex(/^[A-Za-z0-9 À-ÖØ-öø-ÿ-]*$/u)
+export const TextSelection = z.strictObject({
+  operations: z.array(z.enum(['trim', 'spaces', 'upper', 'lower'])).max(2),
+  files: z.array(allowedFile).max(2),
+  input: exampleText,
+  expected: exampleText,
+})
+export type TextSelection = z.infer<typeof TextSelection>
+export const workRevision = { planner: z.literal(2), validator: z.literal(2) }
+const binding = z.strictObject({
+  ...workRevision,
+  project: z.uuid(),
+  run: z.uuid(),
+  sha,
+  selection: TextSelection,
+  source: z.enum(['standard', 'local']),
+})
 export const WorkPlan = z.strictObject({
+  binding: binding.optional(),
   parallel: z.int().min(1).max(2),
   seconds: z.int().min(1).max(15),
   nodes: z
@@ -35,13 +40,18 @@ export const WorkPlan = z.strictObject({
       z.strictObject({
         id: task,
         needs: z.array(task).max(2),
-        writes: z.array(z.enum(workFiles)).max(1),
+        writes: z.array(allowedFile).max(1),
       }),
     )
     .min(4)
     .max(5),
 })
 export type WorkPlan = z.infer<typeof WorkPlan>
+export const WorkResolution = z.union([
+  z.strictObject({ ...workRevision, issue: z.enum(['operation', 'files', 'example', 'source']) }),
+  z.strictObject({ ...workRevision, proposal: WorkPlan }),
+])
+export type WorkResolution = z.infer<typeof WorkResolution>
 export const WorkMode = z.enum(['local', 't3'])
 const attempt = z.strictObject({
   id: z.uuid(),

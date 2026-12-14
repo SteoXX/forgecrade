@@ -1,9 +1,19 @@
 import { useEffect, useState } from 'react'
-import { workRef, type IntakeCommand, type IntakeRun, type WorkTask } from '@forgecrade/contracts'
+import {
+  workRef,
+  TextSelection,
+  workFiles,
+  labelFiles,
+  type IntakeCommand,
+  type IntakeRun,
+  type WorkTask,
+} from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
 const tasks: Record<WorkTask, string> = {
   spaces: 'Spazi',
+  trim: 'Solo spazi esterni',
+  lower: 'Minuscole',
   upper: 'Maiuscole',
   examples: 'Test',
   qa: 'QA',
@@ -33,19 +43,96 @@ const causes = {
   rejected: 'Veto della review.',
   qa: 'QA non confermata.',
 }
-export function Work({
-  run,
-  scope,
-  send,
-  disabled,
-  live,
-}: {
+function Composer({ run, scope, send, disabled }: Omit<WorkProps, 'live'>) {
+  const [invalid, setInvalid] = useState(false)
+  const prior = run.selection
+  const space = prior?.operations.find((o) => o === 'trim' || o === 'spaces')
+  const letters = prior?.operations.find((o) => o === 'upper' || o === 'lower')
+  return (
+    <section className="work" aria-label="Composizione del piano">
+      <h3>Profilo Testo</h3>
+      <p>
+        Specifica il comportamento della richiesta e dei criteri qui sopra. Il planner locale legge
+        queste scelte e verifica i file nel commit di base. Usa solo repository di prova senza
+        remoti e dati sintetici.
+      </p>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          const fields = new FormData(event.currentTarget)
+          const pair = fields.get('pair')
+          const selection = TextSelection.safeParse({
+            operations: [fields.get('spaces'), fields.get('letters')].filter(Boolean),
+            files: pair === 'index' ? workFiles : pair === 'label' ? labelFiles : [],
+            input: fields.get('input'),
+            expected: fields.get('expected'),
+          })
+          setInvalid(!selection.success)
+          if (selection.success)
+            void send({
+              ...scope(),
+              action: 'compose',
+              run: run.id,
+              sha: run.sha,
+              selection: selection.data,
+            })
+        }}
+      >
+        <div className="project-pair">
+          <label>
+            Spazi
+            <select name="spaces" defaultValue={space ?? ''}>
+              <option value="">Invariati</option>
+              <option value="trim">Togli solo quelli esterni</option>
+              <option value="spaces">Togli quelli esterni e compatta gli altri</option>
+            </select>
+          </label>
+          <label>
+            Lettere
+            <select name="letters" defaultValue={letters ?? ''}>
+              <option value="">Invariate</option>
+              <option value="upper">Maiuscole</option>
+              <option value="lower">Minuscole</option>
+            </select>
+          </label>
+        </div>
+        <label>
+          File ammessi
+          <select name="pair" defaultValue={prior?.files[0]?.split('.')[0] ?? ''}>
+            <option value="">Scegli modulo e test</option>
+            <option value="index">{workFiles.join(' + ')}</option>
+            <option value="label">{labelFiles.join(' + ')}</option>
+          </select>
+        </label>
+        <div className="project-pair">
+          <label>
+            Ingresso di esempio
+            <input name="input" defaultValue={prior?.input} maxLength={80} />
+          </label>
+          <label>
+            Risultato atteso
+            <input name="expected" defaultValue={prior?.expected} maxLength={80} />
+          </label>
+        </div>
+        <small>
+          Mostra l’effetto di ogni trasformazione. Gli spazi iniziali e finali contano. Usa lettere
+          latine, cifre, spazi e trattini.
+        </small>
+        {invalid && <p role="alert">Controlla i caratteri dell’esempio.</p>}
+        {run.pending && <p role="status">{run.pending} Nessun worker avviato.</p>}
+        <Button disabled={disabled}>Proponi piano</Button>
+      </form>
+    </section>
+  )
+}
+type WorkProps = {
   run: IntakeRun
   scope: () => { project: string; version: number; key: string }
   send: (cmd: IntakeCommand) => Promise<boolean>
   disabled: boolean
   live: boolean
-}) {
+}
+export function Work({ run, scope, send, disabled, live }: WorkProps) {
   const flow = run.workflow,
     plan = run.proposal,
     gate = flow?.gate
@@ -55,6 +142,12 @@ export function Work({
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [flow?.status])
+  if (
+    !plan &&
+    run.profile === 'test' &&
+    (run.status === 'ready' || (run.status === 'needs_input' && run.selection))
+  )
+    return <Composer run={run} scope={scope} send={send} disabled={disabled} />
   if (!plan || (!flow && run.status !== 'ready')) return null
   const expired = gate && now >= gate.expiresAt
   return (
@@ -74,6 +167,16 @@ export function Work({
           : 'Profilo Testo'}{' '}
         · {plan.parallel} worker max · {plan.seconds} s per controllo
       </p>
+      {plan.binding && (
+        <p>
+          Planner v{plan.binding.planner} · Validatore v{plan.binding.validator} · Esempio
+          verificabile{' '}
+          <code className="verbatim">
+            {JSON.stringify(plan.binding.selection.input)} →{' '}
+            {JSON.stringify(plan.binding.selection.expected)}
+          </code>
+        </p>
+      )}
       <ol>
         {plan.nodes.map((node) => (
           <li key={node.id}>
@@ -90,9 +193,10 @@ export function Work({
       {!flow && (
         <>
           <p>
-            Autorizza il piano su copie private della base, fino a due correzioni e i controlli
-            isolati con <code>node --test index.test.mjs</code>. La QA usa anche casi indipendenti.
-            La consegna richiede una decisione separata.
+            Verifica che piano ed esempio corrispondano alla richiesta e ai criteri. Autorizza il
+            piano su copie private della base, fino a due correzioni e i controlli isolati con{' '}
+            <code>node --test index.test.mjs</code>. La QA usa anche casi indipendenti. Il runner
+            prepara il test con il nome index.test.mjs. La consegna richiede una decisione separata.
           </p>
           <Button
             disabled={disabled}
@@ -109,7 +213,7 @@ export function Work({
           >
             Avvia piano locale
           </Button>
-          {live && (
+          {live && plan.binding?.source === 'standard' && (
             <details>
               <summary>Provider reale · T3 / Codex</summary>
               <p>

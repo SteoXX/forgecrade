@@ -1,4 +1,12 @@
-import { WorkPlan, WorkGate, WorkMode, WorkStep, Workflow } from './workflow.js'
+import {
+  TextSelection,
+  WorkResolution,
+  WorkPlan,
+  WorkGate,
+  WorkMode,
+  WorkStep,
+  Workflow,
+} from './workflow.js'
 import { z } from './shared.js'
 
 export const LocalId = z.uuid()
@@ -39,7 +47,15 @@ export const Registration = z.strictObject({
   root: z.string().regex(/^[a-f0-9]{64}$/),
 })
 export type Registration = z.infer<typeof Registration>
+const compose = z.strictObject({
+  ...scoped,
+  action: z.literal('compose'),
+  run: LocalId,
+  sha,
+  selection: TextSelection,
+})
 export const IntakeCommand = z.discriminatedUnion('action', [
+  compose,
   z.strictObject({ ...scoped, action: z.literal('configure'), profile: Profile }),
   z.strictObject({ ...scoped, action: z.literal('reset') }),
   z.strictObject({
@@ -89,7 +105,12 @@ export const ProjectResult = z.strictObject({
 export const ProjectEvent = z.strictObject({
   version: revision,
   at: time,
-  data: z.union([IntakeCommand, ProjectResult, WorkStep]),
+  data: z.union([
+    IntakeCommand,
+    compose.extend({ resolution: WorkResolution }),
+    ProjectResult,
+    WorkStep,
+  ]),
 })
 export type ProjectEvent = z.infer<typeof ProjectEvent>
 export const IntakeRun = z.strictObject({
@@ -110,6 +131,7 @@ export const IntakeRun = z.strictObject({
     'superseded',
     'workflow',
   ]),
+  selection: TextSelection.optional(),
   proposal: WorkPlan.optional(),
   workflow: Workflow.optional(),
   authorization: LocalId.optional(),
@@ -134,6 +156,7 @@ export const ProjectView = RegistryEntry.extend({
         'clarify',
         'authorize',
         'result',
+        'compose',
         'launch',
         'pause',
         'decide',

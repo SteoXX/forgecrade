@@ -9,9 +9,11 @@ import {
   workRef,
   workSeed,
   type IntakeRun,
+  type TextSelection,
   type WorkAttempt,
   type Workflow,
 } from '@forgecrade/contracts'
+import { selectedFiles } from '@forgecrade/domain'
 import { directory, env, gitOptions, ensure, regular } from '@forgecrade/runtime'
 
 const options = [
@@ -24,9 +26,9 @@ const options = [
 const sha = LocalBranch.shape.sha
 const publishScript = fileURLToPath(new URL('../../../scripts/publish-invoice.py', import.meta.url))
 type Recorded = Workflow['attempts'][number]
-export function outputFile(task: WorkAttempt['task']) {
+export function outputFile(task: WorkAttempt['task'], names: Names) {
   if (task === 'review' || task === 'qa') return
-  return task === 'examples' ? workFiles[1] : workFiles[0]
+  return task === 'examples' ? names[1] : names[0]
 }
 function execute(repo: string, args: string[], input?: Buffer | string, script = false) {
   return new Promise<Buffer>((resolve, reject) => {
@@ -59,14 +61,14 @@ async function object(repo: string, type: 'blob' | 'tree' | 'commit', id: string
   )
   return bytes
 }
-async function files(repo: string, commit: string) {
+async function files(repo: string, commit: string, names: Names) {
   const header = (await object(repo, 'commit', commit)).toString().split('\n')
   const tree = sha.parse(header[0]?.slice(5))
   await object(repo, 'tree', tree)
   const entries = (await git(repo, 'ls-tree', tree)).split('\n')
-  ensure(entries.length === workFiles.length)
+  ensure(entries.length === names.length)
   const content: string[] = []
-  for (const [index, name] of workFiles.entries()) {
+  for (const [index, name] of names.entries()) {
     const entry = /^100644 blob ([a-f0-9]{40})\t(.+)$/.exec(entries[index] ?? '')
     ensure(entry?.[2] === name)
     const data = await object(repo, 'blob', sha.parse(entry?.[1]))
@@ -80,13 +82,41 @@ async function files(repo: string, commit: string) {
   }
   return content
 }
-export async function checkSource(repo: string, run: IntakeRun) {
+type Names = NonNullable<ReturnType<typeof selectedFiles>>
+export function namesFor(run: IntakeRun) {
+  const selection = run.proposal?.binding?.selection
+  if (!selection) return workFiles
+  const names = selectedFiles(selection.files)
+  if (!names) throw new Error('Unsupported file pair')
+  return names
+}
+export async function inspectSource(
+  repo: string,
+  run: IntakeRun,
+  requested: TextSelection['files'],
+) {
+  const names = selectedFiles(requested)
+  if (!names) throw new Error('Unsupported file pair')
   ensure(
     (await git(repo, 'remote')) === '' &&
       (await git(repo, 'rev-parse', '--verify', 'refs/heads/' + run.branch)) === run.sha,
   )
-  const input = await files(repo, run.sha)
-  ensure(input.every((v, i) => v === workSeed[i]))
+  const input = await files(repo, run.sha, names)
+  const [module, suite] = input
+  if (!module || !suite) throw new Error('Missing input')
+  // Only a named identity function and an inert test placeholder are admitted.
+  // Local variants never enter the Codex bridge.
+  const identity = /^export function format\(([a-zA-Z]{1,16})\)\s*\{\s*return \1;?\s*\};?$/
+  const arrow = /^export const format\s*=\s*([a-zA-Z]{1,16})\s*=>\s*\1;?$/
+  ensure(identity.test(module.trim()) || arrow.test(module.trim()))
+  ensure(/^\/\/[ A-Za-z0-9._-]{1,160}$/.test(suite.trim()))
+  const standard = names === workFiles && input.every((v, i) => v === workSeed[i])
+  return { input, kind: standard ? ('standard' as const) : ('local' as const) }
+}
+export async function checkSource(repo: string, run: IntakeRun) {
+  const source = await inspectSource(repo, run, [...namesFor(run)])
+  ensure(source.kind === (run.proposal?.binding?.source ?? 'standard'))
+  return source.input
 }
 function stamp(paths: string[]) {
   return paths.map((path) => {
@@ -96,12 +126,14 @@ function stamp(paths: string[]) {
 }
 export class WorkGit {
   readonly repo: string
+  readonly names: Names
   constructor(
     readonly root: string,
     readonly source: string,
     readonly run: IntakeRun,
   ) {
     this.repo = join(root, 'repo')
+    this.names = namesFor(run)
   }
   async init() {
     mkdirSync(this.root, { mode: 0o700 })
@@ -109,9 +141,10 @@ export class WorkGit {
     await git(this.repo, 'init', '--template=', '-q', '-b', 'main', '--object-format=sha1')
     const base = this.run.sha
     // Only the pinned commit and its two known files enter the private object store.
-    for (const [index, name] of workFiles.entries())
-      writeFileSync(join(this.repo, name), workSeed[index] ?? '', { flag: 'wx' })
-    await git(this.repo, 'add', '--', ...workFiles)
+    const input = await checkSource(this.source, this.run)
+    for (const [index, name] of this.names.entries())
+      writeFileSync(join(this.repo, name), input[index] ?? '', { flag: 'wx' })
+    await git(this.repo, 'add', '--', ...this.names)
     const tree = await git(this.repo, 'write-tree')
     const commit = await object(this.source, 'commit', base)
     ensure(commit.toString().startsWith('tree ' + tree + '\n'))
@@ -128,7 +161,7 @@ export class WorkGit {
     const [a, b] = parents
     if (!a) throw new Error('Empty input')
     if (!b) return a
-    await Promise.all(parents.map((parent) => files(this.repo, parent)))
+    await Promise.all(parents.map((parent) => files(this.repo, parent, this.names)))
     const tree = sha.parse(await git(this.repo, 'merge-tree', '--write-tree', a, b))
     return sha.parse(
       await git(this.repo, 'commit-tree', tree, '-p', a, '-p', b, '-m', 'Join verified tasks'),
@@ -155,13 +188,13 @@ export class WorkGit {
         join(this.repo, '.git'),
     )
     ensure((await git(path, 'rev-parse', 'HEAD')) === a.input)
-    ensure(readdirSync(path).sort().join(',') === '.git,' + workFiles.join(','))
-    const content = await files(this.repo, commit ?? a.input)
-    for (const [i, name] of workFiles.entries()) {
+    ensure(readdirSync(path).sort().join(',') === '.git,' + this.names.join(','))
+    const content = await files(this.repo, commit ?? a.input, this.names)
+    for (const [i, name] of this.names.entries()) {
       const file = join(path, name)
       const s = lstatSync(file)
       ensure(s.isFile() && s.nlink === 1 && s.size > 0 && s.size <= 8192 && (s.mode & 0o111) === 0)
-      if (commit || name !== outputFile(a.task)) regular(file, content[i] ?? '')
+      if (commit || name !== outputFile(a.task, this.names)) regular(file, content[i] ?? '')
     }
     return content
   }
@@ -175,12 +208,12 @@ export class WorkGit {
       this.run.sha,
       candidate,
       '--',
-      ...workFiles,
+      ...this.names,
     )
   }
   async record(path: string, a: WorkAttempt) {
     await this.inspect(path, a)
-    const name = outputFile(a.task)
+    const name = outputFile(a.task, this.names)
     if (!name) throw new Error('Read-only task')
     const file = join(path, name)
     const bytes = readFileSync(file)
@@ -225,7 +258,7 @@ export class WorkGit {
       const path = this.path(a)
       const out = a.outcome
       if (!out) throw new Error('Missing evidence')
-      paths.push(path, ...workFiles.map((n) => join(path, n)))
+      paths.push(path, ...this.names.map((n) => join(path, n)))
       await this.inspect(path, a, out.commit)
       if (a.parents.length === 2) {
         ensure((await git(this.repo, 'show', '-s', '--format=%P', a.input)) === a.parents.join(' '))
@@ -241,7 +274,8 @@ export class WorkGit {
         )
         ensure((await git(this.repo, 'show', '-s', '--format=%P', out.commit)) === a.input)
         ensure(
-          (await git(this.repo, 'diff', '--name-only', a.input, out.commit)) === outputFile(a.task),
+          (await git(this.repo, 'diff', '--name-only', a.input, out.commit)) ===
+            outputFile(a.task, this.names),
         )
       }
     }
@@ -254,7 +288,7 @@ export class WorkGit {
     const candidate = gate.candidate
     const paths = flow.attempts.flatMap((a) => [
       this.path(a),
-      ...workFiles.map((n) => join(this.path(a), n)),
+      ...this.names.map((n) => join(this.path(a), n)),
     ])
     const snapshot = stamp(paths)
     await this.validate(flow)
@@ -267,7 +301,7 @@ export class WorkGit {
     )
     confirmIdentity()
     await execute(this.source, ['unpack-objects', '-q'], pack)
-    await files(this.source, candidate)
+    await files(this.source, candidate, this.names)
     confirmIdentity()
     await execute(
       this.source,
@@ -309,7 +343,7 @@ export class WorkGit {
       )
     }
     await stable()
-    await files(this.source, candidate)
+    await files(this.source, candidate, this.names)
     await stable()
   }
 }

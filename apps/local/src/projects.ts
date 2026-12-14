@@ -106,12 +106,18 @@ export class Projects {
         throw new Conflict('Check unavailable')
       inputs = await this.git.inputs(repo, run, signal)
     }
+    const resolution = cmd.action === 'compose' ? await this.workflows.compose(cmd) : undefined
     await this.workflows.preflight(cmd)
     // Only the identity check and the journal's version comparison run under the lock.
-    const next = this.journal.command(scope, cmd, () => {
-      validate()
-      this.workflows.guard(cmd)
-    })
+    const next = this.journal.command(
+      scope,
+      cmd,
+      () => {
+        validate()
+        this.workflows.guard(cmd)
+      },
+      resolution,
+    )
     if (next) this.workflows.start(cmd)
     if (next && cmd.action === 'authorize' && inputs) {
       const run = next.runs.find((r) => r.id === cmd.run)

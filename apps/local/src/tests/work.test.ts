@@ -4,8 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { briefs, workRef, IntakeCommand } from '@forgecrade/contracts'
-import { validateWork } from '@forgecrade/domain'
+import { workFiles, workRef, IntakeCommand, type TextSelection } from '@forgecrade/contracts'
+import { projectState, validateWork } from '@forgecrade/domain'
 import { Store } from '@forgecrade/store'
 import { LocalProjects } from '@forgecrade/runtime'
 import { Projects } from '../projects.js'
@@ -31,23 +31,30 @@ async function setup(t: TestContext, which = 2) {
   const state = () => store.projects.read(git.scope, project).state
   const scoped = () => ({ project, key: randomUUID(), version: state().version })
   await service.command(project, { ...scoped(), action: 'configure', profile: 'test' })
-  const brief = briefs[which]
-  assert.ok(brief)
+  const selection: TextSelection = {
+    operations: which === 0 ? ['spaces'] : which === 1 ? ['upper'] : ['spaces', 'upper'],
+    files: [...workFiles],
+    input: '  Alba  blu ',
+    expected: which === 0 ? 'Alba blu' : which === 1 ? '  ALBA  BLU ' : 'ALBA BLU',
+  }
   const run = randomUUID()
   const start = {
     ...scoped(),
     key: run,
     action: 'start',
     profile: 'test',
-    request: brief.request,
-    criteria: brief.criterion,
+    request: 'Prepara il titolo della scheda secondo l’esempio.',
+    criteria: 'Il titolo deve risultare ' + JSON.stringify(selection.expected),
     sha,
     branch: 'main',
     priority: 'normal',
     seconds: 5,
     question: '',
   } as const
-  const ready = (await service.command(project, start)).runs[0]
+  const intake = (await service.command(project, start)).runs[0]
+  assert.equal(intake?.proposal, undefined)
+  const compose = { ...scoped(), action: 'compose', run, sha, selection } as const
+  const ready = (await service.command(project, compose)).runs[0]
   assert.ok(ready?.proposal)
   const launch = {
     ...scoped(),
@@ -58,7 +65,22 @@ async function setup(t: TestContext, which = 2) {
     plan: ready.proposal,
   } as const
   const flow = () => state().runs[0]?.workflow
-  return { root, project, store, sample, git, service, sha, run, ready, launch, scoped, flow }
+  return {
+    root,
+    project,
+    store,
+    sample,
+    git,
+    service,
+    sha,
+    run,
+    ready,
+    launch,
+    scoped,
+    flow,
+    compose,
+    start,
+  }
 }
 
 test('planner rejects invalid edges, cycles, excess grants, budgets and ambiguous outputs before reservation', async (t) => {
@@ -85,7 +107,7 @@ test('planner rejects invalid edges, cycles, excess grants, budgets and ambiguou
     if (change === 'budget') copy.seconds = 15
     if (change === 'parallel') copy.parallel = 3
     if (change === 'command') Object.assign(first, { command: 'node' })
-    assert.throws(() => validateWork(ready, copy))
+    assert.throws(() => validateWork(ready, copy, project))
     await assert.rejects(service.command(project, { ...launch, plan: copy }))
     assert.equal(flow(), undefined)
   }
@@ -266,4 +288,204 @@ test('stop remains scoped to the displayed run after reservations advance its ve
   await service.command(project, pause)
   assert.equal(flow()?.reason, 'stopped')
   assert.equal(flow()?.attempts.length, 2)
+})
+
+test('persisted proposal is replayed without consulting the repository or accepting a new graph', async (t) => {
+  const { compose, ready, store, service, project, git, launch, flow, scoped } = await setup(t)
+  const { events, state } = store.projects.read(git.scope, project)
+  const stored = events.at(-1)?.data
+  assert.ok(stored && 'resolution' in stored && 'proposal' in stored.resolution)
+  assert.deepEqual(stored.resolution.proposal, ready.proposal)
+  assert.equal(ready.proposal?.binding?.validator, 2)
+  assert.equal(ready.proposal?.binding?.planner, 2)
+  assert.equal((await service.command(project, compose)).version, state.version)
+  await assert.rejects(
+    service.command(project, {
+      ...compose,
+      selection: { ...compose.selection, expected: 'Altro' },
+    }),
+  )
+  await assert.rejects(service.command(project, { ...compose, ...scoped() }))
+  assert.equal(IntakeCommand.safeParse(stored).success, false)
+  const binding = launch.plan.binding
+  assert.ok(binding)
+  for (const delta of [
+    { project: randomUUID() },
+    { run: randomUUID() },
+    { validator: 3 },
+    { planner: 3 },
+    { sha: 'd'.repeat(40) },
+    { selection: { ...binding.selection, expected: 'Altro' } },
+  ]) {
+    const plan = { ...launch.plan, binding: { ...binding, ...delta } }
+    assert.throws(() => validateWork(ready, plan, project))
+  }
+  assert.equal(flow(), undefined)
+  const backup = store.backup()
+  try {
+    backup.restore()
+  } finally {
+    backup.dispose()
+  }
+})
+test('unresolved operations, files, source and example cannot dispatch even a base check', async (t) => {
+  const { start, compose, project, service, scoped, store, git, launch } = await setup(t)
+  const run = randomUUID()
+  await service.command(project, { ...start, ...scoped(), key: run })
+  for (const selection of [
+    { ...compose.selection, operations: [] },
+    { ...compose.selection, files: [] },
+    { ...compose.selection, files: ['label.mjs', 'label.test.mjs'] },
+    { ...compose.selection, files: ['index.mjs', 'label.test.mjs'] },
+    { ...compose.selection, expected: 'Diverso' },
+    { ...compose.selection, operations: ['trim', 'spaces'] },
+  ]) {
+    const command = IntakeCommand.parse({ ...compose, ...scoped(), run, selection })
+    const state = await service.command(project, command)
+    const pending = state.runs[0]
+    assert.equal(pending?.status, 'needs_input')
+    assert.equal(pending?.proposal, undefined)
+    assert.equal(pending?.workflow, undefined)
+    await assert.rejects(service.command(project, { ...launch, ...scoped(), run }))
+    await assert.rejects(
+      service.command(project, {
+        ...scoped(),
+        action: 'authorize',
+        run,
+        sha: start.sha,
+        profile: 'test',
+      }),
+    )
+  }
+  assert.ok(store.projects.read(git.scope, project).events.every((e) => e.data.action !== 'step'))
+  const resolved = await service.command(project, {
+    ...compose,
+    ...scoped(),
+    run,
+    selection: {
+      operations: ['trim', 'lower'],
+      files: [...workFiles],
+      input: ' A  B ',
+      expected: 'a  b',
+    },
+  })
+  assert.deepEqual(
+    resolved.runs[0]?.proposal?.nodes.map((n) => n.id),
+    ['trim', 'lower', 'examples', 'qa', 'review'],
+  )
+})
+
+test('Fastify binds composition, launch, pause and decision to the registered project', async (t) => {
+  const { project: a, store, service, git, root, launch, compose, flow } = await setup(t)
+  textRepository(root, 'Other')
+  const { id: b } = await service.register({ root: git.scope, key: randomUUID(), name: 'Other' })
+  const { createServer } = await import('../server.js')
+  const { dashboard } = await import('../dashboard.js')
+  const { project } = await import('../service.js')
+  const { TaskService } = await import('../task.js')
+  const { ToyRepository, ToyPeer, InvoiceRepository } = await import('@forgecrade/runtime')
+  const toy = new ToyRepository(git.root)
+  const task = new TaskService(store.journal, toy, new ToyPeer(toy))
+  const board = dashboard(task, store.plans, new InvoiceRepository(git.root))
+  const app = createServer(
+    (id) => store.project(id),
+    project,
+    4317,
+    task,
+    board,
+    undefined,
+    service,
+  )
+  const host = '127.0.0.1:4317'
+  const path = '/api/beta/projects'
+  try {
+    const page = await app.inject({
+      url: '/beta',
+      headers: { host, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+    })
+    const cookie = String(page.headers['set-cookie']).split(';')[0]
+    assert.ok(cookie?.startsWith('forgecrade_beta='))
+    const headers = {
+      host,
+      cookie,
+      origin: 'http://' + host,
+      'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json',
+      'x-forgecrade': 'projects-v1',
+    }
+
+    const post = (id: string, payload: object) =>
+      app.inject({ method: 'POST', url: path + '/' + id, headers, payload })
+    for (const payload of [
+      compose,
+      launch,
+      { action: 'pause', run: launch.run, key: randomUUID(), version: 1, project: a },
+      {
+        action: 'decide',
+        run: launch.run,
+        key: randomUUID(),
+        version: 1,
+        project: a,
+        gate: { id: randomUUID(), candidate: launch.sha, expiresAt: Date.now() + 10000 },
+        choice: 'approve',
+      },
+    ]) {
+      const wrong = await post(b, payload)
+      assert.equal(wrong.statusCode, 409)
+      assert.equal(wrong.json().code, 'scope_mismatch')
+      assert.equal(
+        (await post(b, { ...payload, key: randomUUID(), project: b, version: 1 })).statusCode,
+        409,
+      )
+    }
+    const replay = await post(a, compose)
+    assert.equal(replay.statusCode, 200)
+    assert.deepEqual(replay.json().runs[0].proposal, launch.plan)
+    assert.equal(
+      (await post(a, { ...compose, resolution: { proposal: launch.plan } })).statusCode,
+      400,
+    )
+    assert.equal(
+      (
+        await post(a, {
+          ...launch,
+          plan: { ...launch.plan, binding: { ...launch.plan.binding, project: b } },
+        })
+      ).statusCode,
+      409,
+    )
+    const other = await app.inject({ url: path + '/' + b, headers: { host, cookie } })
+    assert.equal(other.statusCode, 200)
+    assert.equal(other.json().version, 1)
+    assert.ok(!other.body.includes(launch.run))
+    assert.equal(flow(), undefined)
+  } finally {
+    await app.close()
+  }
+})
+test('unversioned historical launches replay from their recorded graph only', async (t) => {
+  const { store, git, project, launch, run, start, service } = await setup(t, 1)
+  const { entry, events } = store.projects.read(git.scope, project)
+  const { binding: _binding, ...oldPlan } = launch.plan
+  const oldStart = {
+    ...start,
+    request: 'Converti in maiuscolo.',
+    criteria: 'Converti le lettere in maiuscolo senza cambiare gli spazi.',
+  }
+  const at = events.at(-1)?.at ?? Date.now()
+  const oldData = [
+    ...events.slice(0, 1),
+    { version: 3, at, data: oldStart },
+    { version: 4, at, data: { ...launch, version: 3, plan: oldPlan } },
+    {
+      version: 5,
+      at,
+      data: { action: 'pause' as const, version: 4, project, run, key: randomUUID() },
+    },
+  ]
+  const historical = projectState(entry, oldData).runs[0]
+  assert.deepEqual(historical?.workflow?.plan, oldPlan)
+  assert.equal(historical?.workflow?.status, 'paused')
+  assert.equal(projectState(entry, oldData.slice(0, 2)).runs[0]?.proposal, undefined)
+  await assert.rejects(service.command(project, { ...launch, plan: oldPlan }))
 })

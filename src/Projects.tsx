@@ -2,7 +2,6 @@ import { Work } from './Work'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { FolderGit2, GitBranch, Plus, RefreshCw } from 'lucide-react'
 import {
-  briefs,
   IntakeCommand,
   ProjectList,
   ProjectView,
@@ -29,6 +28,7 @@ const statuses = {
 }
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
+  compose: 'Proposta valutata',
   launch: 'Piano autorizzato',
   pause: 'Piano sospeso',
   decide: 'Decisione registrata',
@@ -267,7 +267,6 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   const base = data.branches.find((b) => b.branch === branch)
   const scope = () => ({ project: data.id, version: data.version, key: crypto.randomUUID() })
   const [invalid, setInvalid] = useState('')
-  const [template, setTemplate] = useState('')
   const running = data.runs.some(
     (r) =>
       r.status === 'checking' ||
@@ -301,7 +300,6 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           disabled={disabled || !run}
           onClick={() => {
             setId(null)
-            setTemplate('')
             setInvalid('')
           }}
         >
@@ -386,7 +384,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           send={send}
           scope={scope}
           live={!!data.liveWork}
-          disabled={disabled || (running && !run.workflow) || proposed !== data.profile}
+          disabled={disabled || (!run.workflow && (running || proposed !== data.profile))}
         />
       ) : (
         <form onSubmit={start}>
@@ -417,46 +415,13 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
               {base.node ? ' · Node suggerito dai file nel commit' : ''}
             </small>
           )}
-          {data.profile === 'test' && (
-            <details>
-              <summary>Profilo Testo · richieste per il planner</summary>
-              <p>
-                Solo per il progetto di prova con index.mjs e index.test.mjs nella versione
-                iniziale, senza remoti. Scegli un esempio per sostituire i due campi della bozza.
-              </p>
-              <label>
-                Esempio di richiesta
-                <select value={template} onChange={(e) => setTemplate(e.target.value)}>
-                  <option value="">Testo libero</option>
-                  {briefs.map((b, i) => (
-                    <option key={b.request} value={i}>
-                      {b.request}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </details>
-          )}
           <label>
             Richiesta originale
-            <textarea
-              key={'request' + template}
-              defaultValue={template ? briefs[Number(template)]?.request : ''}
-              name="request"
-              required
-              maxLength={4000}
-              rows={3}
-            />
+            <textarea name="request" required maxLength={4000} rows={3} />
           </label>
           <label>
             Criteri di accettazione
-            <textarea
-              key={'criteria' + template}
-              defaultValue={template ? briefs[Number(template)]?.criterion : ''}
-              name="criteria"
-              rows={2}
-              maxLength={2000}
-            />
+            <textarea name="criteria" rows={2} maxLength={2000} />
           </label>
           <label>
             Domanda bloccante (facoltativa)
@@ -545,7 +510,7 @@ function Run({
           <p className="verbatim">{item.answer}</p>
         </div>
       ))}
-      {run.pending && run.status === 'needs_input' && (
+      {run.pending && !run.selection && run.status === 'needs_input' && (
         <form
           key={run.answers.length}
           onSubmit={(event) => {
@@ -571,7 +536,7 @@ function Run({
         Profilo · <code>{profileCommands[profile]}</code>
       </p>
       <Work run={run} live={live} send={send} scope={scope} disabled={disabled} />
-      {run.status === 'ready' && profile !== 'intake' && (
+      {run.status === 'ready' && !run.selection && profile !== 'intake' && (
         <>
           <small>
             Verranno eseguiti i file del commit indicato, senza rete e senza modificare il checkout.

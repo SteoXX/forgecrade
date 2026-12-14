@@ -8,10 +8,10 @@ import {
   type IntakeRun,
   type WorkStep,
 } from '@forgecrade/contracts'
-import { readyTasks, validateWork, sameWork } from '@forgecrade/domain'
+import { readyTasks, validateWork, sameWork, proposeWork, selectionIssue } from '@forgecrade/domain'
 import { directory, ensure, type LocalProjects } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
-import { WorkGit, checkSource } from './work-git.js'
+import { WorkGit, checkSource, inspectSource } from './work-git.js'
 import { performWork, verifyReceipts } from './work-provider.js'
 
 type Step = WorkStep['step']
@@ -71,6 +71,20 @@ export class Workflows {
     if (gate.expiresAt <= Date.now()) this.invalidate(project, run, 'expired')
     return undefined
   }
+  async compose(cmd: Extract<IntakeCommand, { action: 'compose' }>) {
+    const { git, run, identify } = this.context(cmd.project, cmd.run)
+    ensure(
+      run.profile === 'test' &&
+        cmd.sha === run.sha &&
+        !run.proposal &&
+        (run.status === 'ready' || (run.status === 'needs_input' && !!run.selection)),
+    )
+    const source = selectionIssue(cmd.selection)
+      ? undefined
+      : await inspectSource(git.source, run, cmd.selection.files).catch(() => undefined)
+    identify()
+    return proposeWork(cmd.project, run, cmd.selection, source?.kind)
+  }
   async preflight(cmd: IntakeCommand) {
     if (cmd.action !== 'launch' && cmd.action !== 'decide') return
     const { git, run, identify } = this.context(cmd.project, cmd.run)
@@ -79,9 +93,10 @@ export class Workflows {
         !this.active &&
           run.status === 'ready' &&
           cmd.sha === run.sha &&
-          (cmd.mode === 'local' || this.live),
+          !!cmd.plan.binding &&
+          (cmd.mode === 'local' || (this.live && cmd.plan.binding.source === 'standard')),
       )
-      ensure(sameWork(validateWork(run, cmd.plan), run.proposal))
+      ensure(sameWork(validateWork(run, cmd.plan, cmd.project), run.proposal))
       await checkSource(git.source, run)
     } else if (cmd.choice === 'approve') {
       ensure(

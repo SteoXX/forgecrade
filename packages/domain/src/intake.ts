@@ -1,4 +1,11 @@
-import { advanceWork, proposeWork, runningWork, sameWork, validateWork } from './workflow.js'
+import {
+  advanceWork,
+  clarifications,
+  selectionIssue,
+  runningWork,
+  sameWork,
+  validateWork,
+} from './workflow.js'
 import type { IntakeRun, ProjectEvent, ProjectView } from '@forgecrade/contracts'
 import { Conflict } from './conflict.js'
 
@@ -76,20 +83,47 @@ export function projectState(
         }
         run.pending = pending(run)
         if (run.pending) run.status = 'needs_input'
-        const proposal = proposeWork(run)
-        if (proposal) run.proposal = proposal
         runs.set(run.id, run)
         break
       }
       case 'clarify': {
         const run = runs.get(data.run)
-        requireState(!!run && run.status === 'needs_input' && run.configuration === configuration)
+        requireState(
+          !!run &&
+            !run.selection &&
+            run.status === 'needs_input' &&
+            run.configuration === configuration,
+        )
         run.answers.push({ id: data.key, question: run.pending, answer: data.answer, at })
         run.pending = pending(run)
         if (!run.pending) {
           run.status = 'ready'
-          const proposal = proposeWork(run)
-          if (proposal) run.proposal = proposal
+        }
+        break
+      }
+      case 'compose': {
+        const run = runs.get(data.run)
+        requireState(
+          !!run &&
+            run.configuration === configuration &&
+            run.profile === 'test' &&
+            data.sha === run.sha &&
+            !run.proposal &&
+            (run.status === 'ready' || (run.status === 'needs_input' && !!run.selection)) &&
+            !pending(run),
+        )
+        if (!('resolution' in data)) throw new Conflict('Missing planner record')
+        run.selection = data.selection
+        const result = data.resolution
+        if ('issue' in result) {
+          requireState(result.issue === (selectionIssue(data.selection) ?? 'source'))
+          run.pending = clarifications[result.issue]
+          run.status = 'needs_input'
+        } else {
+          requireState(!!result.proposal.binding)
+          run.pending = ''
+          run.status = 'ready'
+          run.proposal = validateWork(run, result.proposal, entry.id)
         }
         break
       }
@@ -106,7 +140,9 @@ export function projectState(
         requireState(
           !Array.from(runs.values()).some((r) => r.status === 'checking' || runningWork(r)),
         )
-        const plan = validateWork(run, data.plan)
+        const plan = validateWork(run, data.plan, entry.id)
+        if (!plan.binding && !run.proposal) run.proposal = plan
+        requireState(data.mode === 'local' || !plan.binding || plan.binding.source === 'standard')
         requireState(sameWork(plan, run.proposal))
         run.workflow = {
           mode: data.mode,
@@ -148,6 +184,7 @@ export function projectState(
             run.status === 'ready' &&
             run.configuration === configuration &&
             run.sha === data.sha &&
+            !run.selection &&
             run.profile === data.profile &&
             state.profile === data.profile,
         )

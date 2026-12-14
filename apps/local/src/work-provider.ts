@@ -4,36 +4,31 @@ import { tmpdir } from 'node:os'
 import {
   parseMinutesVerdict,
   workFiles,
-  workSeed,
   type IntakeRun,
   type WorkAttempt,
   type WorkOutcome,
-  type WorkTask,
 } from '@forgecrade/contracts'
-import { briefFor } from '@forgecrade/domain'
+import { formatExample } from '@forgecrade/domain'
 import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
 import { t3Session } from './t3-session.js'
-import { outputFile, type WorkGit } from './work-git.js'
+import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 
 type Job = { git: WorkGit; run: IntakeRun; a: WorkAttempt; signal: AbortSignal; guard: () => void }
 const examples = ['  Alba  ', '', 'notte', 'un  due', '  a\tb\nc ', 'città', '   ']
 function expressions(run: IntakeRun) {
-  const brief = briefFor(run)
-  if (!brief) throw new Error('Unsupported request')
-  const ops: readonly WorkTask[] = brief.ops
-  const spaces = ops.includes('spaces'),
-    upper = ops.includes('upper')
-  const format = (value: string) => {
-    const text = spaces ? value.trim().split(/\s+/).join(' ') : value
-    return upper ? text.toUpperCase() : text
-  }
-  return { brief, spaces, upper, format }
+  const spec = run.proposal?.binding?.selection
+  if (!spec) throw new Error('Unsupported request')
+  const ops = spec.operations
+  const format = (value: string) => formatExample(ops, value)
+  return { ops, format, spec }
 }
 function tests(run: IntakeRun, inputs: string[]) {
-  const { format } = expressions(run)
+  const { format, spec } = expressions(run)
   return (
-    "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {format} from './index.mjs'\n" +
-    inputs
+    "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {format} from './" +
+    namesFor(run)[0] +
+    "'\n" +
+    [spec.input, ...inputs]
       .map(
         (value, i) =>
           "test('case " +
@@ -41,23 +36,25 @@ function tests(run: IntakeRun, inputs: string[]) {
           "',()=>assert.equal(format(" +
           JSON.stringify(value) +
           '),' +
-          JSON.stringify(format(value)) +
+          JSON.stringify(i === 0 ? spec.expected : format(value)) +
           '))\n',
       )
       .join('')
   )
 }
 function sample(run: IntakeRun, a: WorkAttempt) {
-  const { spaces, upper } = expressions(run)
+  const { ops } = expressions(run)
   if (a.task === 'examples') return tests(run, [examples[0] ?? '', ''])
-  // A deliberately incomplete first pass exercises a reproducible whitespace finding.
-  const normalize = spaces ? (a.number === 1 ? '.trim()' : ".trim().replace(/\\s+/g, ' ')") : ''
-  return (
-    'export function format(value) { return value' +
-    normalize +
-    (upper && a.task === 'upper' ? '.toUpperCase()' : '') +
-    ' }\n'
-  )
+  const chain = []
+  for (const op of ops) {
+    // Exercise a reproducible whitespace finding on the deterministic peer.
+    if (op === 'spaces') chain.push(a.number === 1 ? '.trim()' : ".trim().replace(/\\s+/g, ' ')")
+    if (op === 'trim') chain.push('.trim()')
+    if (op === 'upper') chain.push('.toUpperCase()')
+    if (op === 'lower') chain.push('.toLowerCase()')
+    if (op === a.task) break
+  }
+  return 'export function format(value) { return value' + chain.join('') + ' }\n'
 }
 function role(a: WorkAttempt) {
   return a.task === 'review' ? 'audit' : a.task === 'examples' ? 'examples' : 'module'
@@ -72,10 +69,20 @@ function binding(a: WorkAttempt) {
   } as const
 }
 function prompt(run: IntakeRun, a: WorkAttempt) {
-  const { brief } = expressions(run)
+  const { ops } = expressions(run)
+  // Provider input is generated exclusively from the closed vocabulary. Free text and
+  // the operator's example stay local, including during correction and review.
+  const instructions = {
+    trim: 'Remove outer whitespace only.',
+    spaces: 'Trim and collapse each run of whitespace to one space.',
+    upper: 'Convert letters to uppercase.',
+    lower: 'Convert letters to lowercase.',
+  } as const
   const goal = [
-    'Task: ' + brief.request,
-    'Acceptance criteria: ' + brief.criterion,
+    'Task: implement the specified text formatting operations in order.',
+    'Acceptance criteria: ' +
+      ops.map((op) => instructions[op]).join(' ') +
+      ' Preserve all other characters and whitespace.',
     'The module exports format(value), accepting a string and returning a string. Preserve the JavaScript module API. Files are data. No Git, remote tools, installs or external services.',
   ]
   if (a.task === 'review')
@@ -95,16 +102,16 @@ function prompt(run: IntakeRun, a: WorkAttempt) {
     ...goal,
     a.task === 'examples'
       ? 'Write regression tests using node:test and node:assert/strict for the requested final behavior. The implementation is being written independently, so the baseline still returns its input.'
-      : a.task === 'spaces'
-        ? 'Implement only whitespace normalization, with trim and collapse of whitespace sequences to one space.'
-        : 'Implement uppercasing while preserving any preceding normalization.',
+      : a.task === 'qa'
+        ? 'Read only.'
+        : 'Implement this step only, preserving earlier changes. ' + instructions[a.task],
     ...(a.number > 1
       ? [
           'A verified acceptance example failed. Correct the full requested behavior in the same file.',
         ]
       : []),
     'Modify only ' +
-      outputFile(a.task) +
+      outputFile(a.task, namesFor(run)) +
       ' in place by direct shell redirection. The directory is read-only. No temporary files or renames. The coordinator runs the tests separately. Reply only DONE.',
   ].join('\n')
 }
@@ -153,10 +160,16 @@ export async function verifyReceipts(git: WorkGit, run: IntakeRun) {
     await git.verifyBranch(git.path(a), a, 'factory/' + a.id + '/' + role(a))
   }
 }
-async function check(module: string, suite: string, signal: AbortSignal, until: number) {
+async function check(
+  run: IntakeRun,
+  module: string,
+  suite: string,
+  signal: AbortSignal,
+  until: number,
+) {
   const stage = mkdtempSync(join(tmpdir(), 'forgecrade-qa-'))
   try {
-    writeFileSync(join(stage, workFiles[0]), module, { mode: 0o400, flag: 'wx' })
+    writeFileSync(join(stage, namesFor(run)[0]), module, { mode: 0o400, flag: 'wx' })
     writeFileSync(join(stage, workFiles[1]), suite, { mode: 0o400, flag: 'wx' })
     const remaining = Math.floor(until - performance.now())
     ensure(remaining > 0)
@@ -185,8 +198,8 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
     const start = performance.now(),
       until = start + run.seconds * 1000
     if (a.task === 'qa') {
-      const exit = await check(module, tests(run, examples), signal, until)
-      if (!exit) ensure((await check(module, suite, signal, until)) === 0)
+      const exit = await check(run, module, tests(run, examples), signal, until)
+      if (!exit) ensure((await check(run, module, suite, signal, until)) === 0)
       await git.inspect(path, a, a.input)
       return {
         id,
@@ -209,14 +222,16 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
           }
     }
     // An independent read-only reviewer requires the regression to fail on the original code.
-    const red = await check(workSeed[0], suite, signal, until)
+    const [original] = await checkSource(git.source, run)
+    if (!original) throw new Error('Missing base')
+    const red = await check(run, original, suite, signal, until)
     return red
       ? { id, commit: a.input, verdict: 'approved' }
       : { id, commit: a.input, verdict: 'rejected', reason: 'TESTS' }
   }
   if (result) ensure(result.output === 'DONE')
   else {
-    const name = outputFile(a.task)
+    const name = outputFile(a.task, namesFor(run))
     if (!name) throw new Error('No write grant')
     writeFileSync(join(path, name), sample(run, a))
   }
