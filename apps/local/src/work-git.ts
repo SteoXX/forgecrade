@@ -26,8 +26,9 @@ const options = [
 const sha = LocalBranch.shape.sha
 const publishScript = fileURLToPath(new URL('../../../scripts/publish-invoice.py', import.meta.url))
 type Recorded = Workflow['attempts'][number]
-export function outputFile(task: WorkAttempt['task'], names: Names) {
-  if (task === 'review' || task === 'qa') return
+type Inspection = { input: string; task: WorkAttempt['task'] | 'suggest' }
+export function outputFile(task: Inspection['task'], names: Names) {
+  if (task === 'review' || task === 'qa' || task === 'suggest') return
   return task === 'examples' ? names[1] : names[0]
 }
 function execute(repo: string, args: string[], input?: Buffer | string, script = false) {
@@ -178,11 +179,11 @@ export class WorkGit {
       ? join(this.root, a.id, 't3-runtime/worktrees/repo', turn.worktree)
       : join(this.root, a.id)
   }
-  async verifyBranch(path: string, a: WorkAttempt, branch: string) {
+  async verifyBranch(path: string, a: Inspection, branch: string) {
     ensure((await git(path, 'symbolic-ref', 'HEAD')) === 'refs/heads/' + branch)
     await this.inspect(path, a)
   }
-  async inspect(path: string, a: WorkAttempt, commit?: string) {
+  async inspect(path: string, a: Inspection, commit?: string) {
     ensure(
       (await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')) ===
         join(this.repo, '.git'),

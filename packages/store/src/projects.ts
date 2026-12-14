@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, randomInt } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   IntakeCommand,
@@ -10,8 +10,9 @@ import {
   type CheckResult,
   type WorkStep,
   type WorkResolution,
+  type SuggestionResult,
 } from '@forgecrade/contracts'
-import { Conflict, projectState } from '@forgecrade/domain'
+import { Conflict, projectState, plannerContext } from '@forgecrade/domain'
 import { transaction } from './migrations.js'
 
 export class ProjectJournal {
@@ -54,6 +55,9 @@ export class ProjectJournal {
   read(root: string, id: string) {
     return readProject(this.db, root, id)
   }
+  suggested(root: string, data: SuggestionResult) {
+    return this.write(() => this.append(root, data))
+  }
   step(root: string, project: string, run: string, make: (at: number) => WorkStep['step']) {
     return this.write(() => {
       const at = this.clock()
@@ -63,7 +67,7 @@ export class ProjectJournal {
   private append(root: string, data: ProjectEvent['data'], at = this.clock()) {
     const { entry, events } = this.read(root, data.project)
     const event = ProjectEvent.parse({ version: events.length + 2, at, data })
-    const next = projectState(entry, [...events, event])
+    const next = projectState({ ...entry, root }, [...events, event])
     this.db
       .prepare('INSERT INTO project_events(project,version,at,key,body) VALUES(?,?,?,?,?)')
       .run(
@@ -79,7 +83,12 @@ export class ProjectJournal {
     const previous = this.db.prepare('SELECT body FROM project_events WHERE key=?').get(cmd.key)
     if (!previous) return false
     if (typeof previous.body !== 'string') throw new Conflict('Key conflict')
-    if (cmd.action === 'compose') {
+    if (cmd.action === 'suggest') {
+      const data = ProjectEvent.shape.data.parse(JSON.parse(previous.body))
+      if (!('reservation' in data)) throw new Conflict('Key conflict')
+      const { reservation: _reservation, ...original } = data
+      if (!isDeepStrictEqual(original, cmd)) throw new Conflict('Key conflict')
+    } else if (cmd.action === 'compose') {
       const data = ProjectEvent.shape.data.parse(JSON.parse(previous.body))
       if (!('resolution' in data)) throw new Conflict('Key conflict')
       const { resolution: _resolution, ...original } = data
@@ -95,6 +104,22 @@ export class ProjectJournal {
         return undefined
       }
       check()
+      if (cmd.action === 'suggest') {
+        const { entry, state } = this.read(root, cmd.project)
+        const run = state.runs.find((r) => r.id === cmd.run)
+        if (!run) throw new Conflict('Missing request')
+        return this.append(root, {
+          ...cmd,
+          reservation: {
+            role: 'suggest',
+            version: 1,
+            turns: 1,
+            id: randomUUID(),
+            token: randomInt(1, 2147483647),
+            context: plannerContext({ ...entry, root }, run, cmd),
+          },
+        })
+      }
       if (cmd.action === 'compose') {
         if (!resolution) throw new Conflict('Missing proposal')
         return this.append(root, { ...cmd, resolution })
@@ -139,5 +164,5 @@ export function readProject(db: DatabaseSync, root: string, id: string) {
         throw new Conflict('Inconsistent event key')
       return event
     })
-  return { entry, events, state: projectState(entry, events) }
+  return { entry, events, state: projectState({ ...entry, root }, events) }
 }

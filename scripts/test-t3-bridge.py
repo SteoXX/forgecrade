@@ -18,6 +18,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(grants("module"), {"index.mjs": True, "index.test.mjs": False})
         self.assertEqual(grants("examples"), {"index.mjs": False, "index.test.mjs": True})
         self.assertFalse(any(grants("audit").values()))
+        self.assertEqual(grants("suggest"), {"index.mjs": False, "index.test.mjs": False})
         self.assertFalse(any(grants("inspect").values()))
         with self.assertRaises(ValueError):
             grants("unknown")

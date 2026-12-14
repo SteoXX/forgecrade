@@ -162,3 +162,14 @@
   overflow-wrap: anywhere;
   font-size: 0.875rem;
 }
+.projects label.scope-check {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+.projects .scope-check input {
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: var(--active);
+}

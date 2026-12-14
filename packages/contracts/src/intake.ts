@@ -1,4 +1,11 @@
 import {
+  Planning,
+  Reservation,
+  suggestionFiles,
+  SuggestionResult,
+  Confirmation,
+} from './suggestion.js'
+import {
   TextSelection,
   WorkResolution,
   WorkPlan,
@@ -54,7 +61,16 @@ const compose = z.strictObject({
   sha,
   selection: TextSelection,
 })
+const suggest = z.strictObject({
+  ...scoped,
+  action: z.literal('suggest'),
+  run: LocalId,
+  sha,
+  files: suggestionFiles,
+  mode: WorkMode,
+})
 export const IntakeCommand = z.discriminatedUnion('action', [
+  suggest,
   compose,
   z.strictObject({ ...scoped, action: z.literal('configure'), profile: Profile }),
   z.strictObject({ ...scoped, action: z.literal('reset') }),
@@ -65,6 +81,7 @@ export const IntakeCommand = z.discriminatedUnion('action', [
     sha,
     mode: WorkMode,
     plan: WorkPlan,
+    confirmation: Confirmation.optional(),
   }),
   z.strictObject({ ...scoped, action: z.literal('pause'), run: LocalId }),
   z.strictObject({
@@ -108,6 +125,8 @@ export const ProjectEvent = z.strictObject({
   data: z.union([
     IntakeCommand,
     compose.extend({ resolution: WorkResolution }),
+    suggest.extend({ reservation: Reservation }),
+    SuggestionResult,
     ProjectResult,
     WorkStep,
   ]),
@@ -124,6 +143,7 @@ export const IntakeRun = z.strictObject({
     'needs_input',
     'ready',
     'checking',
+    'planning',
     'passed',
     'failed',
     'interrupted',
@@ -131,6 +151,8 @@ export const IntakeRun = z.strictObject({
     'superseded',
     'workflow',
   ]),
+  planning: Planning.optional(),
+  previewBlocked: z.literal(true).optional(),
   selection: TextSelection.optional(),
   proposal: WorkPlan.optional(),
   workflow: Workflow.optional(),
@@ -157,6 +179,8 @@ export const ProjectView = RegistryEntry.extend({
         'authorize',
         'result',
         'compose',
+        'suggest',
+        'suggested',
         'launch',
         'pause',
         'decide',

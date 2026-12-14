@@ -1,3 +1,4 @@
+import type { PeerSuggestion } from './suggestion.js'
 import { Workflows } from './workflow.js'
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -35,8 +36,9 @@ export class Projects {
     private readonly git: LocalProjects,
     private readonly signal: AbortSignal,
     live = false,
+    peer?: PeerSuggestion,
   ) {
-    this.workflows = new Workflows(journal, git, signal, live)
+    this.workflows = new Workflows(journal, git, signal, live, peer)
   }
   private deadline() {
     return AbortSignal.any([this.signal, AbortSignal.timeout(4000)])
@@ -70,7 +72,13 @@ export class Projects {
     const { state, branches } = await this.open(id, this.deadline())
     const gated = state.runs.find((run) => run.workflow?.status === 'gate')
     const diff = gated ? await this.workflows.observe(id, gated) : undefined
-    const current = gated ? this.journal.read(this.git.scope, id).state : state
+    const preview = state.runs.filter((run) => run.status === 'ready' && run.planning?.digest)
+    const verified = new Set<string>()
+    for (const run of preview) if (await this.workflows.preview(id, run)) verified.add(run.id)
+    const current = gated || preview.length ? this.journal.read(this.git.scope, id).state : state
+    for (const run of current.runs)
+      if (run.status === 'ready' && run.planning?.digest && !verified.has(run.id))
+        run.previewBlocked = true
     const reviewed = current.runs.find((run) => run.id === gated?.id)?.workflow
     if (diff && reviewed?.status === 'gate' && reviewed.gate?.id === gated?.workflow?.gate?.id)
       reviewed.diff = diff
@@ -86,12 +94,7 @@ export class Projects {
     const scope = this.git.scope
     const signal = this.deadline()
     const { repo, state, branches, validate } = await this.open(id, signal)
-    if (this.journal.replayed(cmd))
-      return ProjectView.parse({
-        ...(this.workflows.live && { liveWork: true }),
-        ...state,
-        branches,
-      })
+    if (this.journal.replayed(cmd)) return this.read(id)
     if (state.version !== cmd.version && cmd.action !== 'pause') throw new Conflict('Stale request')
     if (
       cmd.action === 'start' &&
@@ -129,6 +132,7 @@ export class Projects {
         .finally(() => this.active.delete(work))
       this.active.add(work)
     }
+    if (next?.runs.some((r) => r.status === 'ready' && r.planning?.digest)) return this.read(id)
     return ProjectView.parse({
       ...(this.workflows.live && { liveWork: true }),
       ...(next ?? this.journal.read(scope, id).state),

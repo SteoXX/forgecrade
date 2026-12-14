@@ -1,3 +1,4 @@
+import { openPlanning, finishPlanning, verifyConfirmation } from './suggestion.js'
 import {
   advanceWork,
   clarifications,
@@ -24,7 +25,7 @@ function pending(run: IntakeRun) {
 // Version 1 is the immutable registration. Every command or outcome advances
 // the project version, including changes to the execution policy.
 export function projectState(
-  entry: { id: string; name: string; at: number },
+  entry: { id: string; name: string; at: number; root?: string; identity?: string },
   events: ProjectEvent[],
 ) {
   const state: Omit<ProjectView, 'branches'> = {
@@ -42,6 +43,7 @@ export function projectState(
       entry.id === data.project &&
         version === state.version + 1 &&
         (data.action === 'result' ||
+          data.action === 'suggested' ||
           data.action === 'step' ||
           data.version === state.version ||
           (data.action === 'pause' && data.version < state.version)),
@@ -90,6 +92,7 @@ export function projectState(
         const run = runs.get(data.run)
         requireState(
           !!run &&
+            !run.planning &&
             !run.selection &&
             run.status === 'needs_input' &&
             run.configuration === configuration,
@@ -101,6 +104,21 @@ export function projectState(
         }
         break
       }
+      case 'suggest': {
+        const run = runs.get(data.run)
+        requireState(!!run && run.configuration === configuration && 'reservation' in data)
+        requireState(
+          !Array.from(runs.values()).some((r) => r.status === 'checking' || runningWork(r)),
+        )
+        openPlanning(entry, run, data, data.reservation, at)
+        break
+      }
+      case 'suggested': {
+        const run = runs.get(data.run)
+        requireState(!!run && run.configuration === configuration)
+        finishPlanning(run, data, at)
+        break
+      }
       case 'compose': {
         const run = runs.get(data.run)
         requireState(
@@ -108,6 +126,7 @@ export function projectState(
             run.configuration === configuration &&
             run.profile === 'test' &&
             data.sha === run.sha &&
+            !run.planning &&
             !run.proposal &&
             (run.status === 'ready' || (run.status === 'needs_input' && !!run.selection)) &&
             !pending(run),
@@ -116,7 +135,11 @@ export function projectState(
         run.selection = data.selection
         const result = data.resolution
         if ('issue' in result) {
-          requireState(result.issue === (selectionIssue(data.selection) ?? 'source'))
+          const issue = selectionIssue(data.selection)
+          // Older v2 journals asked for clarification on a whitespace-only input.
+          const priorWhitespace =
+            result.issue === 'example' && !issue && !data.selection.input.trim()
+          requireState(priorWhitespace || result.issue === (issue ?? 'source'))
           run.pending = clarifications[result.issue]
           run.status = 'needs_input'
         } else {
@@ -140,6 +163,7 @@ export function projectState(
         requireState(
           !Array.from(runs.values()).some((r) => r.status === 'checking' || runningWork(r)),
         )
+        verifyConfirmation(run, data)
         const plan = validateWork(run, data.plan, entry.id)
         if (!plan.binding && !run.proposal) run.proposal = plan
         requireState(data.mode === 'local' || !plan.binding || plan.binding.source === 'standard')
@@ -184,6 +208,7 @@ export function projectState(
             run.status === 'ready' &&
             run.configuration === configuration &&
             run.sha === data.sha &&
+            !run.planning &&
             !run.selection &&
             run.profile === data.profile &&
             state.profile === data.profile,

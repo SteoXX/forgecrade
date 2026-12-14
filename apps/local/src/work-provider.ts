@@ -200,13 +200,14 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
     if (a.task === 'qa') {
       const exit = await check(run, module, tests(run, examples), signal, until)
       if (!exit) ensure((await check(run, module, suite, signal, until)) === 0)
+      const durationMs = Math.ceil(performance.now() - start)
       await git.inspect(path, a, a.input)
       return {
         id,
         commit: a.input,
         verdict: exit ? 'logic' : 'passed',
         exit,
-        durationMs: Math.ceil(performance.now() - start),
+        durationMs,
       }
     }
     if (result) {

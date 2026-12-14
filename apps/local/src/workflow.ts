@@ -1,3 +1,4 @@
+import { suggest, verifySuggestion, peerSuggestion, type PeerSuggestion } from './suggestion.js'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -7,8 +8,16 @@ import {
   type IntakeCommand,
   type IntakeRun,
   type WorkStep,
+  type SuggestionResult,
 } from '@forgecrade/contracts'
-import { readyTasks, validateWork, sameWork, proposeWork, selectionIssue } from '@forgecrade/domain'
+import {
+  readyTasks,
+  validateWork,
+  sameWork,
+  proposeWork,
+  selectionIssue,
+  verifyConfirmation,
+} from '@forgecrade/domain'
 import { directory, ensure, type LocalProjects } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 import { WorkGit, checkSource, inspectSource } from './work-git.js'
@@ -23,6 +32,7 @@ export class Workflows {
     private local: LocalProjects,
     private lifetime: AbortSignal,
     readonly live: boolean,
+    private peer: PeerSuggestion = peerSuggestion,
   ) {
     this.root = join(dirname(journal.databasePath), 'workflows')
     mkdirSync(this.root, { recursive: true, mode: 0o700 })
@@ -43,6 +53,7 @@ export class Workflows {
     if (!run.workflow) throw new Error('Unknown work')
     await checkSource(git.source, run)
     await git.validate(run.workflow)
+    await verifySuggestion(git, run)
     await verifyReceipts(git, run)
   }
   private invalidate(project: string, run: IntakeRun, reason: 'conflict' | 'expired') {
@@ -76,6 +87,7 @@ export class Workflows {
     ensure(
       run.profile === 'test' &&
         cmd.sha === run.sha &&
+        !run.planning &&
         !run.proposal &&
         (run.status === 'ready' || (run.status === 'needs_input' && !!run.selection)),
     )
@@ -96,7 +108,9 @@ export class Workflows {
           !!cmd.plan.binding &&
           (cmd.mode === 'local' || (this.live && cmd.plan.binding.source === 'standard')),
       )
+      verifyConfirmation(run, cmd)
       ensure(sameWork(validateWork(run, cmd.plan, cmd.project), run.proposal))
+      await verifySuggestion(git, run)
       await checkSource(git.source, run)
     } else if (cmd.choice === 'approve') {
       ensure(
@@ -112,23 +126,35 @@ export class Workflows {
     identify()
   }
   guard(cmd: IntakeCommand) {
+    if (cmd.action === 'suggest') ensure(!this.active && (cmd.mode === 'local' || this.live))
     if (cmd.action === 'launch' || (cmd.action === 'decide' && cmd.choice === 'approve'))
       ensure(!this.active)
     this.lifetime.throwIfAborted()
   }
   start(cmd: IntakeCommand) {
     if (cmd.action === 'pause' && this.active?.run === cmd.run) this.active.controller.abort()
-    if (cmd.action !== 'launch' && !(cmd.action === 'decide' && cmd.choice === 'approve')) return
+    if (
+      cmd.action !== 'suggest' &&
+      cmd.action !== 'launch' &&
+      !(cmd.action === 'decide' && cmd.choice === 'approve')
+    )
+      return
     const project = cmd.project,
       run = cmd.run
     const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, this.lifetime, AbortSignal.timeout(720000)])
+    const signal = AbortSignal.any([
+      controller.signal,
+      this.lifetime,
+      AbortSignal.timeout(cmd.action === 'suggest' ? 180000 : 720000),
+    ])
     const work = Promise.resolve()
       .then(async () => {
-        if (cmd.action === 'launch') await this.execute(project, run, signal)
+        if (cmd.action === 'suggest') await this.plan(project, run, signal)
+        else if (cmd.action === 'launch') await this.execute(project, run, signal)
         else {
           const { git, run: request, identify } = this.context(project, run)
           if (request.workflow?.status !== 'approved') throw new Error('Missing gate')
+          await verifySuggestion(git, request)
           await verifyReceipts(git, request)
           await git.publish(request.workflow, () => {
             signal.throwIfAborted()
@@ -141,9 +167,12 @@ export class Workflows {
         controller.abort()
         for (let n = 0; n < 12; n++) {
           try {
-            const current = this.journal
+            const request = this.journal
               .read(this.local.scope, project)
-              .state.runs.find((r) => r.id === run)?.workflow
+              .state.runs.find((r) => r.id === run)
+            if (request?.status === 'planning')
+              this.recordPlan(project, request, { issue: 'unconfirmed' })
+            const current = request?.workflow
             if (current && ['running', 'approved'].includes(current.status))
               this.step(project, run, { kind: 'hold', reason: 'ambiguous' })
             return
@@ -156,6 +185,46 @@ export class Workflows {
         if (this.active?.run === run) this.active = undefined
       })
     this.active = { run, controller, work }
+  }
+  private recordPlan(project: string, run: IntakeRun, result: SuggestionResult['result']) {
+    const p = run.planning
+    if (!p) throw new Error('Missing reservation')
+    this.journal.suggested(this.local.scope, {
+      action: 'suggested',
+      project,
+      run: run.id,
+      id: p.id,
+      context: p.context,
+      token: p.token,
+      result,
+    })
+  }
+  private async plan(project: string, id: string, signal: AbortSignal) {
+    const { git, run } = this.context(project, id)
+    const p = run.planning
+    if (!p) throw new Error('Missing reservation')
+    const guard = () => {
+      signal.throwIfAborted()
+      const current = this.context(project, id).run
+      ensure(
+        current.status === 'planning' && sameWork(current.planning, p) && Date.now() < p.expiresAt,
+      )
+    }
+    guard()
+    const result = await suggest(project, git, p, signal, guard, this.peer)
+    guard()
+    this.recordPlan(project, run, result)
+  }
+  async preview(project: string, run: IntakeRun) {
+    try {
+      const { git, identify } = this.context(project, run.id)
+      await checkSource(git.source, run)
+      await verifySuggestion(git, run)
+      identify()
+      return true
+    } catch {
+      return false
+    }
   }
   private async execute(project: string, id: string, signal: AbortSignal) {
     const { git } = this.context(project, id)
@@ -208,6 +277,7 @@ export class Workflows {
     }
   }
   recover(project: string, run: IntakeRun) {
+    if (run.status === 'planning') this.recordPlan(project, run, { issue: 'unconfirmed' })
     const flow = run.workflow
     if (!flow) return
     // No automatic re-dispatch after process loss, including an uncertain publication.

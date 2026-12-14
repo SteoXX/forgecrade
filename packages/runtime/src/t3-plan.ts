@@ -15,7 +15,13 @@ import {
 } from 'node:fs'
 import { setTimeout } from 'node:timers/promises'
 import { z } from 'zod'
-import { CandidateReview, PlanTurn, parseMinutesVerdict, type Job } from '@forgecrade/contracts'
+import {
+  CandidateReview,
+  PlanTurn,
+  parseSuggestion,
+  parseMinutesVerdict,
+  type Job,
+} from '@forgecrade/contracts'
 import { same, type Plan } from '@forgecrade/domain'
 import { withFixtureLock } from './fixture-lock.js'
 import { InvoiceRepository, agentBranch } from './invoice.js'
@@ -65,7 +71,7 @@ const intent = z.strictObject({
   key: z
     .string()
     .regex(
-      /^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect|module|examples|audit)$/,
+      /^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect|module|examples|audit|suggest)$/,
     ),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
@@ -326,6 +332,7 @@ export class T3Turns {
           // Never persist arbitrary reviewer prose as a Minutes receipt.
           if (binding.key.endsWith('-inspect') || binding.key.endsWith('-audit'))
             parseMinutesVerdict(result.output, binding.sha)
+          if (binding.key.endsWith('-suggest')) parseSuggestion(result.output)
           if (binding.key.endsWith('-module') || binding.key.endsWith('-examples'))
             ensure(result.output === 'DONE')
           withFixtureLock(
