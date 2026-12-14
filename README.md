@@ -1,5 +1,7 @@
 # Forgecrade
 
+Il [candidato locale 1.0.0-rc.1](docs/M11.md) include una procedura Linux da copia pulita, il controllo dei prerequisiti e tre prove dalla Dashboard. Il profilo sintetico è ripetibile offline con cache pronta. Nel confronto reale con Codex un piano su tre ha completato la consegna locale. Gli altri due sono sospesi.
+
 ## Avvio locale
 
 Su Linux usa Node.js 22.22.1, pnpm 11.25.0, Git con `merge-tree --write-tree` e `flock`. Esegui i comandi dalla radice del progetto. Al primo avvio, o dopo una modifica alle dipendenze, installa dal lockfile e verifica la migrazione SQLite.
