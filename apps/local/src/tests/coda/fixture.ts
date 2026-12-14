@@ -481,7 +481,15 @@ function verifyAncestry(graph: GitGraph, tip: string) {
     if (!tree) throw new Error('Invalid Coda commit tree')
     objectBytes(graph, tree, 'tree')
     if (id === tip) tipTree = tree
-    const parents = headers?.filter((line) => line.startsWith('parent ')) ?? []
+    const parents: string[] = []
+    const afterTree = headers?.slice(1) ?? []
+    for (const line of afterTree) {
+      if (!line.startsWith('parent ')) break
+      parents.push(line)
+    }
+    if (afterTree.slice(parents.length).some((line) => line.startsWith('parent '))) {
+      throw new Error('Parent outside Coda commit ancestry block')
+    }
     if (id === baseSha ? parents.length !== 0 : parents.length === 0) {
       throw new Error('Invalid Coda ancestry')
     }

@@ -659,3 +659,56 @@ test('Coda returns a cleanup error without discarding observed results', async (
     if (stage) original(stage, { recursive: true, force: true })
   }
 })
+
+test('Coda rejects a parent outside the Git ancestry block', async (t) => {
+  const repo = join(workspace(t), 'misplaced-parent')
+  generate(repo)
+  function writeObject(type: 'tree' | 'commit', input: Buffer | string) {
+    const result = spawnSync(
+      '/usr/bin/git',
+      ['hash-object', '-t', type, '-w', '--stdin', '--literally'],
+      {
+        cwd: repo,
+        input,
+        encoding: 'utf8',
+        timeout: 5000,
+      },
+    )
+    assert.ifError(result.error)
+    assert.equal(result.status, 0)
+    return result.stdout.trim()
+  }
+  // The unrelated tree makes rev-list enumerate the base ID as an object, but
+  // the following malformed commit does not have the base as a Git parent.
+  const tree = writeObject(
+    'tree',
+    Buffer.concat([Buffer.from('100644 alias\0'), Buffer.from(baseSha, 'hex')]),
+  )
+  const ancestor = writeObject(
+    'commit',
+    'tree ' +
+      tree +
+      '\nauthor Coda <coda@example.invalid> 1 +0000\n' +
+      'committer Coda <coda@example.invalid> 1 +0000\nparent ' +
+      baseSha +
+      '\n\nSynthetic root\n',
+  )
+  const tip = git(
+    repo,
+    'commit-tree',
+    git(repo, 'rev-parse', baseSha + '^{tree}'),
+    '-p',
+    ancestor,
+    '-m',
+    'Coda unrelated candidate',
+  )
+  const listing = git(repo, 'rev-list', '--objects', '--no-object-names', tip).split('\n')
+  assert.ok(listing.includes(baseSha))
+  assert.throws(() => git(repo, 'merge-base', '--is-ancestor', baseSha, tip))
+  const result = await check(repo, tip, 'q1', 'legacy')
+  assert.equal(result.receipt.status, 'error')
+  assert.equal(result.receipt.reason, 'invalid_snapshot')
+  assert.equal(result.receipt.exitCode, null)
+  assert.deepEqual(result.criteria, [])
+  t.diagnostic(canonical(result))
+})
