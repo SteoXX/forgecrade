@@ -124,10 +124,14 @@ async function main() {
       : new InvoiceRepository(invoiceRoot)
     if (temporary) await new Planner(store.plans, invoice).run()
     const beta = dashboard(task, store.plans, invoice)
-    const app = createServer((id) => store.project(id), project, port, task, beta)
+    const minutes = live
+      ? new (await import('./format.js')).FormatService(join(directory, 'minutes'), lifetime.signal)
+      : undefined
+    const app = createServer((id) => store.project(id), project, port, task, beta, minutes)
     app.addHook('onClose', async () => {
       lifetime.abort()
       await beta.wait()
+      await minutes?.wait()
       cleanup()
     })
     await app.listen({ host: '127.0.0.1', port })

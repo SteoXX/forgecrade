@@ -16,6 +16,8 @@ Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutt
 
 Per avviare Invoice Toy dalla Dashboard con il provider reale, segui la [guida T3 e Codex](docs/LOCAL-T3.md).
 
+Per provare la scrittura di codice e test in un worktree dedicato, segui la [guida Minutes](docs/M6.md).
+
 ## Beta locale M5
 
 La [guida alla beta](docs/M5.md) descrive installazione offline, tre prove ripetibili, benchmark e recupero. Con le dipendenze già installate usa `pnpm run local` e apri [Attività locali](http://127.0.0.1:4317/beta). La dashboard legge i registri SQLite del task e del piano sintetici. Le decisioni possono modificare lo stato locale. La demo su `/app` resta separata.

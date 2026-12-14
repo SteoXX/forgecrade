@@ -44,7 +44,12 @@ function running(child: ChildProcess) {
   return child.pid !== undefined && child.exitCode === null && child.signalCode === null
 }
 
-export function t3Session(directory: string, invoice: string, lifetime: AbortSignal): T3PlanPort {
+export function t3Session(
+  directory: string,
+  invoice: string,
+  lifetime: AbortSignal,
+  role?: 'minutes' | 'inspect',
+): T3PlanPort {
   const t3 = file(process.env.FORGECRADE_T3_BINARY, true)
   const codex = file(process.env.FORGECRADE_CODEX_BINARY, true)
   file(join(dirname(codex), 'codex-code-mode-host'), true)
@@ -69,6 +74,7 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_TERMINAL_PROMPT: '0',
     FORGECRADE_INVOICE: invoice,
+    ...(role && { FORGECRADE_FORMAT_ROLE: role }),
     FORGECRADE_T3_HOME: runtime,
     FORGECRADE_PROXY_DIR: socket,
     FORGECRADE_CODEX_BINARY: codex,
@@ -155,8 +161,8 @@ export function t3Session(directory: string, invoice: string, lifetime: AbortSig
         runtime,
         runtime,
         '--bind',
-        repo,
-        repo,
+        role ? join(repo, '.git') : repo,
+        role ? join(repo, '.git') : repo,
         '--bind',
         join(socket, 'control'),
         '/control',

@@ -1,0 +1,105 @@
+import { formatBrief, type FormatCommand, type FormatView } from '@forgecrade/contracts'
+import { Button } from './components/ui/button'
+
+const labels = {
+  empty: 'Da registrare',
+  registered: 'Pronto',
+  running: 'Codex in esecuzione',
+  paused: 'Da riconciliare',
+  failed: 'Verifica non superata',
+  review: 'In attesa di approvazione',
+  expired: 'Approvazione scaduta',
+  rejected: 'Consegna rifiutata',
+  delivered: 'Consegnato nella ref locale',
+}
+export function Minutes({
+  view,
+  send,
+  online,
+  now,
+}: {
+  view: FormatView
+  send: (command: FormatCommand) => void
+  online: boolean
+  now: number
+}) {
+  const { status, project, evidence, gate, reviewer } = view
+  return (
+    <section className="minutes" aria-label="Minutes">
+      <div className="between">
+        <h2>Minutes · Formattazione orari</h2>
+        <strong role="status">{labels[status]}</strong>
+      </div>
+      <p>{formatBrief.request}</p>
+      <p>{formatBrief.criterion}</p>
+      <p>
+        Test consentito · <code>{formatBrief.command}</code>
+      </p>
+      {project && (
+        <p>
+          Base · <code>{project.base}</code> · Tentativo 1
+        </p>
+      )}
+      {status === 'empty' && (
+        <Button disabled={!online} onClick={() => send({ action: 'register' })}>
+          Crea e registra Minutes
+        </Button>
+      )}
+      {status === 'registered' && project && (
+        <Button
+          disabled={!online}
+          onClick={() => send({ ...project, ...formatBrief, action: 'start' })}
+        >
+          Avvia Minutes con Codex
+        </Button>
+      )}
+      {status === 'paused' && project && (
+        <Button disabled={!online} onClick={() => send({ ...project, action: 'reconcile' })}>
+          Riconcilia Minutes
+        </Button>
+      )}
+      {evidence && (
+        <>
+          <p>
+            SHA candidato · <code>{evidence.candidate}</code>
+          </p>
+          <p>
+            Exit {evidence.exit} · {evidence.output || 'Output non disponibile'}
+          </p>
+          <details>
+            <summary>Diff del modulo e del test</summary>
+            <pre>{evidence.diff}</pre>
+          </details>
+        </>
+      )}
+      {reviewer && (
+        <p>
+          Review indipendente in sola lettura · <code>{reviewer.inputSha}</code>
+        </p>
+      )}
+      {gate && (
+        <>
+          <p>
+            Solo creazione locale di <code>{gate.destination}</code> · Scade alle{' '}
+            {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}
+          </p>
+          <div className="actions">
+            <Button
+              disabled={!online || now >= gate.expiresAt}
+              onClick={() => send({ ...gate, action: 'approve' })}
+            >
+              Approva consegna locale
+            </Button>
+            <Button
+              variant="outline"
+              disabled={!online || now >= gate.expiresAt}
+              onClick={() => send({ ...gate, action: 'reject' })}
+            >
+              Rifiuta consegna
+            </Button>
+          </div>
+        </>
+      )}
+    </section>
+  )
+}

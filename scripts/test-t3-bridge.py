@@ -56,9 +56,25 @@ class BridgeTests(unittest.TestCase):
     def test_permissions(self):
         result = {"approvalPolicy": "never", "sandbox": {"type": "readOnly"}, "thread": {"id": "t"}}
         self.assertEqual(bridge["thread_result"]({"result": result}), "t")
+        writable = {**result, "sandbox": {"type": "workspaceWrite"}}
+        self.assertEqual(bridge["thread_result"]({"result": writable}, True), "t")
+        with self.assertRaises(ValueError):
+            bridge["thread_result"]({"result": result}, True)
         for bad in (None, [], "unexpected", {"type": "workspaceWrite"}):
             with self.assertRaises(ValueError):
                 bridge["thread_result"]({"result": {**result, "sandbox": bad}})
+
+    def test_minutes_role_binding(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            checkout = root / "worktrees" / "repo" / "factory-1234"
+            checkout.mkdir(parents=True)
+            with patch("subprocess.check_output", return_value="factory/id/minutes"):
+                with self.assertRaisesRegex(ValueError, "role"):
+                    bridge["format_checkout"](root, "inspect")
+            (checkout.parent / "factory-4567").mkdir()
+            with self.assertRaises(ValueError):
+                bridge["format_checkout"](root, "minutes")
 
     def test_provider_notifications(self):
         for method, status in (("turn/started", "inProgress"), ("turn/completed", "completed")):

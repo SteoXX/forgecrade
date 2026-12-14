@@ -48,7 +48,7 @@ const detail = z.object({
 })
 const intent = z.strictObject({
   version: z.literal(1),
-  key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review)$/),
+  key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect)$/),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
   dispatchVersion: z.literal(2).optional(),
@@ -71,7 +71,7 @@ export interface T3PlanPort {
   interval(worktree: string): { startedAt: number; completedAt: number }
 }
 
-function durable(path: string, value: unknown, replace = false) {
+export function durable(path: string, value: unknown, replace = false) {
   // Stage in the same directory. link publishes without overwriting an existing intent.
   const staging = path + '.' + randomUUID() + '.tmp'
   const fd = openSync(staging, 'wx', 0o600)
@@ -113,32 +113,21 @@ const producers = {
   summary: '',
 }
 
-export class T3InvoiceRepository extends InvoiceRepository {
+export class T3Turns {
   readonly #receipts: string
   #availability: Promise<void> | undefined
-
   constructor(
-    root: string,
+    private readonly root: string,
     private readonly port: T3PlanPort,
     private readonly lifetime: AbortSignal,
+    private readonly verifyAgentWorktree: (path: string, branch: string, sha: string) => void,
   ) {
-    super(root, lifetime)
     this.#receipts = join(root, 't3-receipts')
     mkdirSync(this.#receipts, { mode: 0o700, recursive: true })
     directory(this.#receipts)
   }
 
-  #intent(plan: Plan, key: string, sha: string) {
-    return intent.parse({
-      version: 1,
-      key: plan.seed.run + '-' + key,
-      sha,
-      model: 'gpt-6-luna',
-      ...(plan.seed.dispatchVersion && { dispatchVersion: plan.seed.dispatchVersion }),
-    })
-  }
-
-  #stored(binding: Intent) {
+  stored(binding: Intent) {
     const path = join(this.#receipts, binding.key)
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const result = receipt.parse(JSON.parse(receiptBytes(path + '.receipt')))
@@ -153,7 +142,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
 
   async #verifyProject() {
     this.#availability ??= (async () => {
-      const probe = ['thread', 'list', '--project', this.toy.repo, '--json']
+      const probe = ['thread', 'list', '--project', join(this.root, 'repo'), '--json']
       z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
     })()
     try {
@@ -164,13 +153,14 @@ export class T3InvoiceRepository extends InvoiceRepository {
     }
   }
 
-  async #result(
+  async result(
     binding: Intent,
     message: string,
     signal: AbortSignal,
     recovering: boolean,
     check?: () => void,
   ) {
+    intent.parse(binding)
     const path = join(this.#receipts, binding.key)
     const file = path + '.receipt'
     let incomplete: string | undefined
@@ -185,7 +175,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
         if (!(error instanceof SyntaxError)) throw error
         incomplete = bytes
       }
-      if (incomplete === undefined) return this.#stored(binding)
+      if (incomplete === undefined) return this.stored(binding)
     }
 
     const title = 'forgecrade ' + binding.key + ' ' + binding.sha
@@ -222,7 +212,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
           [
             'thread',
             'start',
-            this.toy.repo,
+            join(this.root, 'repo'),
             message,
             '--title',
             title,
@@ -253,7 +243,10 @@ export class T3InvoiceRepository extends InvoiceRepository {
         .array(row)
         .parse(
           JSON.parse(
-            await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], deadline),
+            await this.port.cli(
+              ['thread', 'list', '--project', join(this.root, 'repo'), '--json'],
+              deadline,
+            ),
           ),
         )
         .filter((item) => item.title === title)
@@ -313,7 +306,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
               else if (incomplete !== undefined && receiptBytes(file) === incomplete) {
                 ensure(JSON.stringify(result).startsWith(incomplete))
                 durable(file, result, true)
-              } else ensure(same(this.#stored(binding), result))
+              } else ensure(same(this.stored(binding), result))
             },
             deadline,
           )
@@ -324,6 +317,30 @@ export class T3InvoiceRepository extends InvoiceRepository {
       await setTimeout(1000, undefined, { signal: deadline })
     }
     throw new Error('Unconfirmed T3 result')
+  }
+}
+export class T3InvoiceRepository extends InvoiceRepository {
+  readonly #receipts: string
+  readonly #turns: T3Turns
+
+  constructor(
+    root: string,
+    private readonly port: T3PlanPort,
+    private readonly lifetime: AbortSignal,
+  ) {
+    super(root, lifetime)
+    this.#receipts = join(root, 't3-receipts')
+    this.#turns = new T3Turns(root, port, lifetime, this.verifyAgentWorktree.bind(this))
+  }
+
+  #intent(plan: Plan, key: string, sha: string) {
+    return intent.parse({
+      version: 1,
+      key: plan.seed.run + '-' + key,
+      sha,
+      model: 'gpt-6-luna',
+      ...(plan.seed.dispatchVersion && { dispatchVersion: plan.seed.dispatchVersion }),
+    })
   }
 
   recoverPreparation(plan: Plan, job: Job, check: () => void) {
@@ -343,7 +360,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
     const { sha } = this.prepared(job)
     const binding = this.#intent(plan, key, sha)
     ensure(job.task !== 'summary')
-    const result = await this.#result(
+    const result = await this.#turns.result(
       binding,
       producers[job.task] +
         ' Do not edit any file. Reply with the integer alone, without units, Markdown or explanation.',
@@ -364,7 +381,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
       JSON.parse(readFileSync(join(this.#receipts, plan.seed.run + '-' + key + '.intent'), 'utf8')),
     )
     ensure(sent.sha === this.reviewedInput(review.sha))
-    const result = this.#stored(this.#intent(plan, key, sent.sha))
+    const result = this.#turns.stored(this.#intent(plan, key, sent.sha))
     return { ...review, turn: result.turn }
   }
 
@@ -380,7 +397,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
   override testedCandidate(plan: Plan) {
     const candidate = super.testedCandidate(plan)
     if (plan.candidate) {
-      const observed = this.#stored(this.#intent(plan, 'review', candidate.sha))
+      const observed = this.#turns.stored(this.#intent(plan, 'review', candidate.sha))
       ensure(
         same(observed.turn, plan.candidate.turn) &&
           observed.output === (plan.candidate.pass ? 'APPROVE ' : 'REJECT ') + candidate.sha,
@@ -438,7 +455,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
 
   async reviewCandidate(plan: Plan, signal: AbortSignal, check: () => void) {
     const { sha } = this.testedCandidate(plan)
-    const result = await this.#result(
+    const result = await this.#turns.result(
       this.#intent(plan, 'review', sha),
       `Independently verify the synthetic invoice at commit ${sha}. Read net.txt, tax.txt, and total.txt in your checkout. The expected net is 100 cents for four units at 25 cents and the tax is 22 percent of the net. Check that the total equals net plus tax. Make no changes. Your entire final answer must be APPROVE ${sha} if these checks pass or REJECT ${sha} if a check fails.`,
       AbortSignal.any([signal, this.lifetime]),

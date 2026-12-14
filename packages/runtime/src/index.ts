@@ -5,3 +5,5 @@ export { ToyPeer, T3Task, isolatedT3, type TaskRuntime, type Snapshot } from './
 export { InvoiceRepository } from './invoice.js'
 export { T3InvoiceRepository, type T3PlanPort } from './t3-plan.js'
 export { localOwner, withFixtureLock } from './fixture-lock.js'
+export { T3Turns, durable } from './t3-plan.js'
+export { directory, regular, env, ensure, gitOptions } from './toy.js'

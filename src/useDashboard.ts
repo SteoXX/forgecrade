@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Dashboard, type DashboardStart, type IntegrationDecision } from '@forgecrade/contracts'
+import {
+  Dashboard,
+  type DashboardStart,
+  type FormatCommand,
+  type IntegrationDecision,
+} from '@forgecrade/contracts'
 
+type Command = IntegrationDecision | DashboardStart | { minutes: FormatCommand }
 const endpoint = '/api/beta'
 type Connection = 'loading' | 'online' | 'offline' | 'expired' | 'sending' | 'unknown'
 
@@ -11,7 +17,7 @@ export function useDashboard() {
   const [now, setNow] = useState(Date.now)
   const pending = useRef<AbortController | null>(null)
   const suspended = useRef(false)
-  const request = useCallback(async (command?: IntegrationDecision | DashboardStart) => {
+  const request = useCallback(async (command?: Command) => {
     if (pending.current && !command) return
     pending.current?.abort()
     const controller = new AbortController()
@@ -86,6 +92,7 @@ export function useDashboard() {
     state,
     now,
     decide: request,
+    minutesCommand: (minutes: FormatCommand) => void request({ minutes }),
     runPlanCommand: (action: DashboardStart['action']) =>
       void request({
         action,
