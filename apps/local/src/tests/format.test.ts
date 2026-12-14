@@ -257,7 +257,7 @@ test('Slow Minutes runner keeps the Invoice lease alive and filters output', asy
 })
 
 test('Minutes rejection is final and the checkout remains dirty', async (t) => {
-  const { current, start, git } = await fixture(t)
+  const { current, start, git, repo, service } = await fixture(t)
   await current.command(start)
   await current.wait()
   const gate = current.view().gate
@@ -266,6 +266,12 @@ test('Minutes rejection is final and the checkout remains dirty', async (t) => {
   await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
   assert.equal(git('status', '--porcelain'), 'M format.mjs')
+  writeFileSync(join(repo, 'format.mjs'), '// later draft\n')
+  const historical = service().view()
+  assert.equal(historical.status, 'rejected')
+  assert.equal(historical.draftChanged, true)
+  assert.equal(historical.gate, undefined)
+  assert.equal(historical.evidence?.candidate, gate.candidate)
 })
 
 test('Minutes detects edits within scope after review', async (t) => {
@@ -440,4 +446,21 @@ test('Minutes rechecks the publication and its attribution after reading objects
     }
   }
   assert.equal(current.view().status, 'delivered')
+})
+
+test('Minutes distinguishes a later draft from the delivered commit', async (t) => {
+  const { current, start, repo, service, git } = await fixture(t)
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  const result = await current.command({ ...gate, action: 'approve' })
+  assert.equal(result.status, 'delivered')
+  assert.equal(result.draftChanged, undefined)
+  writeFileSync(join(repo, 'format.mjs'), '// next local edit\n')
+  const view = service().view()
+  assert.equal(view.status, 'delivered')
+  assert.equal(view.draftChanged, true)
+  assert.equal(view.evidence?.candidate, gate.candidate)
+  assert.equal(git('rev-parse', formatRef), gate.candidate)
 })

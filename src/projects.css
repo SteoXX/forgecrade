@@ -1,0 +1,122 @@
+.projects {
+  display: grid;
+  gap: 12px;
+}
+.projects [role='status'] {
+  min-height: 1.5em;
+  color: var(--active);
+}
+.project-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 27%) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+.project-grid > *,
+.project-profile {
+  border: 1px solid var(--stroke);
+  border-radius: 12px;
+  padding: clamp(16px, 2vw, 28px);
+  background: var(--panel);
+  min-width: 0;
+}
+.project-grid aside,
+.project-main,
+.project-grid form,
+.project-run,
+.project-profile,
+.project-grid label {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.projects h2 {
+  font-size: 26px;
+  margin: 0;
+}
+.projects h3 {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.project-grid aside button[aria-pressed] {
+  justify-content: start;
+  white-space: normal;
+  height: auto;
+  min-height: 42px;
+}
+.project-grid button[aria-pressed='true'] {
+  color: var(--active);
+  background: var(--soft);
+}
+.project-grid button {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+}
+.project-grid aside form,
+.project-run,
+.project-main > form {
+  border-top: 1px solid var(--stroke);
+  padding-top: 20px;
+}
+.projects label,
+.projects h4 {
+  font-weight: 550;
+  gap: 6px;
+}
+.projects input,
+.projects select,
+.projects textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--rule);
+  background: var(--bg);
+  color: var(--ink);
+  font-weight: 400;
+  font-size: 16px;
+}
+.projects small {
+  font-size: 13px;
+  color: var(--muted);
+}
+.projects summary {
+  cursor: pointer;
+  font-weight: 550;
+  padding: 6px 0;
+}
+.projects .verbatim {
+  white-space: pre-wrap;
+}
+.project-profile {
+  background: var(--soft);
+  padding: 16px;
+  gap: 8px;
+}
+.project-profile form {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+.project-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.projects details p,
+.projects li {
+  margin: 8px 0;
+}
+.projects .project-run button,
+.projects .project-main > form > button {
+  justify-self: start;
+}
+@media (max-width: 760px) {
+  .project-grid,
+  .project-profile form,
+  .project-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

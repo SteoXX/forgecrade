@@ -487,3 +487,10 @@
   padding: 1rem 0;
   font-size: 13px;
 }
+@media (max-width: 760px) {
+  /* Keep the diff stationary when the gate status wraps onto a second line. */
+  .minutes [role='status'] {
+    min-block-size: 2lh;
+    align-items: flex-start;
+  }
+}

@@ -1,3 +1,4 @@
+import { Projects } from './projects.js'
 import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import { Planner } from './plan.js'
 import { TaskService } from './task.js'
 import {
   InvoiceRepository,
+  LocalProjects,
   FixturePeer,
   ToyRepository,
   ToyPeer,
@@ -45,7 +47,7 @@ async function main() {
   const temporary = command === 'preview' || command === 'preview-mobile'
   const live = command === 'serve-t3'
   const lifetime = new AbortController()
-  if (live) process.umask(0o077)
+  if (live || command === 'serve') process.umask(0o077)
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
     : fileURLToPath(
@@ -127,16 +129,42 @@ async function main() {
     const minutes = live
       ? new (await import('./format.js')).FormatService(join(directory, 'minutes'), lifetime.signal)
       : undefined
-    const app = createServer((id) => store.project(id), project, port, task, beta, minutes)
+    const configured = process.env.FORGECRADE_PROJECT_ROOT
+    const root = configured ?? join(directory, 'projects')
+    if (!temporary && !configured) mkdirSync(root, { recursive: true, mode: 0o700 })
+    const projects = temporary
+      ? undefined
+      : new Projects(
+          store.projects,
+          new LocalProjects(root, fileURLToPath(new URL('../../../', import.meta.url))),
+          lifetime.signal,
+        )
+    const app = createServer(
+      (id) => store.project(id),
+      project,
+      port,
+      task,
+      beta,
+      minutes,
+      projects,
+    )
+    app.addHook('preClose', async () => lifetime.abort())
     app.addHook('onClose', async () => {
       lifetime.abort()
       await beta.wait()
       await minutes?.wait()
+      await projects?.wait()
       cleanup()
     })
     await app.listen({ host: '127.0.0.1', port })
     listening = true
-    beta.recover()
+    try {
+      projects?.recover()
+      beta.recover()
+    } catch (error) {
+      await app.close()
+      throw error
+    }
     const stop = () => {
       void app.close()
     }

@@ -1,0 +1,119 @@
+import { z } from './shared.js'
+
+export const LocalId = z.uuid()
+const sha = z.string().regex(/^[0-9a-f]{40}$/)
+const name = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/)
+const branch = z
+  .string()
+  .min(1)
+  .max(240)
+  .regex(/^[^\s~^:?*[\\]+$/u)
+const time = z.int().nonnegative()
+export const Profile = z.enum(['intake', 'test', 'build'])
+export type Profile = z.infer<typeof Profile>
+export const profileCommands = {
+  intake: 'Solo richiesta',
+  test: 'node --test index.test.mjs',
+  build: 'node build.mjs',
+} as const
+const priority = z.enum(['low', 'normal', 'high'])
+const budget = z.union([z.literal(5), z.literal(10), z.literal(15)])
+const note = z.string().max(2000)
+const text = z.string().max(4000).regex(/\S/u)
+const revision = z.int().positive()
+const scoped = { key: LocalId, project: LocalId, version: revision }
+const request = {
+  branch,
+  sha,
+  profile: Profile,
+  request: text,
+  criteria: note,
+  question: note,
+  priority,
+  seconds: budget,
+}
+export const Registration = z.strictObject({
+  key: LocalId,
+  name,
+  root: z.string().regex(/^[a-f0-9]{64}$/),
+})
+export type Registration = z.infer<typeof Registration>
+export const IntakeCommand = z.discriminatedUnion('action', [
+  z.strictObject({ ...scoped, action: z.literal('configure'), profile: Profile }),
+  z.strictObject({ ...scoped, action: z.literal('reset') }),
+  z.strictObject({ ...scoped, action: z.literal('start'), ...request }),
+  z.strictObject({ ...scoped, action: z.literal('clarify'), run: LocalId, answer: text }),
+  z.strictObject({
+    ...scoped,
+    action: z.literal('authorize'),
+    run: LocalId,
+    sha,
+    profile: z.enum(['test', 'build']),
+  }),
+])
+export type IntakeCommand = z.infer<typeof IntakeCommand>
+export const RegistryEntry = z.strictObject({ id: LocalId, name })
+export const Registry = z.array(RegistryEntry)
+export type Registry = z.infer<typeof Registry>
+export const LocalBranch = z.strictObject({ branch, sha, node: z.boolean() })
+export const CheckResult = z.strictObject({
+  exit: z.int().min(-1).max(255),
+  durationMs: time,
+  outcome: z.enum(['passed', 'failed', 'interrupted', 'unavailable']),
+})
+export type CheckResult = z.infer<typeof CheckResult>
+export const ProjectResult = z.strictObject({
+  action: z.literal('result'),
+  project: LocalId,
+  run: LocalId,
+  authorization: LocalId,
+  result: CheckResult,
+})
+export const ProjectEvent = z.strictObject({
+  version: revision,
+  at: time,
+  data: z.union([IntakeCommand, ProjectResult]),
+})
+export type ProjectEvent = z.infer<typeof ProjectEvent>
+export const IntakeRun = z.strictObject({
+  ...request,
+  id: LocalId,
+  configuration: revision,
+  at: time,
+  answers: z.array(z.strictObject({ id: LocalId, question: note, answer: text, at: time })),
+  pending: note,
+  status: z.enum([
+    'needs_input',
+    'ready',
+    'checking',
+    'passed',
+    'failed',
+    'interrupted',
+    'unavailable',
+    'superseded',
+  ]),
+  authorization: LocalId.optional(),
+  result: CheckResult.optional(),
+})
+export type IntakeRun = z.infer<typeof IntakeRun>
+export const ProjectView = RegistryEntry.extend({
+  version: revision,
+  profile: Profile,
+  branches: z.array(LocalBranch),
+  runs: z.array(IntakeRun),
+  audit: z.array(
+    z.strictObject({
+      at: time,
+      version: revision,
+      kind: z.enum(['register', 'configure', 'reset', 'start', 'clarify', 'authorize', 'result']),
+      run: LocalId.optional(),
+    }),
+  ),
+})
+export type ProjectView = z.infer<typeof ProjectView>
+export const StoredProject = RegistryEntry.extend({
+  at: time,
+  identity: z.string().regex(/^[a-f0-9]{64}$/),
+})
+export const ProjectList = z.strictObject({ root: Registration.shape.root, projects: Registry })
+export type ProjectList = z.infer<typeof ProjectList>
