@@ -199,6 +199,8 @@ export const PreviewRefusal = z.enum([
   'execution_busy',
   'execution_unavailable',
   'preview_unconfirmed',
+  'delivery_unavailable',
+  'decision_consumed',
 ])
 export type PreviewRefusal = z.infer<typeof PreviewRefusal>
 export const PreviewOutcomeV1 = z.discriminatedUnion('kind', [

@@ -22,7 +22,11 @@ def publish(request):
     snapshot = request["snapshot"]
     prefix = "Minutes " if request.get("project") == "minutes" else "forgecrade-"
     args = [*git, "--create-reflog", "-m", prefix + request["gate"], "--stdin"]
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tx:
+    # The Coda caller keeps its directory flock across coordinator death.
+    inherited = (3,) if request.get("inheritLock") else ()
+    with subprocess.Popen(
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=inherited
+    ) as tx:
         def command(text, expected):
             tx.stdin.write((text + "\n").encode())
             tx.stdin.flush()

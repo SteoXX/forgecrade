@@ -1,6 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import {
+  CaseV1,
+  CorrectionTapeV1,
+  DeliveryResponseV1,
   ExecutionResultV1,
   ExecutionTapeV1,
   PreviewBriefV1,
@@ -14,6 +17,7 @@ import { PreviewError, previewDigest } from '@forgecrade/domain'
 import { directory } from '@forgecrade/runtime'
 import { PreviewJournal } from '@forgecrade/store'
 import { planPreview, PreviewProjects } from './preview.js'
+import { runDelivery, stopDelivery, type DeliveryCommand } from './delivery.js'
 import { executeDag, executionResult, reconcileDag, stopDag } from './dag.js'
 
 export const previewCommands = [
@@ -27,6 +31,13 @@ export const previewCommands = [
   'plan-run-status',
   'plan-run-stop',
   'plan-run-reconcile',
+  'plan-review-context',
+  'plan-review',
+  'plan-correct',
+  'plan-decide',
+  'plan-delivery-status',
+  'plan-delivery-stop',
+  'plan-delivery-reconcile',
 ] as const
 type Command = (typeof previewCommands)[number]
 
@@ -87,7 +98,7 @@ function projects(root: string, application: string) {
 
 function journal(
   state: string,
-  mode: 'create' | 'read' | 'confirm' | 'execute',
+  mode: 'create' | 'read' | 'confirm' | 'execute' | 'deliver',
   projectRoot?: string,
 ) {
   const path = resolve(state)
@@ -124,8 +135,52 @@ function key(runId: string, revision: string) {
 }
 
 export async function previewCli(command: Command, args: string[], application: string) {
-  const [a, b, c, d, e, f] = args
+  const [a, b, c, d, e, f, g] = args
   try {
+    if (command === 'plan-delivery-stop' && args.length === 3 && a && b && c) {
+      const records = journal(a, 'deliver')
+      try {
+        printDelivery(stopDelivery(records, resolve(a), key(b, c)))
+      } finally {
+        records.close()
+      }
+      return
+    }
+    const delivery = deliveryCommand(command, args.length, e, f, g)
+    if (delivery && a && b && c && d) {
+      const target = key(c, d)
+      const local = projects(b, application)
+      const records = journal(a, delivery.kind === 'status' ? 'read' : 'deliver', local.root)
+      try {
+        const record = records.lookup(target)
+        if (!record) throw new PreviewError('unknown_preview')
+        const { codaDagProfile } = await import('./tests/coda/dag-profile.js')
+        const interrupt = new AbortController()
+        const stop = () => interrupt.abort()
+        process.once('SIGINT', stop)
+        process.once('SIGTERM', stop)
+        try {
+          printDelivery(
+            await runDelivery(
+              records,
+              local,
+              resolve(a),
+              target,
+              codaDagProfile(record.intent.context.case.caseId),
+              delivery,
+              Date.now,
+              interrupt.signal,
+            ),
+          )
+        } finally {
+          process.removeListener('SIGINT', stop)
+          process.removeListener('SIGTERM', stop)
+        }
+      } finally {
+        records.close()
+      }
+      return
+    }
     if (command === 'plan-run' && args.length === 6 && a && b && c && d && e && f) {
       const target = key(c, d)
       const digest = PreviewDigest.safeParse(e)
@@ -256,6 +311,44 @@ export async function previewCli(command: Command, args: string[], application: 
     if (!(error instanceof PreviewError)) throw error
     print({ kind: 'refusal', reason: error.reason, receipt: null })
   }
+}
+
+function deliveryCommand(
+  command: Command,
+  length: number,
+  sha?: string,
+  value?: string,
+  binding?: string,
+): DeliveryCommand | undefined {
+  if (length === 4 && command === 'plan-delivery-status') return { kind: 'status' }
+  if (length === 4 && command === 'plan-delivery-reconcile') return { kind: 'reconcile' }
+  if (!CaseV1.shape.baseSha.safeParse(sha).success || sha === undefined) return
+  if (length === 5 && command === 'plan-review-context') return { kind: 'context', sha }
+  if (length === 6 && command === 'plan-review' && value && PreviewDigest.safeParse(value).success)
+    return { kind: 'review', sha, contextDigest: value }
+  if (length === 6 && command === 'plan-correct' && value) {
+    try {
+      return { kind: 'correct', sha, tape: CorrectionTapeV1.parse(jsonFile(value).value) }
+    } catch {
+      throw new PreviewError('invalid_input')
+    }
+  }
+  if (
+    length === 7 &&
+    command === 'plan-decide' &&
+    (value === 'deliver' || value === 'reject') &&
+    binding &&
+    PreviewDigest.safeParse(binding).success
+  )
+    return { kind: 'decide', sha, action: value, evidence: binding }
+  return undefined
+}
+
+function printDelivery(response: unknown) {
+  const validated = DeliveryResponseV1.parse(response)
+  console.log(JSON.stringify(validated))
+  if (validated.kind === 'result' && ['paused', 'failed', 'stopped'].includes(validated.status))
+    process.exitCode = 2
 }
 
 function print(response: PreviewResponseV1) {

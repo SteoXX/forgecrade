@@ -191,6 +191,17 @@ function setup(t: TestContext, caseId: CaseId, variant = 'normal') {
   }
 }
 
+async function holdQaLock() {
+  // The delivery test file exercises the same host lock in parallel.
+  // Reserve it before starting the process or the synthetic clock under test.
+  const deadline = AbortSignal.timeout(20_000)
+  while (true) {
+    const fd = tryAcquireHostQa(deadline)
+    if (fd !== null) return fd
+    await delay(50, undefined, { signal: deadline })
+  }
+}
+
 async function waitFor(status: string[], predicate: (events: ExecutionEvent[]) => boolean) {
   const until = performance.now() + 10_000
   while (performance.now() < until) {
@@ -403,8 +414,7 @@ test(
   async (t) => {
     const f = setup(t, 'q1')
     f.confirm()
-    const lock = tryAcquireHostQa()
-    assert.ok(lock !== null)
+    const lock = await holdQaLock()
     const first = launch(f.run)
     try {
       await waitFor(f.status, (events) =>
@@ -441,8 +451,7 @@ test(
   async (t) => {
     const f = setup(t, 'q1')
     f.confirm()
-    const lock = tryAcquireHostQa()
-    assert.ok(lock !== null)
+    const lock = await holdQaLock()
     const active = launch(f.run)
     try {
       await waitFor(f.status, (events) =>
@@ -465,8 +474,7 @@ test(
 test('one execution deadline covers time waiting for the shared QA lock', namespace, async (t) => {
   const f = setup(t, 'q1')
   f.confirm()
-  const lock = tryAcquireHostQa()
-  assert.ok(lock !== null)
+  const lock = await holdQaLock()
   const journal = new PreviewJournal(join(f.state, 'preview.sqlite'), 'execute')
   const projects = new PreviewProjects(
     f.projects,
