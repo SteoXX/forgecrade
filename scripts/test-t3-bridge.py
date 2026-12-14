@@ -13,6 +13,15 @@ bridge = runpy.run_path(str(Path(__file__).with_name("t3-codex.py")))
 
 
 class BridgeTests(unittest.TestCase):
+    def test_application_grants(self):
+        grants = bridge["file_grants"]
+        self.assertEqual(grants("module"), {"index.mjs": True, "index.test.mjs": False})
+        self.assertEqual(grants("examples"), {"index.mjs": False, "index.test.mjs": True})
+        self.assertFalse(any(grants("audit").values()))
+        self.assertFalse(any(grants("inspect").values()))
+        with self.assertRaises(ValueError):
+            grants("unknown")
+
     def test_minutes_expiry_with_refs_locked(self):
         publish = runpy.run_path(str(Path(__file__).with_name("publish-invoice.py")))["publish"]
         with tempfile.TemporaryDirectory() as repo, patch.dict(os.environ, {

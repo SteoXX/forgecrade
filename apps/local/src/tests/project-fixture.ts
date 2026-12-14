@@ -1,3 +1,4 @@
+import { workFiles, workSeed } from '@forgecrade/contracts'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -66,4 +67,45 @@ export function namespacesAvailable() {
       '/usr/bin/true',
     ]).status === 0
   )
+}
+
+export function textRepository(root: string, name: string) {
+  const sample = repository(root, name)
+  sample.git('rm', '-q', 'build.mjs')
+  for (const [i, file] of workFiles.entries())
+    writeFileSync(join(sample.repo, file), workSeed[i] ?? '')
+  sample.git('add', '--', ...workFiles)
+  sample.git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    'commit',
+    '-qm',
+    'Text formatting seed',
+  )
+  const sha = sample.git('rev-parse', 'HEAD')
+  writeFileSync(join(sample.repo, 'index.mjs'), '// local draft\n')
+  return { ...sample, sha }
+}
+
+export function labelRepository(root: string, name: string) {
+  const sample = repository(root, name)
+  sample.git('rm', '--cached', '-q', '--', 'index.mjs', 'index.test.mjs', 'build.mjs')
+  const module = join(sample.repo, 'label.mjs')
+  writeFileSync(module, 'export const format = text => text;\n')
+  writeFileSync(join(sample.repo, 'label.test.mjs'), '// Test for the label formatter\n')
+  sample.git('add', '--', 'label.mjs', 'label.test.mjs')
+  sample.git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    'commit',
+    '-qm',
+    'Initial labels',
+  )
+  const sha = sample.git('rev-parse', 'HEAD')
+  writeFileSync(module, '// draft label\n')
+  return { ...sample, sha, snapshot: () => [...sample.snapshot(), readFileSync(module, 'utf8')] }
 }

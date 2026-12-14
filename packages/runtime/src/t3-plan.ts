@@ -62,7 +62,11 @@ const detail = z.object({
 })
 const intent = z.strictObject({
   version: z.literal(1),
-  key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect)$/),
+  key: z
+    .string()
+    .regex(
+      /^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect|module|examples|audit)$/,
+    ),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
   dispatchVersion: z.literal(2).optional(),
@@ -320,7 +324,10 @@ export class T3Turns {
             },
           })
           // Never persist arbitrary reviewer prose as a Minutes receipt.
-          if (binding.key.endsWith('-inspect')) parseMinutesVerdict(result.output, binding.sha)
+          if (binding.key.endsWith('-inspect') || binding.key.endsWith('-audit'))
+            parseMinutesVerdict(result.output, binding.sha)
+          if (binding.key.endsWith('-module') || binding.key.endsWith('-examples'))
+            ensure(result.output === 'DONE')
           withFixtureLock(
             this.root,
             () => {

@@ -1,3 +1,4 @@
+import { Work } from './Work'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { FolderGit2, GitBranch, Plus, RefreshCw } from 'lucide-react'
 import {
@@ -15,6 +16,7 @@ import './projects.css'
 const endpoint = '/api/beta/projects'
 const selected = 'forgecrade.project.v1'
 const statuses = {
+  workflow: 'Piano di sviluppo',
   ready: 'Richiesta pronta',
   needs_input: 'Serve un chiarimento',
   checking: 'Controllo in corso',
@@ -26,6 +28,11 @@ const statuses = {
 }
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
+  compose: 'Proposta valutata',
+  launch: 'Piano autorizzato',
+  pause: 'Piano sospeso',
+  decide: 'Decisione registrata',
+  step: 'Avanzamento del piano',
   register: 'Progetto registrato',
   configure: 'Profilo configurato',
   reset: 'Profilo ripristinato',
@@ -145,12 +152,18 @@ export default function Projects() {
     void load()
     return () => pending.current?.abort()
   }, [load])
-  const checking = project?.runs.some((run) => run.status === 'checking')
+  const checking = project?.runs.some(
+    (run) =>
+      run.status === 'checking' ||
+      run.workflow?.status === 'running' ||
+      run.workflow?.status === 'approved',
+  )
+  const gated = project?.runs.some((run) => run.workflow?.status === 'gate')
   useEffect(() => {
-    if (!checking || !project || error) return
-    const timer = setTimeout(() => void load(project.id, undefined, true), 800)
+    if ((!checking && !gated) || !project || error || busy) return
+    const timer = setTimeout(() => void load(project.id, undefined, true), checking ? 800 : 5000)
     return () => clearTimeout(timer)
-  }, [checking, project, error, load])
+  }, [checking, gated, busy, project, error, load])
   const disabled = busy || !!error
   async function add(event: FormEvent<HTMLFormElement>) {
     const form = event.currentTarget
@@ -169,8 +182,7 @@ export default function Projects() {
     <section className="projects" aria-label="Progetti Git">
       <div className="between">
         <p>
-          Repository locali · Analisi deterministica e controlli sulla base Git. Nessun agente
-          remoto.
+          Repository locali · Controlli sulla base Git e piani autorizzati per il profilo Testo.
         </p>
         <Button variant="outline" size="sm" disabled={busy} onClick={() => void load()}>
           <RefreshCw /> Rileggi progetti
@@ -255,7 +267,11 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   const base = data.branches.find((b) => b.branch === branch)
   const scope = () => ({ project: data.id, version: data.version, key: crypto.randomUUID() })
   const [invalid, setInvalid] = useState('')
-  const running = data.runs.some((r) => r.status === 'checking')
+  const running = data.runs.some(
+    (r) =>
+      r.status === 'checking' ||
+      (r.workflow && ['running', 'gate', 'approved'].includes(r.workflow.status)),
+  )
   async function start(event: FormEvent<HTMLFormElement>) {
     const fields = values(event)
     const command = IntakeCommand.safeParse({
@@ -367,7 +383,8 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           run={run}
           send={send}
           scope={scope}
-          disabled={disabled || running || proposed !== data.profile}
+          live={!!data.liveWork}
+          disabled={disabled || (!run.workflow && (running || proposed !== data.profile))}
         />
       ) : (
         <form onSubmit={start}>
@@ -458,11 +475,13 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   )
 }
 function Run({
+  live,
   run,
   scope,
   send,
   disabled,
 }: {
+  live: boolean
   run: IntakeRun
   scope: () => { project: string; version: number; key: string }
   send: Send
@@ -491,7 +510,7 @@ function Run({
           <p className="verbatim">{item.answer}</p>
         </div>
       ))}
-      {run.pending && run.status === 'needs_input' && (
+      {run.pending && !run.selection && run.status === 'needs_input' && (
         <form
           key={run.answers.length}
           onSubmit={(event) => {
@@ -516,7 +535,8 @@ function Run({
       <p>
         Profilo · <code>{profileCommands[profile]}</code>
       </p>
-      {run.status === 'ready' && profile !== 'intake' && (
+      <Work run={run} live={live} send={send} scope={scope} disabled={disabled} />
+      {run.status === 'ready' && !run.selection && profile !== 'intake' && (
         <>
           <small>
             Verranno eseguiti i file del commit indicato, senza rete e senza modificare il checkout.

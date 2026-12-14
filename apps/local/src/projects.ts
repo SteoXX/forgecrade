@@ -1,3 +1,4 @@
+import { Workflows } from './workflow.js'
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
@@ -28,11 +29,15 @@ function busy(error: unknown) {
 export class Projects {
   private readonly active = new Set<Promise<void>>()
   private readonly failed = new Set<string>()
+  private readonly workflows: Workflows
   constructor(
     private readonly journal: ProjectJournal,
     private readonly git: LocalProjects,
     private readonly signal: AbortSignal,
-  ) {}
+    live = false,
+  ) {
+    this.workflows = new Workflows(journal, git, signal, live)
+  }
   private deadline() {
     return AbortSignal.any([this.signal, AbortSignal.timeout(4000)])
   }
@@ -63,7 +68,17 @@ export class Projects {
   }
   async read(id: string) {
     const { state, branches } = await this.open(id, this.deadline())
-    return ProjectView.parse({ ...state, branches })
+    const gated = state.runs.find((run) => run.workflow?.status === 'gate')
+    const diff = gated ? await this.workflows.observe(id, gated) : undefined
+    const current = gated ? this.journal.read(this.git.scope, id).state : state
+    const reviewed = current.runs.find((run) => run.id === gated?.id)?.workflow
+    if (diff && reviewed?.status === 'gate' && reviewed.gate?.id === gated?.workflow?.gate?.id)
+      reviewed.diff = diff
+    return ProjectView.parse({
+      ...(this.workflows.live && { liveWork: true }),
+      ...current,
+      branches,
+    })
   }
   async command(id: string, input: IntakeCommand) {
     const cmd = IntakeCommand.parse(input)
@@ -71,8 +86,13 @@ export class Projects {
     const scope = this.git.scope
     const signal = this.deadline()
     const { repo, state, branches, validate } = await this.open(id, signal)
-    if (this.journal.replayed(cmd)) return ProjectView.parse({ ...state, branches })
-    if (state.version !== cmd.version) throw new Conflict('Stale request')
+    if (this.journal.replayed(cmd))
+      return ProjectView.parse({
+        ...(this.workflows.live && { liveWork: true }),
+        ...state,
+        branches,
+      })
+    if (state.version !== cmd.version && cmd.action !== 'pause') throw new Conflict('Stale request')
     if (
       cmd.action === 'start' &&
       (!branches.some((b) => b.branch === cmd.branch && b.sha === cmd.sha) ||
@@ -86,8 +106,19 @@ export class Projects {
         throw new Conflict('Check unavailable')
       inputs = await this.git.inputs(repo, run, signal)
     }
+    const resolution = cmd.action === 'compose' ? await this.workflows.compose(cmd) : undefined
+    await this.workflows.preflight(cmd)
     // Only the identity check and the journal's version comparison run under the lock.
-    const next = this.journal.command(scope, cmd, validate)
+    const next = this.journal.command(
+      scope,
+      cmd,
+      () => {
+        validate()
+        this.workflows.guard(cmd)
+      },
+      resolution,
+    )
+    if (next) this.workflows.start(cmd)
     if (next && cmd.action === 'authorize' && inputs) {
       const run = next.runs.find((r) => r.id === cmd.run)
       if (!run || run.authorization !== cmd.key) throw new Conflict('Missing authorization')
@@ -98,7 +129,11 @@ export class Projects {
         .finally(() => this.active.delete(work))
       this.active.add(work)
     }
-    return ProjectView.parse({ ...(next ?? this.journal.read(scope, id).state), branches })
+    return ProjectView.parse({
+      ...(this.workflows.live && { liveWork: true }),
+      ...(next ?? this.journal.read(scope, id).state),
+      branches,
+    })
   }
   private binding(project: string, run: IntakeRun, authorization: string) {
     return {
@@ -140,6 +175,7 @@ export class Projects {
   recover() {
     for (const { id } of this.list().projects) {
       for (const run of this.journal.read(this.git.scope, id).state.runs) {
+        this.workflows.recover(id, run)
         const key = run.authorization
         if (!key) continue
         const path = this.file(key)
@@ -160,5 +196,6 @@ export class Projects {
   }
   async wait() {
     await Promise.all(this.active)
+    await this.workflows.wait()
   }
 }

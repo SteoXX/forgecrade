@@ -138,6 +138,7 @@ async function main() {
           store.projects,
           new LocalProjects(root, fileURLToPath(new URL('../../../', import.meta.url))),
           lifetime.signal,
+          live,
         )
     const app = createServer(
       (id) => store.project(id),

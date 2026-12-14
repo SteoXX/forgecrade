@@ -192,10 +192,14 @@ assert not os.access(sys.argv[1], os.W_OK)
 if sys.argv[2]:
     checkout = sys.argv[2]
     assert not os.access(checkout, os.W_OK)
-    for name in ("format.mjs", "format.test.mjs"):
+    role = sys.argv[3]
+    names = ("format.mjs", "format.test.mjs") if role in ("minutes", "inspect") else ("index.mjs", "index.test.mjs")
+    for name in names:
         path = os.path.join(checkout, name)
         assert os.access(path, os.R_OK)
-        assert os.access(path, os.W_OK) == (sys.argv[3] == "minutes")
+        writable = role == "minutes" or (role == "module" and name == "index.mjs") or (
+            role == "examples" and name == "index.test.mjs")
+        assert os.access(path, os.W_OK) == writable
 try:
     with socket.socket() as connection:
         connection.settimeout(1)
@@ -218,8 +222,16 @@ except PermissionError:
 def mount(*args):
     subprocess.run(["/usr/bin/mount", *args], check=True)
 
+def file_grants(role):
+    if role in ("minutes", "inspect"):
+        return {name: role == "minutes" for name in ("format.mjs", "format.test.mjs")}
+    if role in ("module", "examples", "audit"):
+        return {"index.mjs": role == "module", "index.test.mjs": role == "examples"}
+    raise ValueError("invalid checkout role")
+
+
 def format_checkout(runtime, role):
-    if role not in ("minutes", "inspect"):
+    if role not in ("minutes", "inspect", "module", "examples", "audit"):
         raise ValueError("invalid format role")
     root = runtime / "worktrees" / "repo"
     checkouts = list(root.glob("factory-*"))
@@ -248,7 +260,7 @@ def namespace(root):
     role = os.environ.get("FORGECRADE_FORMAT_ROLE")
     checkout = format_checkout(runtime, role) if role else None
     profile = script.with_name("t3-codex-config.toml").read_text()
-    if role == "minutes" and checkout:
+    if checkout and any(file_grants(role).values()):
         profile = profile.replace('":root" = "read"', '":root" = "read"\n' +
                                   json.dumps(str(checkout)) + ' = "write"')
     (data / "config.toml").write_text(profile)
@@ -283,18 +295,18 @@ def namespace(root):
         # Never expose .git, the original checkout or another role's files.
         target = root / str(checkout).lstrip("/")
         target.mkdir(parents=True)
-        for name in ("format.mjs", "format.test.mjs"):
+        for name in file_grants(role):
             (target / name).touch()
         # Empty mount targets for Codex's protected paths on the read-only directory.
         for protected in (".git", ".codex", ".agents", ".aws", ".ssh", ".gnupg"):
             (target / protected).mkdir()
         mount("--bind", str(target.parent), str(target.parent))
         mount("-o", "remount,bind,ro", str(target.parent))
-        for name in ("format.mjs", "format.test.mjs"):
+        for name, writable in file_grants(role).items():
             source = checkout / name
             if source.is_symlink() or not source.is_file() or source.stat().st_nlink != 1:
                 raise ValueError("unexpected source")
-            bind(source, source, writable=role == "minutes")
+            bind(source, source, writable=writable)
 
     bind(data, "/codex-data", writable=True)
     bind(os.environ["FORGECRADE_CODEX_AUTH"], "/codex-data/auth.json")
@@ -440,7 +452,7 @@ def isolated_codex():
                     continue
                 cwd = pending_threads.pop(message.get("id"), None)
                 if cwd and "result" in message:
-                    threads[thread_result(message, role == "minutes")] = cwd
+                    threads[thread_result(message, role in ("minutes", "module", "examples"))] = cwd
                 if method in ("turn/started", "turn/completed"):
                     thread, turn, status = turn_event(message)
                     if thread not in active:

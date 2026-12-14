@@ -1,3 +1,12 @@
+import {
+  TextSelection,
+  WorkResolution,
+  WorkPlan,
+  WorkGate,
+  WorkMode,
+  WorkStep,
+  Workflow,
+} from './workflow.js'
 import { z } from './shared.js'
 
 export const LocalId = z.uuid()
@@ -38,9 +47,33 @@ export const Registration = z.strictObject({
   root: z.string().regex(/^[a-f0-9]{64}$/),
 })
 export type Registration = z.infer<typeof Registration>
+const compose = z.strictObject({
+  ...scoped,
+  action: z.literal('compose'),
+  run: LocalId,
+  sha,
+  selection: TextSelection,
+})
 export const IntakeCommand = z.discriminatedUnion('action', [
+  compose,
   z.strictObject({ ...scoped, action: z.literal('configure'), profile: Profile }),
   z.strictObject({ ...scoped, action: z.literal('reset') }),
+  z.strictObject({
+    ...scoped,
+    action: z.literal('launch'),
+    run: LocalId,
+    sha,
+    mode: WorkMode,
+    plan: WorkPlan,
+  }),
+  z.strictObject({ ...scoped, action: z.literal('pause'), run: LocalId }),
+  z.strictObject({
+    ...scoped,
+    action: z.literal('decide'),
+    run: LocalId,
+    gate: WorkGate,
+    choice: z.enum(['approve', 'reject']),
+  }),
   z.strictObject({ ...scoped, action: z.literal('start'), ...request }),
   z.strictObject({ ...scoped, action: z.literal('clarify'), run: LocalId, answer: text }),
   z.strictObject({
@@ -72,7 +105,12 @@ export const ProjectResult = z.strictObject({
 export const ProjectEvent = z.strictObject({
   version: revision,
   at: time,
-  data: z.union([IntakeCommand, ProjectResult]),
+  data: z.union([
+    IntakeCommand,
+    compose.extend({ resolution: WorkResolution }),
+    ProjectResult,
+    WorkStep,
+  ]),
 })
 export type ProjectEvent = z.infer<typeof ProjectEvent>
 export const IntakeRun = z.strictObject({
@@ -91,7 +129,11 @@ export const IntakeRun = z.strictObject({
     'interrupted',
     'unavailable',
     'superseded',
+    'workflow',
   ]),
+  selection: TextSelection.optional(),
+  proposal: WorkPlan.optional(),
+  workflow: Workflow.optional(),
   authorization: LocalId.optional(),
   result: CheckResult.optional(),
 })
@@ -99,13 +141,27 @@ export type IntakeRun = z.infer<typeof IntakeRun>
 export const ProjectView = RegistryEntry.extend({
   version: revision,
   profile: Profile,
+  liveWork: z.literal(true).optional(),
   branches: z.array(LocalBranch),
   runs: z.array(IntakeRun),
   audit: z.array(
     z.strictObject({
       at: time,
       version: revision,
-      kind: z.enum(['register', 'configure', 'reset', 'start', 'clarify', 'authorize', 'result']),
+      kind: z.enum([
+        'register',
+        'configure',
+        'reset',
+        'start',
+        'clarify',
+        'authorize',
+        'result',
+        'compose',
+        'launch',
+        'pause',
+        'decide',
+        'step',
+      ]),
       run: LocalId.optional(),
     }),
   ),

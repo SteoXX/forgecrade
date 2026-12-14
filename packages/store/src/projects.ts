@@ -8,6 +8,8 @@ import {
   Registration,
   StoredProject,
   type CheckResult,
+  type WorkStep,
+  type WorkResolution,
 } from '@forgecrade/contracts'
 import { Conflict, projectState } from '@forgecrade/domain'
 import { transaction } from './migrations.js'
@@ -52,9 +54,15 @@ export class ProjectJournal {
   read(root: string, id: string) {
     return readProject(this.db, root, id)
   }
-  private append(root: string, data: ProjectEvent['data']) {
+  step(root: string, project: string, run: string, make: (at: number) => WorkStep['step']) {
+    return this.write(() => {
+      const at = this.clock()
+      return this.append(root, { action: 'step', project, run, step: make(at) }, at)
+    })
+  }
+  private append(root: string, data: ProjectEvent['data'], at = this.clock()) {
     const { entry, events } = this.read(root, data.project)
-    const event = ProjectEvent.parse({ version: events.length + 2, at: this.clock(), data })
+    const event = ProjectEvent.parse({ version: events.length + 2, at, data })
     const next = projectState(entry, [...events, event])
     this.db
       .prepare('INSERT INTO project_events(project,version,at,key,body) VALUES(?,?,?,?,?)')
@@ -70,10 +78,16 @@ export class ProjectJournal {
   replayed(cmd: IntakeCommand) {
     const previous = this.db.prepare('SELECT body FROM project_events WHERE key=?').get(cmd.key)
     if (!previous) return false
-    if (previous.body !== JSON.stringify(cmd)) throw new Conflict('Key conflict')
+    if (typeof previous.body !== 'string') throw new Conflict('Key conflict')
+    if (cmd.action === 'compose') {
+      const data = ProjectEvent.shape.data.parse(JSON.parse(previous.body))
+      if (!('resolution' in data)) throw new Conflict('Key conflict')
+      const { resolution: _resolution, ...original } = data
+      if (!isDeepStrictEqual(original, cmd)) throw new Conflict('Key conflict')
+    } else if (previous.body !== JSON.stringify(cmd)) throw new Conflict('Key conflict')
     return true
   }
-  command(root: string, input: IntakeCommand, check: () => void) {
+  command(root: string, input: IntakeCommand, check: () => void, resolution?: WorkResolution) {
     const cmd = IntakeCommand.parse(input)
     return this.write(() => {
       if (this.replayed(cmd)) {
@@ -81,6 +95,11 @@ export class ProjectJournal {
         return undefined
       }
       check()
+      if (cmd.action === 'compose') {
+        if (!resolution) throw new Conflict('Missing proposal')
+        return this.append(root, { ...cmd, resolution })
+      }
+      if (cmd.action === 'launch' && !cmd.plan.binding) throw new Conflict('Historical plan')
       return this.append(root, cmd)
     })
   }
