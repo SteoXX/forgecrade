@@ -27,7 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { histories, records } from '../archive-inventory.js'
 import { Workflows } from '../workflow.js'
 import { WorkGit } from '../work-git.js'
-import { binding, performWork, InconclusiveQA } from '../work-provider.js'
+import { binding, performWork, InconclusiveQA, workerGit } from '../work-provider.js'
 import { observeWorker } from '../worker-observer.js'
 import { correctedSuite, disputedInputs } from '../test-finding.js'
 import {
@@ -924,11 +924,11 @@ test('real runner distinguishes a test fault, uncertain test, module failure and
   const qa = async (module: string, suite: string) => {
     const a = { id: randomUUID(), input: sha, task: 'qa' as const, number: 1, parents: [sha] }
     const git = new WorkGit(join(root, 'workflows', run.id), sample.repo, run)
-    t.mock.method(git, 'checkout', async () => root)
+    t.mock.method(git, 'checkout', async () => join(git.root, a.id))
     t.mock.method(git, 'inspect', async () => [module, suite])
     return performWork({
       run,
-      git,
+      git: workerGit(git, a),
       a,
       signal: new AbortController().signal,
       guard() {},
@@ -1185,8 +1185,36 @@ async function heldWorker(t: TestContext) {
     file,
     area,
     a,
+    work,
   }
 }
+
+test('worker Git reads require the reserved branch, receipt, checkout and input', async (t) => {
+  const { work, path, a, file, detail, calls } = await heldWorker(t)
+  const port = workerGit(work, a)
+  const { branch } = detail.thread
+  assert.throws(() => port.inspect(path, a, a.input))
+  await assert.rejects(port.verifyBranch(path, a, branch))
+  const now = Date.now()
+  const turn = {
+    inputSha: a.input,
+    projectId: 'toy',
+    threadId: 'thread',
+    runId: 'one',
+    worktree: 'toy',
+    startedAt: now,
+    completedAt: now,
+  }
+  writeFileSync(file + '.receipt', JSON.stringify({ turn, output: 'DONE' }))
+  await assert.rejects(port.verifyBranch(path, a, 'other'))
+  await assert.rejects(port.verifyBranch(path, { ...a, id: randomUUID() }, branch))
+  await assert.rejects(port.verifyBranch(work.repo, a, branch))
+  await port.verifyBranch(path, a, branch)
+  await port.inspect(path, a, a.input)
+  assert.throws(() => port.inspect(work.repo, a, a.input))
+  assert.throws(() => port.inspect(path, a, 'f'.repeat(40)))
+  assert.deepEqual(calls, [])
+})
 
 test('suspended writer observation accepts only matching late evidence, without advancing or dispatching', async (t) => {
   const h = await heldWorker(t)

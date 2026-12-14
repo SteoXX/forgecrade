@@ -1,5 +1,5 @@
 import { join, dirname } from 'node:path'
-import { writeFileSync, readFileSync } from 'node:fs'
+import { writeFileSync, readFileSync, lstatSync } from 'node:fs'
 import { checkStage, type CheckSlot, type ProviderStop } from '@forgecrade/runtime'
 import {
   parseMinutesVerdict,
@@ -9,7 +9,7 @@ import {
   type WorkOutcome,
 } from '@forgecrade/contracts'
 import { formatExample, sameWork } from '@forgecrade/domain'
-import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
+import { directory, ensure, runNode, T3Turns, turnReceipt } from '@forgecrade/runtime'
 import { disputedInputs } from './test-finding.js'
 import { t3Session } from './t3-session.js'
 import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
@@ -19,31 +19,51 @@ import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 export function workerGit(git: WorkGit, a: WorkAttempt) {
   const readOnly = a.task === 'qa' || a.task === 'review'
   const reserved = structuredClone(a)
+  const external = git.run.workflow?.mode === 't3' && reserved.task !== 'qa'
+  let assigned = external ? undefined : join(git.root, reserved.id)
   return Object.freeze({
     root: git.root,
-    repo: git.repo,
-    source: git.source,
-    catalog: git.catalog,
+    original:
+      reserved.task === 'review' && !external
+        ? () => checkSource(git.source, git.run, git.catalog)
+        : undefined,
     checkout: (attempt: WorkAttempt) => {
-      ensure(sameWork(attempt, reserved))
+      ensure(!external && sameWork(attempt, reserved))
       return git.checkout(reserved)
     },
-    inspect: git.inspect.bind(git),
-    verifyBranch: git.verifyBranch.bind(git),
+    inspect: (path: string, attempt: WorkAttempt, commit: string) => {
+      ensure(path === assigned && sameWork(attempt, reserved) && commit === reserved.input)
+      return git.inspect(path, reserved, reserved.input)
+    },
+    verifyBranch: async (path: string, attempt: WorkAttempt, branch: string) => {
+      ensure(external && !assigned && sameWork(attempt, reserved))
+      const intent = binding(reserved)
+      ensure(branch === 'factory/' + reserved.id + '/' + role(reserved))
+      const file = join(git.root, 't3-receipts', intent.key)
+      const read = (suffix: string): unknown => {
+        const info = lstatSync(file + suffix)
+        ensure(info.isFile() && info.nlink === 1 && info.size <= 4096)
+        return JSON.parse(readFileSync(file + suffix, 'utf8'))
+      }
+      ensure(sameWork(read('.intent'), intent))
+      const { turn } = turnReceipt.parse(read('.receipt'))
+      ensure(
+        turn.inputSha === reserved.input &&
+          path === join(git.root, reserved.id, 't3-runtime/worktrees/repo', turn.worktree),
+      )
+      await git.verifyBranch(path, reserved, branch)
+      assigned = path
+    },
     record: readOnly
       ? undefined
       : (path: string, attempt: WorkAttempt) => {
-          ensure(sameWork(attempt, reserved))
-          if (git.run.workflow?.mode === 'local') ensure(path === join(git.root, reserved.id))
+          ensure(path === assigned && sameWork(attempt, reserved))
           return git.record(path, reserved)
         },
   })
 }
 type Job = {
-  git: Pick<
-    WorkGit,
-    'root' | 'repo' | 'source' | 'catalog' | 'checkout' | 'inspect' | 'verifyBranch'
-  > & { record: WorkGit['record'] | undefined }
+  git: ReturnType<typeof workerGit>
   run: IntakeRun
   a: WorkAttempt
   signal: AbortSignal
@@ -332,7 +352,8 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
           }
     }
     // An independent read-only reviewer requires the regression to fail on the original code.
-    const [original] = await checkSource(git.source, run, git.catalog)
+    if (!git.original) throw new Error('Review only')
+    const [original] = await git.original()
     if (!original) throw new Error('Missing base')
     const red = await check(run, original, suite, signal, until, slot)
     return red

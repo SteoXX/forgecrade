@@ -196,6 +196,19 @@ async function main() {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   // Shared for the entire CLI lifetime, including listener shutdown and pending writes.
   if (!temporary) acquireDirectory(join(directory, '.'), undefined, true)
+  if (pilot || live || command === 'serve') {
+    // The listener closes before onClose drains the writers. Retain the service
+    // flock until process exit, separately from the shared maintenance lock.
+    const owner = join(directory, 'service-owner')
+    mkdirSync(owner, { recursive: true, mode: 0o700 })
+    try {
+      acquireDirectory(owner)
+    } catch {
+      console.error('Local service ownership unavailable. Wait for shutdown before restarting.')
+      process.exitCode = 1
+      return
+    }
+  }
   const store = new Store(join(directory, 'state.sqlite'))
   const cleanup = () => {
     lifetime.abort()

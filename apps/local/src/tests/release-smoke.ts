@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { browserPath } from '../../../../scripts/engine.mjs'
+import { browserPath, probeLoopback } from '../../../../scripts/engine.mjs'
 import { chromium, expect } from '@playwright/test'
 import { pilotBase, pilotBranch } from '../pilot-base.js'
 import { checkPilotHistory } from './pilot-history.js'
@@ -56,12 +56,12 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       clearTimeout(timer)
     }
   }
-  async function start() {
+  async function start(drain = false) {
     phase = 'loopback'
     const service = spawn(
       process.execPath,
       pilot
-        ? [cli, 'pilot']
+        ? [...(drain ? ['--import', './apps/local/dist/tests/pilot-drain.js'] : []), cli, 'pilot']
         : ['--import', './apps/local/dist/tests/release-peer.js', 'scripts/desktop.mjs'],
       {
         cwd: build,
@@ -300,6 +300,68 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     verifyDispatches()
     phase = 'pilot archive'
     const history = pilot ? checkPilotHistory(state, run, sha, ref, command, git) : undefined
+    let shutdown: { secondInstance: 'blocked'; results: number } | undefined
+    if (pilot) {
+      phase = 'pilot shutdown'
+      await start(true)
+      const owner = child
+      assert.ok(owner)
+      await page.goto(origin + '/beta#projects')
+      await panel.getByLabel('Storico richieste').selectOption({ value: '' })
+      await panel.getByLabel('Richiesta originale').fill('Verifica la base di prova.')
+      await panel
+        .getByLabel('Criteri di accettazione')
+        .fill('Il controllo locale termina con successo.')
+      await button('Avvia richiesta').press('Enter')
+      await button('Autorizza ed esegui test').press('Enter')
+      await expect.poll(() => dispatches).toEqual(['check-completed'])
+      await page.goto('about:blank')
+      const exited = once(owner, 'exit', { signal: AbortSignal.timeout(30000) })
+      owner.kill('SIGTERM')
+      // The port really is available. The process must still own recovery.
+      await expect.poll(() => probeLoopback().catch(() => false)).toBe(true)
+      phase = 'pilot concurrent audit'
+      const during = command('pilot-audit')
+      const pending = JSON.parse(during).runs.find(
+        (r: { status: string }) => r.status === 'checking',
+      )
+      assert.ok(pending && !pending.standalone)
+      phase = 'pilot second instance'
+      assert.throws(
+        () => command('pilot'),
+        (error: unknown) =>
+          error instanceof Error &&
+          'status' in error &&
+          error.status === 1 &&
+          'stderr' in error &&
+          String(error.stderr).includes('Local service ownership unavailable'),
+      )
+      assert.equal(command('pilot-audit'), during)
+      owner.send('persist')
+      assert.equal((await exited)[0], 0)
+      phase = 'pilot restart'
+      const persisted = command('pilot-audit')
+      const complete = JSON.parse(persisted).runs.find(
+        (r: { run: string }) => r.run === pending.run,
+      )
+      assert.equal(complete.status, 'passed')
+      assert.equal(complete.standalone.exit, 0)
+      const events: string[] = complete.audit.map((entry: { event: string }) => entry.event)
+      assert.deepEqual(events, ['start', 'authorize', 'result'])
+      shutdown = {
+        secondInstance: 'blocked',
+        results: events.filter((event) => event === 'result').length,
+      }
+      await start()
+      await page.goto(origin + '/beta#projects')
+      await expect(panel).toContainText('2 / 8 richieste')
+      await page.goto('about:blank')
+      await stop()
+      assert.equal(command('pilot-audit'), persisted)
+      assert.deepEqual(dispatches, ['check-completed'])
+      assert.deepEqual(writes.slice(6), ['start', 'authorize'])
+      assert.deepEqual(errors, [])
+    }
     assert.equal(snapshot(), before)
     assert.equal(refs(), sha + ' ' + ref)
     return {
@@ -307,7 +369,7 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       base,
       sha,
       gateMs: elapsed,
-      ...(pilot ? { history } : { dispatches: dispatches.length }),
+      ...(pilot ? { history, shutdown } : { dispatches: dispatches.length }),
       ...result,
     }
   } finally {

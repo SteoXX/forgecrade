@@ -101,12 +101,59 @@ test('pilot binds the source, persists its request budget and emits only control
   assert.equal(current().runs.length, pilotRequests)
   const report = pilotReport(state, local)
   assert.equal(report.remaining, 0)
+  assert.equal(report.limits.standaloneChecks, 1)
   assert.ok(report.runs.every((r) => !r.attempts.length && r.audit[0]?.event === 'start'))
   const text = JSON.stringify(report)
   for (const field of [root, project, one.request, one.criteria, local.scope, 'pilot.id'])
     assert.ok(!text.includes(field))
   assert.equal(sample.snapshot(), before)
   assert.equal(sample.git('for-each-ref', 'refs/forgecrade'), '')
+})
+
+test('the only pilot project can reserve just one standalone check', async (t) => {
+  const { service, project, start, scope, state, local } = await setup(t)
+  const first = start()
+  await service.command(project, first)
+  const second = start()
+  await service.command(project, second)
+  const allow = (run: string) =>
+    ({ ...scope(), action: 'authorize', profile: 'test', sha: pilotBase, run }) as const
+  let release = () => {}
+  const barrier = new Promise<void>((done) => {
+    release = done
+  })
+  const runner = t.mock.method(local, 'check', async () => {
+    await barrier
+    return { exit: 0, outcome: 'passed', durationMs: 1 }
+  })
+  try {
+    await service.command(project, allow(first.key))
+    await assert.rejects(service.command(project, allow(second.key)))
+    const report = pilotReport(state, local)
+    assert.equal(report.limits.standaloneChecks, 1)
+    assert.equal(report.runs.filter((r) => r.status === 'checking').length, 1)
+    assert.equal(runner.mock.callCount(), 1)
+  } finally {
+    release()
+    await service.wait()
+  }
+})
+
+test('historical restore from Dashboard and CLI requires the original pilot identity', async (t) => {
+  const { root, state, repo, service, sample } = await setup(t)
+  const { digest } = snapshot(state)
+  const before = sample.snapshot()
+  const original = join(root, 'original')
+  renameSync(repo, original)
+  cpSync(original, repo, { recursive: true })
+  assert.throws(() => pilotLocal(state, root))
+  await assert.rejects(service.restore({ digest }))
+  assert.equal(existsSync(join(state, 'restored')), false)
+  renameSync(repo, join(root, 'copy'))
+  renameSync(original, repo)
+  assert.ok(pilotLocal(state, root))
+  assert.equal((await service.restore({ digest })).digest, digest)
+  assert.equal(sample.snapshot(), before)
 })
 
 test('worker adapter exposes only the assigned attempt and never a decision or delivery operation', async (t) => {
@@ -124,6 +171,14 @@ test('worker adapter exposes only the assigned attempt and never a decision or d
     for (const action of ['command', 'approve', 'publish', 'confirm', 'combine', 'init'])
       assert.equal(action in port, false)
     assert.throws(() => port.checkout({ ...attempt, id: randomUUID() }))
+    const path = await port.checkout(attempt)
+    await port.inspect(path, attempt, pilotBase)
+    assert.throws(() => port.inspect(path, { ...attempt, id: randomUUID() }, pilotBase))
+    assert.throws(() => port.inspect(path, attempt, '1'.repeat(40)))
+    assert.throws(() => port.inspect(repo, attempt, pilotBase))
+    await assert.rejects(port.verifyBranch(path, attempt, pilotBranch))
+    assert.equal('source' in port || 'repo' in port || 'catalog' in port, false)
+    assert.equal(!!port.original, task === 'review')
     if (task === 'qa' || task === 'review') assert.equal(port.record, undefined)
     else {
       const record = port.record

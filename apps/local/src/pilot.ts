@@ -7,7 +7,6 @@ import {
   workSeed,
   workRef,
   pilotRequests,
-  standaloneChecks,
   approvalLifetimeMs,
   workLimits,
 } from '@forgecrade/contracts'
@@ -88,6 +87,10 @@ export class PilotProjects extends Projects {
   ) {
     super(ledger, local, signal, false)
   }
+  override async restore(input: unknown) {
+    confirmPilotState(dirname(this.ledger.databasePath), this.local)
+    return super.restore(input)
+  }
   override async command(id: string, input: IntakeCommand) {
     const cmd = IntakeCommand.parse(input)
     if ('mode' in cmd) ensure(cmd.mode === 'local')
@@ -110,13 +113,17 @@ function identity(local: PilotLocal) {
   return local.scope + ' ' + local.identify('Pilot').identity
 }
 
-export function pilotLocal(state: string, app: string) {
+function confirmPilotState(state: string, local: PilotLocal) {
   const info = statSync(directory(state))
   ensure((info.mode & 0o077) === 0 && info.uid === process.getuid?.())
   const db = lstatSync(join(state, 'state.sqlite'))
   ensure(db.isFile() && db.size > 0 && db.nlink === 1)
-  const local = new PilotLocal(join(state, 'projects'), app)
   regular(join(state, 'pilot.id'), identity(local))
+}
+
+export function pilotLocal(state: string, app: string) {
+  const local = new PilotLocal(join(state, 'projects'), app)
+  confirmPilotState(state, local)
   return local
 }
 
@@ -201,7 +208,7 @@ export function pilotReport(state: string, local: PilotLocal) {
         limits: {
           requests: pilotRequests,
           activePlans: 1,
-          standaloneChecks,
+          standaloneChecks: 1,
           approvalLifetimeMs,
           ...workLimits,
           providerEnabled: false,

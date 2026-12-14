@@ -193,6 +193,7 @@ export function checkManaged(app, live = false, purpose = 'launch') {
   canonical(state, true)
   const existing = canonical(area, true)
   canonical(join(area, 'projects'), true)
+  canonical(join(area, 'service-owner'), true)
   if (live === 'pilot') {
     canonical(join(area, 'pilot.id'), true, true)
     managedTree(join(area, 'projects', 'Pilot'), 'pilot')

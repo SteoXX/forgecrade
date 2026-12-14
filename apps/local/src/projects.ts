@@ -223,7 +223,7 @@ export class Projects {
     }
     unlinkSync(path)
   }
-  // Called synchronously after acquiring the listener, before accepting requests.
+  // The CLI retains exclusive service ownership through shutdown and write completion.
   recover() {
     for (const { id } of this.list().projects) {
       for (const run of this.journal.read(this.git.scope, id).state.runs) {

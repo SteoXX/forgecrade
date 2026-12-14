@@ -36,14 +36,14 @@ const flows = new Workflows(
   live,
   undefined,
   async (job) => {
-    const { a, git, signal } = job
+    const { a, run, signal } = job
     assert.ok(['trim', 'examples', 'upper', 'qa', 'review'].includes(a.task))
     assert.equal(a.number, 1)
     record(a.task + '.start', { ...a, start: Date.now() })
     const result = await performWork(job)
     const { verdict, commit, turn, checks } = result
     if (a.task === 'qa' && verdict === 'passed') {
-      const score = await scoreCatalog(git.repo, a.input, signal)
+      const score = await scoreCatalog(join(root, 'workflows', run.id, 'repo'), a.input, signal)
       record('score', score)
       assert.ok(score.pass === score.total && score.regression)
     }
