@@ -1,0 +1,49 @@
+# Protocollo di benchmark v1
+
+Domanda di prodotto. A qualità almeno equivalente, ForgeCrade riduce tempo, consumo e interventi per consegna accettata rispetto al migliore percorso Codex direttamente utilizzabile per lo stesso compito? [M11](M11.md#confronto-circoscritto-con-codex) e [M14](M14.md#dimensioni-della-modifica-e-limiti-del-confronto-storico) non rispondono a questa domanda. I risultati storici restano separati.
+
+## Classi di prova
+
+| Classe                      | Cosa si misura                                                                                                  | Cosa non si può dedurre                                     |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Simulazione                 | Eventi prefissati, fault injection, aggregati di controllo, contatori nulli                                     | Qualità degli agenti, prestazioni del provider              |
+| Benchmark sintetico offline | Git, SQLite, processi isolati e oracolo reali su Q1/Q2, peer deterministico. Indicare a parte T3 reale con peer | Capacità di pianificazione del modello o costo di inferenza |
+| Provider reale              | Modello effettivamente invocato, su fixture oppure su attività autorizzata. Separare le due popolazioni         | Validità su altri profili, sistemi o versioni               |
+
+Preregistrare in area privata un manifest immutabile con ID campagna, motivazione, classe, timestamp, ipotesi e metrica primaria, casi e hash, revisioni di ForgeCrade e dei runtime, host, comandi consentiti, cache, limiti, ordine, numero di prove, regole di arresto, suite congelata e criteri di esclusione. Una modifica apre una nuova serie. Conservare solo misure redatte e impronte nel rapporto condivisibile. Congelare prima degli invii anche il piano di analisi. Nessuna prova reale parte dalla CI.
+
+## Confronto reale
+
+Tre bracci indipendenti. Stesso repository e SHA di partenza, copie nuove per ogni prova, stesso testo funzionale, contesto accessibile, file scrivibili, configurazione dei test, strumenti, sandbox, macchina, cache iniziale, modello e reasoning per tutti i ruoli. Registrare configurazione richiesta e osservata, inclusi i figli. Annotare differenze imposte dal runtime. Una differenza sostanziale non controllata rende descrittivo il confronto.
+
+1. **S, Codex nativo singolo.** Un solo agente, nessuna delega, stesso spazio per test e correzioni. Usare [CLI non interattiva](https://learn.chatgpt.com/docs/non-interactive-mode) se espone le funzioni richieste per entrambi i bracci nativi.
+2. **N, Codex nativo multi-agente.** Stessa superficie nativa, delega esplicita a [subagent](https://learn.chatgpt.com/docs/agent-configuration/subagents) con ruoli disgiunti e review separata. Provare gli ID e l'attività effettiva dei figli. Se non osservabili, dichiarare il braccio non verificabile. Nessuno scheduler ForgeCrade nei bracci S e N.
+3. **F, ForgeCrade.** Stesso compito e profilo, con pianificazione, esecuzione, QA, review, riparazioni e coordinamento del prodotto inclusi. Nessun vantaggio informativo da patch di controllo, peer o test nascosti. Istruzioni aggiuntive solo per governare il metodo del braccio. Contabilizzarle.
+
+**M17.** Proporre Q1 in tre blocchi bilanciati `S N F`, `N F S`, `F S N`. Nove prove massime, in sequenza sullo stesso host. Ciascun braccio parte anche se il precedente ha fallito funzionalmente. Fermare tutta la serie per autorizzazione scaduta, effetto ignoto, isolamento dubbio, quota o tetto comune raggiunto. Non sostituire i fallimenti. Registrare le prove pianificate mai partite separatamente. Una campagna ridotta costituisce uno smoke incompleto.
+
+**Budget.** Proposta da congelare con il consenso, massimo 900 s attivi per prova inclusi planning, test, riparazioni e review interna, due produttori simultanei, una build pesante, due cicli di riparazione. I limiti interni più stretti del metodo vanno dichiarati. Unico tetto aggregato per prova su chiamate/turni tecnicamente comparabili, token o spesa, inclusi figli e retry, con valore e metodo di enforcement concordati prima della prova. Nessuna moltiplicazione per agente. Se un tetto obbligatorio non è applicabile, fermarsi. Altrimenti usare soltanto limiti osservabili comuni, dichiarare le dimensioni non confrontabili e non sostenere parità economica. Richiedere consenso separato per dati inviati, destinazioni, modello, durata, limiti e procedura di arresto. Nessun consenso implicito per software esistente.
+
+## Giudizio comune
+
+Fissare prima del via un oracolo indipendente, invisibile agli autori, su copie isolate del commit finale. Dopo il segnale di fine o il termine massimo congelare un solo candidato per prova. Nessun feedback dai test nascosti prima del congelamento. Rendere uguali i controlli visibili durante il lavoro. Per evitare contaminazione distinguere nel banco di A due suite con digest diversi, verifiche visibili per la QA interna e oracolo sigillato per il giudizio finale.
+
+- **Candidato accettato** se entro budget, SHA e diff verificabili, tutti i criteri e le regressioni passano, test del progetto significativi, nessun effetto fuori ambito e nessun finding bloccante alla valutazione comune indipendente. Valutatore senza etichetta del braccio, stessa rubrica, nessun accesso alla narrazione dell'autore. Mancata prova, stop o skip obbligatorio contano come mancata accettazione.
+- **Consegna operativa** come esito distinto. Per ForgeCrade verificare anche review interna, gate, decisione e ref privata sullo stesso SHA. Il confronto primario termina al candidato giudicato con criteri comuni. Misurare separatamente il tempo fino alla conferma operativa e l'attesa umana. Vietato equiparare test di un modulo a una consegna.
+- Registrare anche i casi in cui un buon modulo non supera la pipeline. La riproduzione diagnostica successiva mantiene un nuovo ID e non cambia l'esito originale.
+
+## Registro e calcoli
+
+Una riga per prova, eventi correlati per tentativo. Conservare blocco, caso, metodo, versioni, stato, causa, SHA, hash di piano e contesto, avvio/fine monotoni, attese e tempo attivo umano, numero di domande, interventi correttivi e approvazioni obbligatorie distinti, tentativi, cicli di review e fix, regressioni, conflitti, limiti, chiamate e copertura delle misure. Distinguere intervalli sovrapposti da tempo totale. Misurare anche preparazione e recupero dopo errori. Nessuna trascrizione o evento grezzo nei report.
+
+- Per braccio e caso, `n` prove avviate, `k` candidati accettati. Tasso `k/n`, conteggi, mediana e intervallo delle durate. Tempo a parete dalla consegna del brief al giudizio comune, con e senza attesa obbligatoria. La somma dei tempi dei worker non misura la latenza.
+- Per tempo, minuti operatore, interventi, token e costo usare `somma su tutte le n prove / k`, compresi errori, veto, timeout e correzioni. Per esempio 40 s di fallimento più 60 s di successo danno 100 s per accettato. Se `k=0` riportare totale e “nessuna consegna”, nessun rapporto finito. Se mancano misure indicare `N/D`, motivo, copertura e subtotale osservato. Non eliminare le righe incomplete.
+- [Eventi di uso](https://learn.chatgpt.com/docs/app-server) se supportati. Verificare la copertura di genitore e figli. Per thread deduplicare delta oppure usare l'ultima lettura cumulativa verificata, senza sommare entrambi o ricontare sottoinsiemi cached/reasoning. Distinguere token in ingresso e uscita, quota osservata e costo effettivamente attribuito. Stime tariffarie separate, mai convertire un abbonamento in una fattura per turno.
+
+## Decisioni prima delle prove
+
+- **M17** richiede i [gate del piano](M17-PLAN.md#uscita-e-sospensione). Q1 reale, anche completo, è descrittivo. Nessuna promessa di guadagno.
+- **M18–M22** ripetere Q1 e Q2 a ogni cambiamento del motore. Confrontare una sola variabile per volta con modalità semplice attiva e disattiva. Aggiungere feature da specifica esistente, bug con riproduttore noto e progetto vuoto con due incrementi. Solo dopo consenso distinto passare a una copia isolata di ForgeCrade su SHA fissato, prima una piccola modifica al report locale, poi una regressione storica con soluzione nascosta, infine una feature trasversale. Mai sul checkout dell'operatore. Progetti terzi solo con ulteriore autorizzazione.
+- **M23** avviare un pilota di almeno tre attività distinte per workflow e cinque blocchi appaiati per attività. Stimare variabilità e dimensionare una serie confermativa separata, con campione e arresto fissati prima dell'uso. Confrontare F con entrambi i nativi per classe, usando intervalli al 95% sulle differenze appaiate e sui rapporti, ricampionando per attività e poi per blocco. Correggere i confronti multipli. Con dati scarsi o denominatori instabili dichiarare incertezza.
+- **Criterio proposto di investimento.** Zero violazioni e regressioni critiche. Limite inferiore della differenza nel tasso di accettazione almeno −5 punti percentuali contro ciascun nativo. Per aggiungere complessità richiedere riduzione dimostrata di almeno 15% della metrica primaria prescelta per accettato e peggioramento escluso oltre il 10% sulle altre dimensioni misurate. Usare i limiti sfavorevoli degli intervalli. Se la baseline è zero richiedere zero anche nel nuovo metodo. Se manca copertura di una dimensione decisiva, esito inconcludente. Mantenere il percorso più semplice finché non emerge un beneficio.
+- **Successo del prodotto.** Dichiararlo solo nelle classi dove calano in modo dimostrabile tempo, consumo e interventi rispetto a entrambi i nativi a qualità preservata. Se tutti hanno zero interventi è parità. Un vantaggio soltanto operativo può giustificare un percorso opzionale, non la sostituzione del metodo quotidiano.
