@@ -105,6 +105,7 @@ test('Recupero · limiti, annullamento, arresto improvviso e copie separate', as
     unlinkSync(join(root, 'snapshots', broken.digest, 'records.json'))
     await start()
     await open()
+    if (info.project.name === 'mobile') await button('Repository locali').press('Enter')
     await panel.getByText('Ripristina una copia storica').press('Enter')
     const field = panel.getByLabel('Impronta SHA-256 del backup')
     await field.fill(good.digest)

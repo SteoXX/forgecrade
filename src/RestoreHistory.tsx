@@ -2,14 +2,14 @@ import { useState, type FormEvent } from 'react'
 import { RestoreReport, SnapshotRequest } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
-export function RestoreHistory() {
+export function RestoreHistory({ disabled }: { disabled: boolean }) {
   const [pending, setPending] = useState(false)
   const [result, setResult] = useState<RestoreReport>()
   const [error, setError] = useState('')
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const request = SnapshotRequest.safeParse(Object.fromEntries(new FormData(event.currentTarget)))
-    if (!request.success || pending) return
+    if (disabled || !request.success || pending) return
     setResult(undefined)
     setError('')
     setPending(true)
@@ -51,14 +51,14 @@ export function RestoreHistory() {
             required
             pattern="[0-9a-f]{64}"
             maxLength={64}
-            disabled={pending}
+            disabled={disabled || pending}
             onChange={() => {
               setResult(undefined)
               setError('')
             }}
           />
         </label>
-        <Button variant="outline" disabled={pending}>
+        <Button variant="outline" disabled={disabled || pending}>
           Ripristina separatamente
         </Button>
       </form>

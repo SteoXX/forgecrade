@@ -1,7 +1,23 @@
 import { RestoreHistory } from './RestoreHistory'
-import { Work } from './Work'
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { FolderGit2, GitBranch, Plus, RefreshCw } from 'lucide-react'
+import { Work, workStates } from './Work'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import {
+  FolderGit2,
+  GitBranch,
+  Plus,
+  RefreshCw,
+  History,
+  Settings2,
+  ChevronRight,
+  BookOpen,
+  ClipboardList,
+  GitPullRequest,
+  CircleCheck,
+  CircleAlert,
+  GitCommitHorizontal,
+  Terminal,
+  ChevronDown,
+} from 'lucide-react'
 import {
   IntakeCommand,
   ProjectList,
@@ -14,6 +30,11 @@ import {
 import { Button } from './components/ui/button'
 import './projects.css'
 
+function moveTo(id: string) {
+  const target = document.getElementById(id)
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+}
 const endpoint = '/api/beta/projects'
 const selected = 'forgecrade.project.v1'
 const statuses = {
@@ -27,6 +48,12 @@ const statuses = {
   interrupted: 'Controllo interrotto',
   unavailable: 'Avvio del runner non riuscito',
   superseded: 'Profilo sostituito',
+}
+function runLabel(run: IntakeRun) {
+  if (run.plannerPersisting) return 'Salvataggio in attesa'
+  if (run.previewBlocked) return 'Avvio sospeso'
+  if (run.workflow) return workStates[run.workflow.status]
+  return statuses[run.status]
 }
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
@@ -46,12 +73,19 @@ const events = {
   authorize: 'Controllo autorizzato',
   result: 'Esito registrato',
 }
-const errors: Record<string, string> = {
+const errors = {
   registration_failed:
     'Verifica il nome, la root autorizzata, i branch locali e le registrazioni esistenti.',
   project_unavailable: 'Progetto non disponibile. Verifica la directory registrata.',
   check_state: 'Stato o file del profilo non disponibili. Rileggi il progetto prima di procedere.',
   session_required: 'Sessione scaduta. Ricarica la pagina.',
+  unknown: 'Esito non confermato. Rileggi lo stato prima di procedere.',
+}
+type ProjectIssue = keyof typeof errors
+class ProjectFailure extends Error {
+  constructor(readonly code: ProjectIssue) {
+    super(errors[code])
+  }
 }
 async function request(
   path: string,
@@ -69,9 +103,8 @@ async function request(
   const result: unknown = await response.json()
   if (!response.ok) {
     const code = result && typeof result === 'object' && 'code' in result ? result.code : null
-    throw new Error(
-      (typeof code === 'string' && errors[code]) ||
-        'Richiesta non valida. Controlla i campi e aggiorna.',
+    throw new ProjectFailure(
+      typeof code === 'string' && Object.hasOwn(errors, code) ? (code as ProjectIssue) : 'unknown',
     )
   }
   return result
@@ -80,49 +113,94 @@ function values(event: FormEvent<HTMLFormElement>) {
   event.preventDefault()
   return Object.fromEntries(new FormData(event.currentTarget))
 }
-export default function Projects() {
+export default function Projects({ online }: { online: boolean }) {
+  const [expanded, setExpanded] = useState(false)
   const [list, setList] = useState<ProjectList>()
   const [project, setProject] = useState<ProjectView>()
   const [wanted, setWanted] = useState<string>()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [operation, setOperation] = useState('')
+  const busy = !!operation
+  const [error, setError] = useState<ProjectIssue>()
+  const connection = useRef<symbol | null>(null)
+  const [needsRegistry, setNeedsRegistry] = useState(!online)
+  useLayoutEffect(() => {
+    connection.current = online ? Symbol() : null
+    if (!online) setNeedsRegistry(true)
+  }, [online])
+  const [folderError, setFolderError] = useState(false)
   const [notice, setNotice] = useState('')
   const pending = useRef<AbortController | null>(null)
-  const status = useRef<HTMLParagraphElement>(null)
+  const focus = useRef<{ from: Element | null; target: string } | null>(null)
+  useLayoutEffect(() => {
+    const next = focus.current
+    if (busy || !next) return
+    focus.current = null
+    if (document.activeElement !== document.body && document.activeElement !== next.from) return
+    moveTo(error ? 'projects-error' : next.target)
+  }, [busy, error])
   const load = useCallback(
     async (id?: string, cmd?: IntakeCommand | Registration, background = false) => {
-      if (background && pending.current) return false
+      const generation = connection.current
+      if (!generation || (background && pending.current)) return false
       pending.current?.abort()
       const controller = new AbortController()
       pending.current = controller
       const signal = controller.signal
+      const stale = () => signal.aborted || generation !== connection.current
       if (!background) {
-        setBusy(true)
-        setError('')
+        if (cmd || id || document.activeElement?.closest('.projects')) {
+          const action = cmd && 'action' in cmd ? cmd.action : undefined
+          const target = !action
+            ? cmd || id
+              ? 'project-name'
+              : 'repositories'
+            : action === 'configure' || action === 'reset'
+              ? 'profile-state'
+              : action === 'launch' || action === 'pause' || action === 'decide'
+                ? 'work-state'
+                : 'run-state'
+          focus.current = { from: document.activeElement, target }
+        }
+        setOperation(
+          !cmd
+            ? 'Lettura del registro…'
+            : !('action' in cmd)
+              ? 'Registrazione del progetto…'
+              : cmd.action === 'decide'
+                ? 'Invio della decisione sul candidato…'
+                : cmd.action === 'launch'
+                  ? 'Avvio del piano…'
+                  : 'Registrazione in corso…',
+        )
+        setError(undefined)
         setNotice('')
       }
       try {
         let target = id
         if (cmd && !('action' in cmd)) {
           const entry = RegistryEntry.parse(await request('', signal, cmd))
+          if (stale()) return false
           target = entry.id
         }
         if (!id) {
           const catalog = ProjectList.parse(await request('', signal))
-          if (signal.aborted) return false
+          if (stale()) return false
           setList(catalog)
+          // Only a fresh catalog read can reconcile a connection loss.
+          if (!cmd) setNeedsRegistry(false)
           target ??=
             catalog.projects.find((p) => p.id === sessionStorage.getItem(selected))?.id ??
             catalog.projects[0]?.id
         }
         if (target) {
-          if (signal.aborted) return false
+          if (stale()) return false
           sessionStorage.setItem(selected, target)
           setWanted(target)
           setProject((current) => (current?.id === target ? current : undefined))
           const action = cmd && 'action' in cmd ? cmd : undefined
           const view = ProjectView.parse(await request('/' + target, signal, action))
-          if (signal.aborted || view.id !== target) return false
+          if (stale()) return false
+          if (view.id !== target) throw new ProjectFailure('project_unavailable')
           setProject(view)
           if (!background) {
             setNotice(
@@ -130,24 +208,20 @@ export default function Projects() {
                 ' · ' +
                 view.name,
             )
-            if (cmd || id) status.current?.focus()
           }
         } else setProject(undefined)
         return true
       } catch (err) {
-        if (!signal.aborted && err instanceof Error && err.message === errors.project_unavailable)
-          setProject(undefined)
-        if (!signal.aborted)
-          setError(
-            err instanceof Error && Object.values(errors).includes(err.message)
-              ? err.message
-              : 'Esito non confermato. Rileggi lo stato prima di procedere.',
-          )
+        if (!stale()) {
+          const code = err instanceof ProjectFailure ? err.code : 'unknown'
+          if (code === 'project_unavailable') setProject(undefined)
+          setError(code)
+        }
         return false
       } finally {
         if (pending.current === controller) {
           pending.current = null
-          setBusy(false)
+          setOperation('')
         }
       }
     },
@@ -157,6 +231,7 @@ export default function Projects() {
     void load()
     return () => pending.current?.abort()
   }, [load])
+  const staleRegistry = !online || needsRegistry
   const checking = project?.runs.some(
     (run) =>
       run.status === 'checking' ||
@@ -166,12 +241,22 @@ export default function Projects() {
   )
   const gated = project?.runs.some((run) => run.workflow?.status === 'gate')
   useEffect(() => {
-    if ((!checking && !gated) || !project || error || busy) return
+    if (staleRegistry || (!checking && !gated) || !project || error || busy) return
     const timer = setTimeout(() => void load(project.id, undefined, true), checking ? 800 : 5000)
     return () => clearTimeout(timer)
-  }, [checking, gated, busy, project, error, load])
-  const disabled = busy || !!error
+  }, [staleRegistry, checking, gated, busy, project, error, load])
+  const disabled = staleRegistry || busy || !!error
+  // A missing checkout or an invalid folder must not lock the entire registry.
+  const registryDisabled =
+    busy ||
+    !list ||
+    staleRegistry ||
+    (!!error && error !== 'project_unavailable' && error !== 'registration_failed')
   async function add(event: FormEvent<HTMLFormElement>) {
+    if (registryDisabled) {
+      event.preventDefault()
+      return
+    }
     const form = event.currentTarget
     const parsed = Registration.safeParse({
       ...values(event),
@@ -179,82 +264,179 @@ export default function Projects() {
       root: list?.root,
     })
     if (!parsed.success) {
-      setError('Inserisci il nome di una sottocartella diretta, senza percorso.')
+      setFolderError(true)
+      moveTo('repo-folder')
       return
     }
+    setFolderError(false)
     if (await load(undefined, parsed.data)) form.reset()
   }
   return (
     <section className="projects" aria-label="Progetti Git">
-      <div className="between">
-        <p>
-          Repository locali · Controlli sulla base Git e piani autorizzati per il profilo Testo.
-        </p>
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => void load()}>
-          <RefreshCw /> Rileggi progetti
-        </Button>
-      </div>
-      <p tabIndex={-1} role="status" ref={status}>
-        {busy ? 'Lettura in corso…' : notice}
-      </p>
-      {error && (
-        <p role="alert" className="warning">
-          {error}
-        </p>
+      {(error || staleRegistry) && (
+        <div role="alert" id="projects-error" tabIndex={-1} className="project-alert between">
+          <span>
+            {error && errors[error]}{' '}
+            {staleRegistry &&
+              (online
+                ? 'Rileggi il registro prima di procedere.'
+                : 'Dati non aggiornati. Rileggi lo stato alla riconnessione.')}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || !online}
+            onClick={() => void load()}
+          >
+            Rileggi lo stato
+          </Button>
+        </div>
       )}
-      <div className="project-grid">
-        <aside>
-          <h2>Repository</h2>
-          {list?.projects.map((item) => (
+      {busy && project && (
+        <div aria-hidden="true" className="pending-operation">
+          {operation}
+        </div>
+      )}
+      <div className="project-grid" data-selected={!!project}>
+        <aside aria-label="Repository locali" className="repo-rail">
+          <div className="between">
+            <h2 id="repositories" tabIndex={-1}>
+              <span className="repo-label">Repository</span>
+              {project && (
+                <Button
+                  variant="ghost"
+                  className="repo-toggle"
+                  aria-expanded={expanded}
+                  aria-controls="repo-options"
+                  onClick={() => setExpanded(!expanded)}
+                >
+                  Repository locali <ChevronDown />
+                </Button>
+              )}
+              <span className="mono">{list?.projects.length ?? '–'}</span>
+            </h2>
             <Button
-              key={item.id}
               variant="ghost"
-              aria-pressed={item.id === wanted}
-              disabled={busy}
-              onClick={() => void load(item.id)}
+              aria-label="Rileggi progetti"
+              title="Rileggi progetti"
+              size="icon"
+              disabled={busy || !online}
+              onClick={() => void load()}
             >
-              <FolderGit2 />
-              {item.name}
+              <RefreshCw />
             </Button>
-          ))}
-          <form onSubmit={add}>
-            <label>
-              Cartella Git
-              <input
-                name="name"
-                disabled={busy}
-                placeholder="nome-repository"
-                required
-                maxLength={80}
-              />
-            </label>
-            <small>Nome della cartella nella root autorizzata all’avvio.</small>
-            <Button variant="outline" disabled={busy || !list}>
-              <Plus /> Registra progetto
-            </Button>
-          </form>
-          <RestoreHistory />
+          </div>
+          <div id="repo-options">
+            <div className="repo-list">
+              {list?.projects.map((item) => (
+                <Button
+                  key={item.id}
+                  variant="ghost"
+                  aria-pressed={item.id === wanted}
+                  disabled={busy || staleRegistry}
+                  onClick={() => void load(item.id)}
+                >
+                  <FolderGit2 />
+                  {item.name}
+                  {item.id === wanted && <ChevronRight />}
+                </Button>
+              ))}
+              {list && !list.projects.length && (
+                <p className="muted">Nessun repository registrato.</p>
+              )}
+            </div>
+
+            <form onSubmit={add}>
+              <label>
+                Cartella Git
+                <input
+                  id="repo-folder"
+                  aria-invalid={folderError}
+                  aria-describedby="repo-hint"
+                  onChange={() => setFolderError(false)}
+                  name="name"
+                  disabled={registryDisabled}
+                  placeholder="nome-repository"
+                  required
+                  maxLength={80}
+                />
+              </label>
+              <small id="repo-hint">
+                {folderError ? (
+                  <span className="warning" role="alert">
+                    Inserisci il nome di una sottocartella diretta, senza percorso.
+                  </span>
+                ) : (
+                  'Nome della cartella nella root autorizzata all’avvio.'
+                )}
+              </small>
+              <Button variant="outline" disabled={registryDisabled}>
+                <Plus /> Registra progetto
+              </Button>
+            </form>
+            <RestoreHistory disabled={registryDisabled} />
+          </div>
+          <p role="status" className="project-notice">
+            {operation || notice}
+          </p>
         </aside>
         {project ? (
           <Project
             key={project.id}
             data={project}
             disabled={disabled}
-            send={(cmd) => load(project.id, cmd)}
+            send={(cmd) => (disabled ? Promise.resolve(false) : load(project.id, cmd))}
           />
-        ) : wanted ? (
-          <p>
-            {list?.projects.find((p) => p.id === wanted)?.name} ·{' '}
-            {busy
-              ? 'Apertura in corso…'
-              : 'Progetto non disponibile. Usa Rileggi progetti per riprovare.'}
-          </p>
+        ) : busy || (!list && !error && !staleRegistry) ? (
+          <div className="project-welcome">
+            <p>Apertura in corso…</p>
+          </div>
+        ) : wanted || error || staleRegistry ? (
+          <div className="project-welcome">
+            <CircleAlert />
+            <h2>{list?.projects.find((p) => p.id === wanted)?.name ?? 'Registro locale'}</h2>
+            <p>Progetto non disponibile. Usa Rileggi progetti per riprovare.</p>
+          </div>
         ) : (
-          <div>
+          <div className="project-welcome">
+            <div className="eyebrow">
+              <FolderGit2 />
+              Progetti Git · locale
+            </div>
             <h2>Registra un progetto</h2>
             <p>
-              Seleziona una cartella Git con almeno un branch locale. Il checkout rimarrà invariato.
+              Inizia da una cartella Git di prova nella root autorizzata, con almeno un branch
+              locale. Usa dati sintetici e repository senza remoti.
             </p>
+            <ol>
+              <li>
+                <GitBranch />
+                <div>
+                  <b>Scegli una base</b>
+                  <p>Il commit del branch resta fissato per tutta la richiesta.</p>
+                </div>
+              </li>
+              <li>
+                <ClipboardList />
+                <div>
+                  <b>Descrivi il risultato</b>
+                  <p>Indica i criteri e verifica il piano prima di autorizzare il lavoro.</p>
+                </div>
+              </li>
+              <li>
+                <GitPullRequest />
+                <div>
+                  <b>Decidi sulla consegna</b>
+                  <p>
+                    Controlla diff e test. L’integrazione crea una ref locale e lascia intatto il
+                    checkout.
+                  </p>
+                </div>
+              </li>
+            </ol>
+            <Button variant="accent" onClick={() => moveTo('repo-folder')}>
+              Scegli cartella Git <ChevronRight />
+            </Button>
           </div>
         )}
       </div>
@@ -299,92 +481,156 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
     setId(command.data.key)
     await send(command.data)
   }
-  return (
-    <div className="project-main">
-      <div className="between">
-        <h2>{data.name}</h2>
-        <Button
-          variant="outline"
-          disabled={disabled || !run}
-          onClick={() => {
-            setId(null)
-            setInvalid('')
-          }}
-        >
-          <Plus />
-          Nuova richiesta
-        </Button>
-      </div>
-      <section className="project-profile">
-        <form
-          key={data.profile}
-          onSubmit={async (event) => {
-            const fields = values(event)
-            if (
-              await send(
-                IntakeCommand.parse({ ...scope(), action: 'configure', profile: fields.profile }),
-              )
+  const profilePanel = (
+    <section className="project-profile" aria-label="Configurazione">
+      <h3 id="profile-state" tabIndex={-1}>
+        <Settings2 />
+        Configurazione
+      </h3>
+      <form
+        key={data.profile}
+        onSubmit={async (event) => {
+          const fields = values(event)
+          if (
+            await send(
+              IntakeCommand.parse({ ...scope(), action: 'configure', profile: fields.profile }),
             )
-              setDraft(null)
-          }}
-        >
-          <label>
-            Profilo di verifica
-            <select
-              name="profile"
-              value={proposed}
-              disabled={disabled || running}
-              onChange={(e) => setDraft(e.target.value === data.profile ? null : e.target.value)}
-            >
-              {Object.entries(profileCommands).map(([v, label]) => (
-                <option key={v} value={v}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Button variant="outline" disabled={disabled || running || proposed === data.profile}>
-            Salva profilo
-          </Button>
-        </form>
-        <small>
-          Attivo · {profileCommands[data.profile]}. Cambiare profilo chiude le richieste in attesa.
-          Ogni comando richiede un’autorizzazione separata.
-        </small>
-        <details>
-          <summary>Ripristino del profilo</summary>
-          <p>
-            Disattiva i comandi e chiude le richieste in attesa solo per {data.name}. Lo storico
-            resta disponibile.
-          </p>
-          <Button
-            variant="outline"
-            disabled={disabled || running}
-            onClick={async () => {
-              if (await send({ ...scope(), action: 'reset' })) setDraft(null)
-            }}
-          >
-            Ripristina solo {data.name}
-          </Button>
-        </details>
-      </section>
-      {data.runs.length > 0 && (
+          )
+            setDraft(null)
+        }}
+      >
         <label>
-          Storico richieste
+          Profilo di verifica
           <select
-            value={run?.id ?? ''}
-            disabled={disabled}
-            onChange={(event) => setId(event.target.value || null)}
+            name="profile"
+            value={proposed}
+            disabled={disabled || running}
+            onChange={(e) => setDraft(e.target.value === data.profile ? null : e.target.value)}
           >
-            <option value="">Nuova richiesta</option>
-            {data.runs.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.id.slice(0, 8)} · {r.branch} ·{' '}
-                {r.plannerPersisting ? 'Salvataggio in attesa' : statuses[r.status]}
+            {Object.entries(profileCommands).map(([v, label]) => (
+              <option key={v} value={v}>
+                {label}
               </option>
             ))}
           </select>
         </label>
+        <Button variant="outline" disabled={disabled || running || proposed === data.profile}>
+          Salva profilo
+        </Button>
+      </form>
+      <small>
+        Attivo · {profileCommands[data.profile]}. Cambiare profilo chiude le richieste in attesa.
+        Ogni comando richiede un’autorizzazione separata.
+      </small>
+      {running && (
+        <small>
+          La configurazione resta bloccata durante i controlli, il piano e la decisione.
+        </small>
+      )}
+      <details>
+        <summary>Ripristino del profilo</summary>
+        <p>
+          Disattiva i comandi e chiude le richieste in attesa solo per {data.name}. Lo storico resta
+          disponibile.
+        </p>
+        <Button
+          variant="outline"
+          disabled={disabled || running}
+          onClick={async () => {
+            if (await send({ ...scope(), action: 'reset' })) setDraft(null)
+          }}
+        >
+          Ripristina solo {data.name}
+        </Button>
+      </details>
+    </section>
+  )
+  const goToRequest = useRef(false)
+  useLayoutEffect(() => {
+    if (!run && goToRequest.current) {
+      goToRequest.current = false
+      moveTo('request-input')
+    }
+  }, [run])
+  return (
+    <div className="project-main" data-editor={!run}>
+      <div className="project-title between">
+        <div>
+          <div className="eyebrow">
+            <FolderGit2 />
+            Progetto locale
+          </div>
+          <h2 id="project-name" tabIndex={-1}>
+            {data.name}
+          </h2>
+        </div>
+        <div className="actions project-tools">
+          {data.runs.length > 0 && (
+            <label className="request-history">
+              <History />
+              <span className="sr-only">Storico richieste</span>
+              <select
+                value={run?.id ?? ''}
+                disabled={disabled}
+                onChange={(event) => {
+                  setId(event.target.value || null)
+                  setInvalid('')
+                }}
+              >
+                <option value="">Nuova richiesta</option>
+                {data.runs.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.id.slice(0, 8)} · {runLabel(r)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {run && (
+            <Button
+              variant="outline"
+              size="icon"
+              title="Configurazione"
+              className="config-jump"
+              aria-label="Configurazione"
+              onClick={() => moveTo('profile-state')}
+            >
+              <Settings2 />
+            </Button>
+          )}
+          {run && (
+            <Button
+              variant="outline"
+              className="request-jump"
+              title="Nuova richiesta"
+              disabled={disabled}
+              onClick={() => {
+                goToRequest.current = true
+                setId(null)
+                setInvalid('')
+              }}
+            >
+              <Plus />
+              <span>Nuova richiesta</span>
+            </Button>
+          )}
+        </div>
+      </div>
+      {!run && profilePanel}
+      {run && proposed !== data.profile && (
+        <p className="project-alert">
+          Profilo modificato e non salvato.{' '}
+          <button type="button" onClick={() => moveTo('profile-state')}>
+            Verifica la configurazione
+          </button>
+        </p>
+      )}
+      {run && running && !run.workflow && !['checking', 'planning'].includes(run.status) && (
+        <p className="project-hint">
+          Un’altra richiesta del progetto è in corso o attende una decisione. Controlla lo storico
+          richieste.
+        </p>
       )}
       {run ? (
         <Run
@@ -399,8 +645,11 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           }
         />
       ) : (
-        <form onSubmit={start}>
-          <h3>Nuova richiesta</h3>
+        <form className="intake" onSubmit={start}>
+          <h3>
+            <ClipboardList />
+            Nuova richiesta
+          </h3>
           <label>
             Branch di base
             <select
@@ -429,11 +678,23 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           )}
           <label>
             Richiesta originale
-            <textarea name="request" required maxLength={4000} rows={3} />
+            <textarea
+              id="request-input"
+              placeholder="Descrivi cosa deve cambiare nel progetto"
+              name="request"
+              required
+              maxLength={4000}
+              rows={3}
+            />
           </label>
           <label>
             Criteri di accettazione
-            <textarea name="criteria" rows={2} maxLength={2000} />
+            <textarea
+              placeholder="Come verificherai il risultato?"
+              name="criteria"
+              rows={2}
+              maxLength={2000}
+            />
           </label>
           <label>
             Domanda bloccante (facoltativa)
@@ -471,25 +732,35 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           </div>
           {invalid && <p role="alert">{invalid}</p>}
           {proposed !== data.profile && (
-            <p>Salva o annulla il cambio di profilo prima di avviare.</p>
+            <p>Salva il cambio di profilo o seleziona di nuovo quello attivo prima di avviare.</p>
           )}
-          <Button disabled={disabled || !base || proposed !== data.profile}>Avvia richiesta</Button>
+          <Button variant="accent" disabled={disabled || !base || proposed !== data.profile}>
+            Avvia richiesta
+          </Button>
         </form>
       )}
-      <details>
-        <summary>Registro del progetto ({data.audit.length})</summary>
+      <details className="project-audit" id="project-audit">
+        <summary>
+          <BookOpen />
+          Registro del progetto ({data.audit.length})
+        </summary>
         <ol>
           {data.audit
             .slice()
             .reverse()
             .map((entry) => (
               <li key={entry.version}>
-                {new Date(entry.at).toLocaleString('it-IT')} · {events[entry.kind]}{' '}
-                {entry.run?.slice(0, 8)}
+                <time dateTime={new Date(entry.at).toISOString()}>
+                  {new Date(entry.at).toLocaleString('it-IT')}
+                </time>
+                <span>{events[entry.kind]}</span>
+                <code>{entry.run?.slice(0, 8) ?? 'Progetto'}</code>
+                <span className="muted mono">v{entry.version}</span>
               </li>
             ))}
         </ol>
       </details>
+      {run && profilePanel}
     </div>
   )
 }
@@ -510,27 +781,52 @@ function Run({
   const profile = run.profile
   return (
     <section className="project-run" aria-label="Dettaglio richiesta">
-      <h3 aria-live="polite">
-        {run.plannerPersisting ? 'Salvataggio in attesa' : statuses[run.status]}
-      </h3>
-      <p className="actions">
-        <GitBranch />
-        {run.branch} · {priorities[run.priority]} · {run.seconds} s
-      </p>
-      <p>
-        Base · <code>{run.sha}</code>
-      </p>
-      <h4>Richiesta originale</h4>
-      <p className="verbatim">{run.request}</p>
-      <h4>Criteri di accettazione</h4>
-      <p className="verbatim">{run.criteria || 'Non indicati all’avvio'}</p>
-      {run.question && <p className="verbatim">Domanda originale · {run.question}</p>}
-      {run.answers.map((item) => (
-        <div key={item.id}>
-          <h4>{item.question}</h4>
-          <p className="verbatim">{item.answer}</p>
+      <div className="request-summary" data-status={run.status}>
+        <div className="between">
+          <h3 id="run-state" className="request-state" tabIndex={-1} aria-live="polite">
+            <GitCommitHorizontal />
+            {run.plannerPersisting ? 'Salvataggio in attesa' : statuses[run.status]}
+          </h3>
+          <span className="mono muted">
+            #{run.id.slice(0, 8)} · {new Date(run.at).toLocaleString('it-IT')}
+          </span>
         </div>
-      ))}
+        <h4 className="sr-only">Richiesta originale</h4>
+        <p className="verbatim request-text">{run.request}</p>
+        <p className="verbatim criteria">
+          <b>Criteri di accettazione</b> {run.criteria || 'Non indicati all’avvio'}
+        </p>
+        <div className="actions request-meta">
+          <span>
+            <GitBranch />
+            {run.branch} · {priorities[run.priority]} · {run.seconds} s
+          </span>
+          <span>
+            Base · <code>{run.sha}</code>
+          </span>
+          <span>
+            Profilo · <code>{profileCommands[profile]}</code>
+          </span>
+        </div>
+        {run.question && <p className="verbatim">Domanda originale · {run.question}</p>}
+        {run.answers.map((item) => (
+          <div key={item.id}>
+            <h4>{item.question}</h4>
+            <p className="verbatim">{item.answer}</p>
+          </div>
+        ))}
+      </div>
+      {run.status === 'ready' && profile === 'intake' && (
+        <p className="project-hint">
+          Profilo Solo richiesta. Per eseguire controlli, configura un profilo e crea una nuova
+          richiesta.
+        </p>
+      )}
+      {run.status === 'superseded' && (
+        <p className="project-hint">
+          Richiesta chiusa al cambio di profilo. Crea una nuova richiesta per il profilo attivo.
+        </p>
+      )}
       {run.pending && !run.planning && !run.selection && run.status === 'needs_input' && (
         <form
           key={run.answers.length}
@@ -553,12 +849,13 @@ function Run({
           <Button disabled={disabled}>Registra chiarimento</Button>
         </form>
       )}
-      <p>
-        Profilo · <code>{profileCommands[profile]}</code>
-      </p>
       <Work run={run} live={live} send={send} scope={scope} disabled={disabled} />
       {run.status === 'ready' && !run.planning && !run.selection && profile !== 'intake' && (
-        <>
+        <div className="base-check">
+          <h4>
+            <Terminal />
+            Controllo della base
+          </h4>
           <small>
             Verranno eseguiti i file del commit indicato, senza rete e senza modificare il checkout.
             Autorizza solo codice fidato.
@@ -571,10 +868,15 @@ function Run({
           >
             Autorizza ed esegui {profile}
           </Button>
-        </>
+        </div>
       )}
       {run.result && (
-        <p>
+        <p className="base-check actions">
+          {run.status === 'passed' ? (
+            <CircleCheck className="positive" />
+          ) : (
+            <CircleAlert className="warning" />
+          )}
           {run.result.exit < 0
             ? 'Nessun codice di uscita del controllo'
             : 'Exit ' + run.result.exit}{' '}
