@@ -8,6 +8,8 @@ import {
   readFileSync,
   lstatSync,
   copyFileSync,
+  cpSync,
+  symlinkSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -261,4 +263,110 @@ test('busy loopback stops pnpm run local before changing build outputs or state'
   assert.equal(result.status, 1)
   assert.match(result.stderr + result.stdout, /4317 non disponibile/)
   assert.deepEqual(inventory(dir), before)
+})
+
+test('dynamic slots enforce file types only where the runtime owns that name', (t) => {
+  const run = '00112233-4455-4677-8899-aabbccddeeff'
+  const attempt = '11112233-4455-4677-8899-aabbccddeeff'
+  for (const slot of [
+    'workflows/' + run + '/repo',
+    'workflows/suggest-' + run + '/repo',
+    'workflows/' + run + '/t3-receipts',
+    'workflows/' + run + '/' + attempt,
+    'workflows/' + run + '/' + attempt + '/t3-runtime/worktrees/repo',
+    'checks/' + attempt,
+    'invoice/net-1',
+    'toy/state/worktrees/repo/factory-m2-task-a',
+    'snapshots/' + 'a'.repeat(64),
+    'restored/restore-AB1234',
+  ]) {
+    const root = scratch(t)
+    const path = join(root, '.forgecrade', slot)
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, 'fixture')
+    const before = inventory(root)
+    for (const purpose of ['launch', 'inspect'])
+      assert.throws(() => checkManaged(root, false, purpose), /Linux locali/)
+    assert.deepEqual(inventory(root), before)
+  }
+  const dir = scratch(t)
+  const repo = join(dir, '.forgecrade/workflows', run, 'repo')
+  mkdirSync(repo, { recursive: true })
+  writeFileSync(join(repo, 'repo'), 'ordinary name')
+  mkdirSync(join(dir, '.forgecrade/checks'))
+  const marker = join(dir, '.forgecrade/checks', attempt + '.json')
+  writeFileSync(marker, '{}')
+  checkManaged(dir)
+  rmSync(marker)
+  mkdirSync(marker)
+  assert.throws(() => checkManaged(dir), /Linux locali/)
+})
+
+test('inspection disregards build mounts only and still rejects nested state mounts', () => {
+  const roots = ['/app']
+  const build = mount('/app/dist', 'virtiofs')
+  const state = mount('/app/.forgecrade', 'ext4')
+  checkMounts(base + build, roots, '/tmp', 'inspect')
+  assert.throws(() => checkMounts(base + build, roots, '/tmp'), /Linux locali/)
+  assert.throws(() => checkMounts(base + build + state, roots, '/tmp', 'inspect'), /Linux locali/)
+})
+
+test('compiled inspections preserve state independently of build readiness', (t) => {
+  const dir = scratch(t)
+  for (const file of ['scripts/engine.mjs', 'apps/local/dist', 'apps/local/package.json']) {
+    cpSync(join(app, file), join(dir, file), { recursive: true })
+  }
+  symlinkSync(join(app, 'apps/local/node_modules'), join(dir, 'apps/local/node_modules'), 'dir')
+  const state = join(dir, '.forgecrade')
+  const cli = (command) =>
+    spawnSync(process.execPath, ['apps/local/dist/cli.js', command], {
+      cwd: dir,
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+  const reads = ['inspect', 'plan-audit']
+  for (const command of reads) {
+    assert.equal(cli(command).status, 1)
+    assert.equal(existsSync(state), false)
+  }
+  const seeded = cli('seed')
+  assert.equal(seeded.status, 0)
+  const before = inventory(state)
+  writeFileSync(join(dir, 'dist'), 'web output unavailable')
+  for (const command of reads) {
+    const result = cli(command)
+    assert.equal(result.status, 0)
+    assert.deepEqual(
+      JSON.parse(result.stdout),
+      command === 'inspect' ? JSON.parse(seeded.stdout) : [],
+    )
+    assert.deepEqual(inventory(state), before)
+  }
+  for (const command of ['serve', 'migrate', 'seed']) {
+    const result = cli(command)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Linux locali/)
+    assert.deepEqual(inventory(state), before)
+  }
+  const run = join(state, 'workflows', '00112233-4455-4677-8899-aabbccddeeff')
+  mkdirSync(run, { recursive: true })
+  writeFileSync(join(run, 'repo'), 'reserved directory')
+  rmSync(join(dir, 'dist'))
+  const invalid = inventory(state)
+  for (const command of [...reads, 'seed', 'serve']) {
+    const result = cli(command)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Linux locali/)
+    assert.deepEqual(inventory(state), invalid)
+  }
+  rmSync(join(run, 'repo'))
+  mkdirSync(join(state, 'state.sqlite-wal'))
+  const invalidJournal = inventory(state)
+  for (const command of reads) {
+    const result = cli(command)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Linux locali/)
+    assert.deepEqual(inventory(state), invalidJournal)
+  }
 })

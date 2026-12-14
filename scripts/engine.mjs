@@ -61,7 +61,16 @@ const storageError = () =>
     'Usa directory Linux locali distinte e canoniche. Evita condivisioni host, link e mount annidati nello stato o nei progetti.',
   )
 
-export function checkMounts(text, roots, scratch) {
+const outputs = [
+  'dist',
+  'apps/local/dist',
+  'packages/contracts/dist',
+  'packages/domain/dist',
+  'packages/runtime/dist',
+  'packages/store/dist',
+]
+export function checkMounts(text, roots, scratch, purpose = 'launch') {
+  const ignored = purpose === 'inspect' ? outputs.map((path) => join(roots[0], path)) : []
   const mounts = text
     .trim()
     .split('\n')
@@ -81,7 +90,12 @@ export function checkMounts(text, roots, scratch) {
     if (!top || !local.has(top.type) || top.path === matches[1]?.path) throw storageError()
     if (
       (roots.includes(root) || root === '/usr') &&
-      mounts.some((m) => m.path !== root && inside(root, m.path))
+      mounts.some(
+        (m) =>
+          m.path !== root &&
+          inside(root, m.path) &&
+          !(root === roots[0] && ignored.some((output) => inside(output, m.path))),
+      )
     )
       throw storageError()
   }
@@ -99,25 +113,81 @@ function canonical(path, optional = false, file = false) {
   return true
 }
 
+// Classify slots during the existing walk, without opening files or walking
+// registered projects. Names such as "repo" elsewhere (including Git data)
+// carry no directory requirement.
+const id = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
+function expectedKind(tree, parent, name) {
+  if (tree === 'peer') return 'file'
+  if (tree === 'checks' && !parent) {
+    if (id.test(name)) return 'directory'
+    if (name.endsWith('.json') && id.test(name.slice(0, -5))) return 'file'
+  }
+  if (
+    tree === 't3-runtime' &&
+    ((parent === 'worktrees' && name === 'repo') ||
+      (parent === 'worktrees/repo' && /^[a-z0-9-]{1,160}$/.test(name)))
+  )
+    return 'directory'
+  if (tree === 'minutes' && !parent && ['minutes', 'inspect'].includes(name)) return 'directory'
+  if (
+    (tree === 'minutes' || tree === 'invoice') &&
+    parent === 't3-receipts' &&
+    /\.(intent|preflight|receipt)$/.test(name)
+  )
+    return 'file'
+  if (tree === 'workflows') {
+    if (!parent && id.test(name.replace(/^suggest-/, ''))) return 'directory'
+    const [run, slot, child, ...rest] = parent.split('/')
+    if (run && !slot && (name === 'repo' || name === 't3-receipts' || id.test(name)))
+      return 'directory'
+    if (slot === 'repo' && !child && name === '.git') return 'directory'
+    if (slot === 't3-receipts' && !child && /\.(intent|preflight|receipt)$/.test(name))
+      return 'file'
+    if (slot && id.test(slot)) {
+      if (!child && ['t3-home', 't3-runtime', 'codex-data', 'intervals'].includes(name))
+        return 'directory'
+      if (
+        child === 't3-runtime' &&
+        [...rest, name].join('/').match(/^worktrees(?:\/repo(?:\/[a-z0-9-]+)?)?$/)
+      )
+        return 'directory'
+    }
+  }
+  if (tree === 'invoice' && !parent && /^(net|tax|total|summary)-[12]$/.test(name))
+    return 'directory'
+  if (
+    tree === 'toy' &&
+    parent === 'state/worktrees/repo' &&
+    /^factory-m2-task-[a-f0-9]{1,64}$/.test(name)
+  )
+    return 'directory'
+  if (tree === 'snapshots' && !parent && /^[a-f0-9]{64}$/.test(name)) return 'directory'
+  if (tree === 'restored' && !parent && /^restore-[A-Za-z0-9]{6}$/.test(name)) return 'directory'
+}
+
 // Only descend into application-owned trees. Never follow links, enumerate
 // registered repositories, or inspect unrelated data alongside the state.
-function managedTree(root, receipts = false) {
+function managedTree(root, tree) {
   if (!canonical(root, true)) return
   const pending = [root]
   while (pending.length) {
     const dir = pending.pop()
+    const parent = dir.slice(root.length + 1)
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name)
-      if (entry.isDirectory() && !receipts) {
+      const kind = tree && expectedKind(tree, parent, entry.name)
+      if (kind === 'directory' && !entry.isDirectory()) throw storageError()
+      if (kind === 'file') canonical(path, false, true)
+      else if (entry.isDirectory()) {
         canonical(path)
         pending.push(path)
-      } else if (receipts) canonical(path, false, true)
-      else if (entry.isSymbolicLink()) throw storageError()
+      } else if (entry.isSymbolicLink()) throw storageError()
     }
   }
 }
 
-export function checkManaged(app, live = false) {
+export function checkManaged(app, live = false, purpose = 'launch') {
   const state = join(app, '.forgecrade')
   const area = live ? join(state, 't3-plan') : state
   canonical(state, true)
@@ -133,7 +203,7 @@ export function checkManaged(app, live = false) {
     'restored',
     ...(live ? ['minutes', 't3-home', 't3-runtime', 'codex-data', 'intervals'] : []),
   ])
-    managedTree(join(area, name), name === 'peer')
+    managedTree(join(area, name), name)
   for (const name of [
     'toy/repo',
     'toy/state',
@@ -150,14 +220,8 @@ export function checkManaged(app, live = false) {
     for (const name of readdirSync(area))
       if (/^state\.sqlite\.(check|suggest)-.*\.json$/.test(name))
         canonical(join(area, name), false, true)
-  for (const path of [
-    'dist',
-    'apps/local/dist',
-    'packages/contracts/dist',
-    'packages/domain/dist',
-    'packages/runtime/dist',
-    'packages/store/dist',
-  ]) {
+  if (purpose === 'inspect') return
+  for (const path of outputs) {
     const parts = path.split('/')
     let parent = app
     for (const part of parts.slice(0, -1)) {
@@ -168,7 +232,7 @@ export function checkManaged(app, live = false) {
   }
 }
 
-export function inspectEngine(live = false) {
+export function inspectEngine(live = false, purpose = 'launch') {
   const label = detect({
     platform: process.platform,
     arch: process.arch,
@@ -196,8 +260,8 @@ export function inspectEngine(live = false) {
       canonical(projects)
       roots.push(projects)
     }
-    checkMounts(readFileSync('/proc/self/mountinfo', 'utf8'), roots, scratch)
-    checkManaged(app, live)
+    checkMounts(readFileSync('/proc/self/mountinfo', 'utf8'), roots, scratch, purpose)
+    checkManaged(app, live, purpose)
   } catch {
     throw storageError()
   }
