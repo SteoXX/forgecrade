@@ -149,7 +149,14 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     const otherButton = (name: string) => second.getByRole('button', { name, exact: true })
     if (mobile) await otherButton('Repository locali').press('Enter')
     await second.getByText('Ripristina una copia storica').press('Enter')
+    if (mobile) await second.setViewportSize({ width: 320, height: 520 })
     await otherButton('Diff del candidato').press('Enter')
+    const openDiff = second.getByRole('dialog')
+    const closeDiff = openDiff.getByRole('button', { name: 'Chiudi diff' })
+    await expect(closeDiff).toBeFocused()
+    await openDiff.evaluate((dialog) => {
+      dialog.scrollTop = dialog.scrollHeight
+    })
     let session: 'offline' | 'online' | 'expired' = 'offline'
     await second.route(base + '/api/beta', (route) =>
       session === 'online'
@@ -157,7 +164,10 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
         : route.fulfill({ status: session === 'expired' ? 401 : 503 }),
     )
     await expect(second.getByText(/Dati non aggiornati · riconnessione/)).toBeAttached()
-    await expect(second.getByRole('dialog')).toContainText('Decisione sospesa')
+    await expect(openDiff.getByRole('status')).toContainText('Decisione sospesa')
+    await expect(openDiff.getByRole('status')).toBeInViewport({ ratio: 1 })
+    await expect(closeDiff).toBeInViewport({ ratio: 1 })
+    await expect(closeDiff).toBeFocused()
     await second.keyboard.press('Escape')
     const blocked = async () => {
       for (const name of [
@@ -220,6 +230,19 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     for (const width of mobile ? [320, 390] : [768, 851, 1024, 1100, 1440]) {
       await page.setViewportSize({ width, height: mobile ? 844 : 900 })
       await fits()
+    }
+    const demo = page.getByRole('link', { name: 'Demo', exact: true })
+    await demo.focus()
+    const original = await demo.elementHandle()
+    for (const width of [941, 940, 941]) {
+      await page.setViewportSize({ width, height: 844 })
+      await expect(
+        page.locator(
+          width === 940 ? '.brand-tools + .board-nav' : '.board-controls + .brand-tools',
+        ),
+      ).toBeVisible()
+      await expect(demo).toBeFocused()
+      expect(await original.evaluate((link) => document.activeElement === link)).toBe(true)
     }
     await page.setViewportSize({ width: mobile ? 320 : 1440, height: 844 })
     const toggle = button('Repository locali')

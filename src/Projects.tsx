@@ -73,12 +73,19 @@ const events = {
   authorize: 'Controllo autorizzato',
   result: 'Esito registrato',
 }
-const errors: Record<string, string> = {
+const errors = {
   registration_failed:
     'Verifica il nome, la root autorizzata, i branch locali e le registrazioni esistenti.',
   project_unavailable: 'Progetto non disponibile. Verifica la directory registrata.',
   check_state: 'Stato o file del profilo non disponibili. Rileggi il progetto prima di procedere.',
   session_required: 'Sessione scaduta. Ricarica la pagina.',
+  unknown: 'Esito non confermato. Rileggi lo stato prima di procedere.',
+}
+type ProjectIssue = keyof typeof errors
+class ProjectFailure extends Error {
+  constructor(readonly code: ProjectIssue) {
+    super(errors[code])
+  }
 }
 async function request(
   path: string,
@@ -96,9 +103,8 @@ async function request(
   const result: unknown = await response.json()
   if (!response.ok) {
     const code = result && typeof result === 'object' && 'code' in result ? result.code : null
-    throw new Error(
-      (typeof code === 'string' && errors[code]) ||
-        'Richiesta non valida. Controlla i campi e aggiorna.',
+    throw new ProjectFailure(
+      typeof code === 'string' && Object.hasOwn(errors, code) ? (code as ProjectIssue) : 'unknown',
     )
   }
   return result
@@ -114,7 +120,13 @@ export default function Projects({ online }: { online: boolean }) {
   const [wanted, setWanted] = useState<string>()
   const [operation, setOperation] = useState('')
   const busy = !!operation
-  const [error, setError] = useState('')
+  const [error, setError] = useState<ProjectIssue>()
+  const connection = useRef<symbol | null>(null)
+  const [needsRegistry, setNeedsRegistry] = useState(!online)
+  useLayoutEffect(() => {
+    connection.current = online ? Symbol() : null
+    if (!online) setNeedsRegistry(true)
+  }, [online])
   const [folderError, setFolderError] = useState(false)
   const [notice, setNotice] = useState('')
   const pending = useRef<AbortController | null>(null)
@@ -128,11 +140,13 @@ export default function Projects({ online }: { online: boolean }) {
   }, [busy, error])
   const load = useCallback(
     async (id?: string, cmd?: IntakeCommand | Registration, background = false) => {
-      if (background && pending.current) return false
+      const generation = connection.current
+      if (!generation || (background && pending.current)) return false
       pending.current?.abort()
       const controller = new AbortController()
       pending.current = controller
       const signal = controller.signal
+      const stale = () => signal.aborted || generation !== connection.current
       if (!background) {
         if (cmd || id || document.activeElement?.closest('.projects')) {
           const action = cmd && 'action' in cmd ? cmd.action : undefined
@@ -158,32 +172,35 @@ export default function Projects({ online }: { online: boolean }) {
                   ? 'Avvio del piano…'
                   : 'Registrazione in corso…',
         )
-        setError('')
+        setError(undefined)
         setNotice('')
       }
       try {
         let target = id
         if (cmd && !('action' in cmd)) {
           const entry = RegistryEntry.parse(await request('', signal, cmd))
+          if (stale()) return false
           target = entry.id
         }
         if (!id) {
           const catalog = ProjectList.parse(await request('', signal))
-          if (signal.aborted) return false
+          if (stale()) return false
           setList(catalog)
+          // Only a fresh catalog read can reconcile a connection loss.
+          if (!cmd) setNeedsRegistry(false)
           target ??=
             catalog.projects.find((p) => p.id === sessionStorage.getItem(selected))?.id ??
             catalog.projects[0]?.id
         }
         if (target) {
-          if (signal.aborted) return false
+          if (stale()) return false
           sessionStorage.setItem(selected, target)
           setWanted(target)
           setProject((current) => (current?.id === target ? current : undefined))
           const action = cmd && 'action' in cmd ? cmd : undefined
           const view = ProjectView.parse(await request('/' + target, signal, action))
-          if (signal.aborted) return false
-          if (view.id !== target) throw new Error(errors.project_unavailable)
+          if (stale()) return false
+          if (view.id !== target) throw new ProjectFailure('project_unavailable')
           setProject(view)
           if (!background) {
             setNotice(
@@ -195,14 +212,11 @@ export default function Projects({ online }: { online: boolean }) {
         } else setProject(undefined)
         return true
       } catch (err) {
-        if (!signal.aborted && err instanceof Error && err.message === errors.project_unavailable)
-          setProject(undefined)
-        if (!signal.aborted)
-          setError(
-            err instanceof Error && Object.values(errors).includes(err.message)
-              ? err.message
-              : 'Esito non confermato. Rileggi lo stato prima di procedere.',
-          )
+        if (!stale()) {
+          const code = err instanceof ProjectFailure ? err.code : 'unknown'
+          if (code === 'project_unavailable') setProject(undefined)
+          setError(code)
+        }
         return false
       } finally {
         if (pending.current === controller) {
@@ -217,11 +231,7 @@ export default function Projects({ online }: { online: boolean }) {
     void load()
     return () => pending.current?.abort()
   }, [load])
-  // Keep the last snapshot read-only until an explicit read succeeds after reconnect.
-  useEffect(() => {
-    if (!online)
-      setError((current) => current || 'Dati non aggiornati. Rileggi lo stato alla riconnessione.')
-  }, [online])
+  const staleRegistry = !online || needsRegistry
   const checking = project?.runs.some(
     (run) =>
       run.status === 'checking' ||
@@ -231,16 +241,17 @@ export default function Projects({ online }: { online: boolean }) {
   )
   const gated = project?.runs.some((run) => run.workflow?.status === 'gate')
   useEffect(() => {
-    if (!online || (!checking && !gated) || !project || error || busy) return
+    if (staleRegistry || (!checking && !gated) || !project || error || busy) return
     const timer = setTimeout(() => void load(project.id, undefined, true), checking ? 800 : 5000)
     return () => clearTimeout(timer)
-  }, [online, checking, gated, busy, project, error, load])
-  const disabled = !online || busy || !!error
+  }, [staleRegistry, checking, gated, busy, project, error, load])
+  const disabled = staleRegistry || busy || !!error
   // A missing checkout or an invalid folder must not lock the entire registry.
   const registryDisabled =
     busy ||
-    !online ||
-    (!!error && error !== errors.project_unavailable && error !== errors.registration_failed)
+    !list ||
+    staleRegistry ||
+    (!!error && error !== 'project_unavailable' && error !== 'registration_failed')
   async function add(event: FormEvent<HTMLFormElement>) {
     if (registryDisabled) {
       event.preventDefault()
@@ -262,9 +273,15 @@ export default function Projects({ online }: { online: boolean }) {
   }
   return (
     <section className="projects" aria-label="Progetti Git">
-      {error && (
+      {(error || staleRegistry) && (
         <div role="alert" id="projects-error" tabIndex={-1} className="project-alert between">
-          <span>{error}</span>
+          <span>
+            {error && errors[error]}{' '}
+            {staleRegistry &&
+              (online
+                ? 'Rileggi il registro prima di procedere.'
+                : 'Dati non aggiornati. Rileggi lo stato alla riconnessione.')}
+          </span>
           <Button
             size="sm"
             variant="outline"
@@ -316,7 +333,7 @@ export default function Projects({ online }: { online: boolean }) {
                   key={item.id}
                   variant="ghost"
                   aria-pressed={item.id === wanted}
-                  disabled={busy || !online}
+                  disabled={busy || staleRegistry}
                   onClick={() => void load(item.id)}
                 >
                   <FolderGit2 />
@@ -353,7 +370,7 @@ export default function Projects({ online }: { online: boolean }) {
                   'Nome della cartella nella root autorizzata all’avvio.'
                 )}
               </small>
-              <Button variant="outline" disabled={registryDisabled || !list}>
+              <Button variant="outline" disabled={registryDisabled}>
                 <Plus /> Registra progetto
               </Button>
             </form>
@@ -370,11 +387,11 @@ export default function Projects({ online }: { online: boolean }) {
             disabled={disabled}
             send={(cmd) => (disabled ? Promise.resolve(false) : load(project.id, cmd))}
           />
-        ) : busy || (!list && !error) ? (
+        ) : busy || (!list && !error && !staleRegistry) ? (
           <div className="project-welcome">
             <p>Apertura in corso…</p>
           </div>
-        ) : wanted || error ? (
+        ) : wanted || error || staleRegistry ? (
           <div className="project-welcome">
             <CircleAlert />
             <h2>{list?.projects.find((p) => p.id === wanted)?.name ?? 'Registro locale'}</h2>

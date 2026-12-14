@@ -503,8 +503,14 @@
   border-radius: 6px;
   font-size: 13px;
 }
-.candidate-diff > .between {
+.candidate-diff .diff-heading {
   margin-bottom: 8px;
+}
+.beta .diff-heading .between {
+  flex-wrap: nowrap;
+}
+.beta .diff-heading p {
+  margin: 6px 0 0;
 }
 .candidate-diff .removed {
   color: var(--bad);
@@ -803,7 +809,7 @@
   gap: var(--gap);
   grid-template-columns: minmax(0, 1fr);
 }
-.projects .candidate-diff .between {
+.projects .candidate-diff .diff-heading {
   position: sticky;
   top: calc(-1 * var(--pad));
   padding-block: 10px;

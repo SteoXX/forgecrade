@@ -352,7 +352,7 @@ export default function Beta() {
   const reopen = state === 'expired' || state === 'unknown'
   const wrapped = useSyncExternalStore(watchHeader, () => wrappedHeader.matches)
   const tools = (
-    <div className="actions brand-tools">
+    <div key="brand-tools" className="actions brand-tools">
       <a href="/app">
         Demo <ArrowUpRight />
       </a>

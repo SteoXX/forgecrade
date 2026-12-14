@@ -247,23 +247,25 @@ const CandidateDiff = memo(function CandidateDiff({
         aria-labelledby="diff-title"
         onClose={() => setVisible(false)}
       >
-        <div className="between">
-          <h2 id="diff-title">Modifiche del candidato</h2>
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label="Chiudi diff"
-            onClick={() => dialog.current?.close()}
-          >
-            <X />
-          </Button>
+        <div className="diff-heading">
+          <div className="between">
+            <h2 id="diff-title">Modifiche del candidato</h2>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Chiudi diff"
+              onClick={() => dialog.current?.close()}
+            >
+              <X />
+            </Button>
+          </div>
+          {visible && disabled && (
+            <p role="status" className="warning">
+              Decisione sospesa. Chiudi il diff e verifica lo stato del progetto.
+            </p>
+          )}
         </div>
         <code>{sha}</code>
-        {visible && disabled && (
-          <p role="status" className="warning">
-            Decisione sospesa. Chiudi il diff e verifica lo stato del progetto.
-          </p>
-        )}
         {visible && (
           <pre>
             {diff.split('\n').map((line, i, lines) => (
