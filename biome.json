@@ -4,6 +4,7 @@
       "**/*.ts",
       "**/*.tsx",
       "**/*.mts",
+      "scripts/release-doctor.mjs",
       "!**/dist/**",
       "!**/node_modules/**",
       "!**/test-results/**"

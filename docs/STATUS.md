@@ -1,6 +1,14 @@
 # Forgecrade · Stato delle milestone
 
-## M5 · Candidato locale
+## M11 · Candidato locale in verifica
+
+La [qualificazione Linux](M11.md) copre installazione offline, prerequisiti, Dashboard e confronto limitato con un turno Codex. Tre casi completi con peer, uno su tre con esecuzione reale. Due sospensioni richiedono diagnosi. macOS non qualificato.
+
+## M6–M10 · Integrate
+
+[Minutes](M6.md) ha introdotto la consegna su SHA esatto. [Progetti Git](M7.md) gestisce richieste e profili, il [profilo Testo](M8.md) compone piani vincolati e il [recupero locale](M9.md) conserva lo storico verificabile. La [Dashboard](M10.md) riunisce pianificazione, evidenze e decisioni.
+
+## M5 · Integrata
 
 La [beta locale](M5.md) riunisce task e piano sintetici. Comprende verifica del diff, decisioni locali, registro filtrato e misure dei tre casi riproducibili. Le operazioni di controllo e ripresa del piano restano nella CLI.
 
