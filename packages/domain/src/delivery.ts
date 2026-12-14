@@ -9,6 +9,7 @@ import type {
   PreviewIntentV1,
   PreviewKey,
   ReviewV1,
+  ReviewProbeReceiptV1,
 } from '@forgecrade/contracts'
 import { previewDigest, previewJson } from './preview.js'
 
@@ -64,6 +65,8 @@ export function validateDelivery(
   const criteria = intent.context.criteria.map(({ id }) => id)
   let pendingCheck: string | undefined
   let pendingReview: Extract<DeliveryEvent, { kind: 'review_intent' }> | undefined
+  let pendingProbe: Extract<DeliveryEvent, { kind: 'review_check_intent' }> | undefined
+  const probes: ReviewProbeReceiptV1[] = []
   let correction: Extract<DeliveryEvent, { kind: 'correction_intent' }> | undefined
   let review: ReviewV1 | undefined
   let reviewDiff: string | undefined
@@ -95,7 +98,15 @@ export function validateDelivery(
     }
     if (decision) requireEvidence(['dispatch', 'delivered', 'halt'].includes(event.kind))
     if (pendingCheck) requireEvidence(event.kind === 'check_receipt' || terminal || stopping)
-    if (pendingReview) requireEvidence(event.kind === 'review' || terminal || stopping)
+    if (pendingReview)
+      requireEvidence(
+        event.kind === 'review' ||
+          event.kind === 'review_check_intent' ||
+          event.kind === 'review_check_receipt' ||
+          terminal ||
+          stopping,
+      )
+    if (pendingProbe) requireEvidence(event.kind === 'review_check_receipt' || terminal || stopping)
     if (correction) requireEvidence(event.kind === 'corrected' || terminal || stopping)
     switch (event.kind) {
       case 'check_intent':
@@ -129,7 +140,31 @@ export function validateDelivery(
         reserve(event.attemptId)
         reviews++
         pendingReview = event
+        probes.length = 0
         break
+      case 'review_check_intent':
+        requireEvidence(
+          pendingReview?.attemptId === event.attemptId &&
+            pendingReview.candidateSha === event.candidateSha &&
+            probes.length < 4 &&
+            probes.every((check) => check.status === 'pass' || check.status === 'fail') &&
+            probes.every((check) => check.proposalDigest !== event.proposalDigest),
+        )
+        pendingProbe = event
+        break
+      case 'review_check_receipt': {
+        const { check } = event
+        requireEvidence(
+          pendingProbe?.attemptId === check.attemptId &&
+            pendingProbe.candidateSha === check.candidateSha &&
+            pendingProbe.inputId === check.inputId &&
+            pendingProbe.suiteDigest === check.suiteDigest &&
+            pendingProbe.proposalDigest === check.proposalDigest,
+        )
+        probes.push(check)
+        pendingProbe = undefined
+        break
+      }
       case 'review': {
         requireEvidence(
           pendingReview &&
@@ -140,8 +175,8 @@ export function validateDelivery(
             event.review.runId === key.runId &&
             event.review.revision === key.revision &&
             previewJson(event.review.criteria) === previewJson(criteria) &&
-            event.review.findings.every(
-              (finding) => allowed.has(finding.path) && criteria.includes(finding.criterion),
+            event.review.proposals.every(
+              (probe) => allowed.has(probe.path) && criteria.includes(probe.criterion),
             ),
         )
         const {
@@ -150,7 +185,7 @@ export function validateDelivery(
           contextDigest,
           candidateSha,
           criteria: covered,
-          verdict,
+          proposals,
           findings,
         } = event.review
         requireEvidence(
@@ -162,11 +197,22 @@ export function validateDelivery(
                 contextDigest,
                 candidateSha,
                 criteria: covered,
-                verdict,
-                findings,
+                proposals,
               }),
             ),
         )
+        requireEvidence(probes.length === proposals.length)
+        const verified = proposals.flatMap((proposal, index) => {
+          const check = probes[index]
+          requireEvidence(
+            check &&
+              (check.status === 'pass' || check.status === 'fail') &&
+              check.inputId === proposal.inputId &&
+              check.proposalDigest === previewDigest(previewJson(proposal)),
+          )
+          return check.status === 'fail' ? [{ ...proposal, failedCheck: check }] : []
+        })
+        requireEvidence(previewJson(findings) === previewJson(verified))
         review = event.review
         reviewDiff = pendingReview.diffDigest
         pendingReview = undefined

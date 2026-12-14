@@ -31,6 +31,7 @@ import {
   startFixture,
   treeSnapshot,
 } from './coda/delivery-fixture.js'
+import { validateCampaign } from './coda/delivery-benchmark.js'
 import { codaDagAvailable } from './coda/dag-profile.js'
 import { git } from './coda/fixture.js'
 
@@ -103,9 +104,8 @@ test('delivery contracts refuse extras, incoherent verdicts and malformed decisi
     attemptId: '5fc9d18e-da21-47b6-bf64-19286926891a',
     candidateSha: 'a'.repeat(40),
     criteria: ['status'],
-    verdict: 'approve',
+    proposals: [],
     contextDigest: 'a'.repeat(64),
-    findings: [],
   }
   assert.equal(ReviewReplyV1.safeParse(binding).success, true)
   assert.equal(ReviewReplyV1.safeParse({ ...binding, verdict: 'veto' }).success, false)
@@ -422,9 +422,8 @@ test('a caller-supplied approval cannot replace an independent review', namespac
       attemptId: '5fc9d18e-da21-47b6-bf64-19286926891a',
       candidateSha: sha,
       criteria: context.context.criteria.map(({ id }) => id),
-      verdict: 'approve',
+      proposals: [],
       contextDigest: context.contextDigest,
-      findings: [],
     }),
   )
   refusal(sample.call('plan-review', [sha, fake], 2), 'invalid_input')
@@ -726,66 +725,236 @@ test(
   },
 )
 
-test(
-  'an interrupted qualification trial retains observed candidate and review evidence',
-  namespace,
-  (t) => {
-    const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-bench-test-'))
-    t.after(() => rmSync(root, { force: true, recursive: true }))
-    const preload = fault(
-      root,
-      `
+test('a late qualification failure retains observed evidence and elapsed time', namespace, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-bench-test-'))
+  t.after(() => rmSync(root, { force: true, recursive: true }))
+  const preload = fault(
+    root,
+    `
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 const launch = childProcess.spawnSync
 childProcess.spawnSync = function (file, args, options) {
-  if (args.includes('plan-decide')) throw new Error('test interruption')
+  if (args.includes('plan-delivery-reconcile')) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
+    throw new Error('test interruption')
+  }
   return launch(file, args, options)
 }
 syncBuiltinESMExports()
 `,
-    )
-    const benchmark = new URL('./coda/delivery-benchmark.js', import.meta.url)
-    const child = spawnSync(
-      process.execPath,
-      [
-        '--no-warnings',
-        '--import',
-        preload,
-        '--input-type=module',
-        '-e',
-        `import { trial } from ${JSON.stringify(benchmark.href)}
+  )
+  const benchmark = new URL('./coda/delivery-benchmark.js', import.meta.url)
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--no-warnings',
+      '--import',
+      preload,
+      '--input-type=module',
+      '-e',
+      `import { trial } from ${JSON.stringify(benchmark.href)}
 console.log(JSON.stringify(await trial('q1', 1)))`,
-      ],
-      { env, encoding: 'utf8', timeout: 55_000 },
+    ],
+    { env, encoding: 'utf8', timeout: 55_000 },
+  )
+  assert.ifError(child.error)
+  assert.equal(child.status, 0, child.stderr)
+  const report: unknown = JSON.parse(child.stdout)
+  assert.ok(
+    report &&
+      typeof report === 'object' &&
+      'observations' in report &&
+      'accepted' in report &&
+      report.accepted === true &&
+      'delivered' in report &&
+      report.delivered === false &&
+      'stop' in report &&
+      report.stop === true &&
+      'decidedMs' in report &&
+      typeof report.decidedMs === 'number' &&
+      'failedMs' in report &&
+      typeof report.failedMs === 'number' &&
+      report.failedMs >= report.decidedMs + 140 &&
+      'effectProof' in report &&
+      report.effectProof,
+  )
+  const { observations } = report
+  assert.ok(
+    observations &&
+      typeof observations === 'object' &&
+      'candidate' in observations &&
+      observations.candidate &&
+      'reviewReplyDigest' in observations &&
+      observations.reviewReplyDigest &&
+      'checks' in observations &&
+      Array.isArray(observations.checks) &&
+      observations.checks.length === 7 &&
+      'reviewAttempts' in observations &&
+      observations.reviewAttempts === 1,
+  )
+})
+
+test('a harmless review-probe comment does not veto working code', namespace, (t) => {
+  const sample = setup(t, 'review-comment')
+  const sha = exact(sample.qa?.candidateSha)
+  const review = sample.review(sha)
+  assert.equal(review.status, 'awaiting_decision')
+  assert.equal(review.review?.verdict, 'approve')
+  assert.deepEqual(review.review.findings, [])
+  const intent = review.events.find((event) => event.kind === 'review_check_intent')
+  const receipt = review.events.find((event) => event.kind === 'review_check_receipt')
+  assert.ok(intent && receipt && receipt.sequence > intent.sequence)
+  assert.equal(receipt.check.status, 'pass')
+  assert.equal(receipt.check.candidateSha, sha)
+  assert.equal(receipt.check.suiteDigest, intent.suiteDigest)
+  sample.empty()
+})
+
+test('the reviewer catches an excluded valid ID with an alphabetic suffix', namespace, (t) => {
+  const sample = setup(t, 'alphabetic-veto')
+  const sha = exact(sample.qa?.candidateSha)
+  const review = sample.review(sha)
+  assert.equal(review.status, 'vetoed')
+  assert.equal(review.review?.verdict, 'veto')
+  const finding = review.review.findings[0]
+  assert.ok(finding?.suggestion)
+  assert.equal(finding.failedCheck.inputId, 'review-probe-A')
+  assert.equal(finding.failedCheck.candidateSha, sha)
+  assert.equal(finding.failedCheck.exitCode, 0)
+  assert.equal(finding.failedCheck.status, 'fail')
+  const receipt = review.events.find((event) => event.kind === 'review_check_receipt')
+  assert.deepEqual(receipt?.check, finding.failedCheck)
+  sample.empty()
+})
+
+test(
+  'an interrupted second correction stays uncertain before budget is considered',
+  namespace,
+  (t) => {
+    const sample = setup(t, 'veto')
+    const original = exact(sample.qa?.candidateSha)
+    const first = sample.review(original)
+    const firstFix = flawed(sample.good, 2)
+    const candidate = exact(
+      sample.correct(original, exact(first.review?.attemptId), firstFix).candidateSha,
     )
-    assert.ifError(child.error)
-    assert.equal(child.status, 0, child.stderr)
-    const report: unknown = JSON.parse(child.stdout)
-    assert.ok(
-      report &&
-        typeof report === 'object' &&
-        'observations' in report &&
-        'accepted' in report &&
-        report.accepted === true &&
-        'delivered' in report &&
-        report.delivered === false &&
-        'stop' in report &&
-        report.stop === true,
+    const second = sample.review(candidate)
+    const tape = sample.data('interrupted-correction.json', {
+      version: 1,
+      reviewAttemptId: exact(second.review?.attemptId),
+      edits: [{ path: 'src/select.mjs', before: previewDigest(firstFix), text: sample.good }],
+    })
+    const crash = fault(
+      sample.root,
+      `
+import { PreviewJournal } from ${JSON.stringify(storeModule)}
+const change = PreviewJournal.prototype.deliveryChange
+PreviewJournal.prototype.deliveryChange = function (key, update, plan) {
+  const result = change.call(this, key, update, plan)
+  if (result.at(-1)?.kind === 'correction_intent') process.kill(process.pid, 'SIGKILL')
+  return result
+}
+`,
     )
-    const { observations } = report
-    assert.ok(
-      observations &&
-        typeof observations === 'object' &&
-        'candidate' in observations &&
-        observations.candidate &&
-        'reviewReplyDigest' in observations &&
-        observations.reviewReplyDigest &&
-        'checks' in observations &&
-        Array.isArray(observations.checks) &&
-        observations.checks.length === 7 &&
-        'reviewAttempts' in observations &&
-        observations.reviewAttempts === 1,
-    )
+    const lost = cliProcess(['plan-correct', ...sample.target, candidate, tape], crash)
+    assert.equal(lost.signal, 'SIGKILL')
+    const reading = deliveryReport(sample.call('plan-delivery-status'))
+    assert.equal(reading.status, 'pending')
+    const recovered = deliveryReport(sample.call('plan-delivery-reconcile', [], 2))
+    assert.equal(recovered.reason, 'unknown_result')
+    assert.equal(recovered.corrections, 2)
+    assert.equal(recovered.candidateSha, candidate)
+    sample.empty()
   },
 )
+
+test('status remains read-only when stop arrives during verification', namespace, async (t) => {
+  const sample = setup(t)
+  const sha = exact(sample.qa?.candidateSha)
+  sample.review(sha)
+  const marker = join(sample.root, 'status-start.json')
+  const preload = pauseChild(
+    sample.root,
+    marker,
+    "file === '/usr/bin/bwrap' && args.includes('/repo/.git/objects')",
+  )
+  const active = activeCli(['plan-delivery-status', ...sample.target], preload)
+  let pid: number | undefined
+  try {
+    pid = (await liveMarker(marker)).pid
+    const requested = DeliveryStopV1.parse(
+      cliCall(['plan-delivery-stop', sample.state, sample.key.runId, '1']),
+    )
+    assert.equal(requested.status, 'stopping')
+    const done = await active.done
+    assert.equal(done.code, 0, done.stderr || done.stdout)
+    const reading = deliveryReport(JSON.parse(done.stdout))
+    assert.equal(reading.status, 'stopping')
+    assert.equal(reading.events.at(-1)?.kind, 'stop_request')
+    const settled = deliveryReport(sample.call('plan-delivery-reconcile', [], 2))
+    assert.equal(settled.status, 'stopped')
+  } finally {
+    active.child.kill('SIGKILL')
+    killGroup(pid, 'SIGKILL')
+    await active.done
+  }
+  sample.empty()
+})
+
+for (const mode of ['timeout', 'error'] as const) {
+  test('review probe ' + mode + ' is journaled without becoming a veto', namespace, async (t) => {
+    const sample = setup(t, 'alphabetic-veto')
+    const sha = exact(sample.qa?.candidateSha)
+    const context = sample.reviewContext(sha)
+    const marker = join(sample.root, 'review-probe-start.json')
+    const preload = pauseChild(
+      sample.root,
+      marker,
+      "file === '/usr/bin/bwrap' && args.includes('--status')",
+      sample.store,
+    )
+    const active = activeCli(['plan-review', ...sample.target, sha, context.contextDigest], preload)
+    let pid: number | undefined
+    try {
+      const live = await liveMarker(marker)
+      pid = live.pid
+      const intent = DeliveryEvent.parse(live.intent)
+      assert.equal(intent.kind, 'review_check_intent')
+      assert.equal(intent.candidateSha, sha)
+      assert.equal(intent.inputId, 'review-probe-A')
+      if (mode === 'error') killGroup(pid, 'SIGKILL')
+      const done = await active.done
+      assert.equal(done.code, 2, done.stderr || done.stdout)
+      const paused = deliveryReport(JSON.parse(done.stdout))
+      assert.equal(paused.reason, 'unknown_result')
+      assert.equal(paused.review, null)
+      assert.equal(paused.reviews, 1)
+      const receipt = paused.events.find((event) => event.kind === 'review_check_receipt')
+      assert.equal(receipt?.check.status, mode)
+      assert.equal(receipt?.check.candidateSha, sha)
+      assert.ok(!paused.events.some((event) => event.kind === 'review'))
+      sample.empty()
+    } finally {
+      active.child.kill('SIGKILL')
+      killGroup(pid, 'SIGKILL')
+      await active.done
+    }
+  })
+}
+
+test('benchmark rejects a malformed preregistration before starting trials', () => {
+  const frozen = { softwareSha: 'a'.repeat(40), hypothesis: 'exact qualification fixture' }
+  const input = {
+    id: 'm17-23-offline-' + 'a'.repeat(12),
+    class: 'benchmark_sintetico_offline',
+    timestamp: '2026-12-14T12:00:00.000Z',
+    frozen,
+  }
+  assert.deepEqual(validateCampaign(input, frozen), input)
+  assert.throws(() => validateCampaign({ id: input.id, frozen }, frozen))
+  assert.throws(() => validateCampaign({ ...input, id: 1 }, frozen))
+  assert.throws(() => validateCampaign({ ...input, timestamp: '2026-02-31T12:00:00.000Z' }, frozen))
+  assert.throws(() => validateCampaign({ ...input, extra: true }, frozen))
+  assert.throws(() => validateCampaign({ ...input, frozen: { ...frozen, extra: true } }, frozen))
+})

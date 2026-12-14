@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { z } from 'zod'
 import { PreviewJournal } from '@forgecrade/store'
 import { previewDigest, previewJson } from '@forgecrade/domain'
 import { deliveryReport, startFixture } from './delivery-fixture.js'
@@ -64,6 +65,7 @@ function freeze() {
     ]),
     suiteCodeDigest: sha256([
       'apps/local/dist/tests/coda/oracle.js',
+      'apps/local/dist/tests/coda/review-probe.js',
       'apps/local/dist/tests/coda/fixture.js',
     ]),
     host: {
@@ -99,6 +101,22 @@ function freeze() {
   }
 }
 
+const campaignClass = 'benchmark_sintetico_offline'
+const campaignId = (softwareSha: string) => 'm17-23-offline-' + softwareSha.slice(0, 12)
+export function validateCampaign(value: unknown, frozen: { softwareSha: string }) {
+  const prescription = z
+    .strictObject({
+      id: z.literal(campaignId(frozen.softwareSha)),
+      class: z.literal(campaignClass),
+      timestamp: z.iso.datetime({ precision: 3 }),
+      frozen: z.unknown(),
+    })
+    .parse(value)
+  assert.equal(previewJson(prescription), previewJson(value))
+  assert.equal(previewJson(prescription.frozen), previewJson(frozen))
+  return prescription
+}
+
 function partialEvidence(root: string, id: CaseId) {
   const store = join(root, 'state', 'preview.sqlite')
   if (!existsSync(store)) return null
@@ -130,6 +148,9 @@ function partialEvidence(root: string, id: CaseId) {
       ),
       authoredContexts: qa.flatMap((event) =>
         event.kind === 'dispatch' ? [event.attempt.contextDigest] : [],
+      ),
+      reviewProbes: delivery.flatMap((event) =>
+        event.kind === 'review_check_receipt' ? [event.check] : [],
       ),
       reviewerDigest: lastReview?.kind === 'review' ? lastReview.review.reviewerDigest : null,
       reviewContextDigest: lastReview?.kind === 'review' ? lastReview.review.contextDigest : null,
@@ -215,7 +236,7 @@ export async function trial(id: CaseId, index: number) {
       id,
       started: true,
       accepted,
-      delivered: true,
+      delivered: true as const,
       reason: null,
       stop: false,
       prepMs: Math.round(preparedAt - start),
@@ -236,6 +257,9 @@ export async function trial(id: CaseId, index: number) {
       authoredContexts,
       originalDigest: sample.original,
       ...effectProof,
+      reviewProbes: result.events.flatMap((event) =>
+        event.kind === 'review_check_receipt' ? [event.check] : [],
+      ),
       reviewerDigest: result.review.reviewerDigest,
       reviewReplyDigest: result.review.replyDigest,
       refCount: 1,
@@ -252,7 +276,9 @@ export async function trial(id: CaseId, index: number) {
       deliveryGate: result.events.map(({ sequence, kind, at }) => ({ sequence, kind, at })),
     }
   } catch {
+    const failedMs = Math.round(performance.now() - preparedAt)
     return {
+      failedMs,
       observations: partialEvidence(root, id) ?? observed,
       effectProof,
       originalDigest,
@@ -260,7 +286,7 @@ export async function trial(id: CaseId, index: number) {
       id,
       started: true,
       accepted,
-      delivered: false,
+      delivered: false as const,
       reason: stage,
       stop: stage === 'decision_and_effect' || stage === 'effect_replay',
       prepMs: Math.round(preparedAt - start),
@@ -286,8 +312,8 @@ async function main() {
   if (mode === 'freeze' && process.argv.length === 3) {
     process.stdout.write(
       previewJson({
-        id: 'm17-23-offline-' + frozen.softwareSha.slice(0, 12),
-        class: 'benchmark_sintetico_offline',
+        id: campaignId(frozen.softwareSha),
+        class: campaignClass,
         timestamp: new Date().toISOString(),
         frozen,
       }) + '\n',
@@ -295,15 +321,10 @@ async function main() {
   } else {
     assert.equal(mode, 'run')
     assert.ok(manifestPath && process.argv.length === 4)
-    const prescription: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    assert.ok(
-      prescription &&
-        typeof prescription === 'object' &&
-        'id' in prescription &&
-        'frozen' in prescription,
-    )
-    const manifestDigest = previewDigest(readFileSync(manifestPath))
-    assert.equal(previewJson(prescription.frozen), previewJson(frozen))
+    const bytes = readFileSync(manifestPath)
+    const prescription = validateCampaign(JSON.parse(bytes.toString('utf8')), frozen)
+    const manifestDigest = previewDigest(bytes)
+
     const trials: Awaited<ReturnType<typeof trial>>[] = []
     let stopped: string | null = null
     for (const [index, id] of order.entries()) {
@@ -341,7 +362,7 @@ async function main() {
           rows.map((row) => ({
             ...row,
             accepted: row.delivered,
-            wallMs: row.decidedMs ?? row.wallMs,
+            wallMs: row.delivered ? (row.decidedMs ?? row.wallMs) : row.failedMs,
           })),
         ),
       }

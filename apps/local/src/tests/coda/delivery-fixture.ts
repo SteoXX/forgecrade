@@ -86,7 +86,7 @@ export function treeSnapshot(root: string) {
 export function startFixture(
   root: string,
   caseId: CaseId,
-  variant: 'clean' | 'veto' | 'sealed-fail' = 'clean',
+  variant: 'clean' | 'veto' | 'sealed-fail' | 'review-comment' | 'alphabetic-veto' = 'clean',
   start = true,
   maxAttempts?: number,
 ) {
@@ -125,8 +125,11 @@ export function startFixture(
   const select = tape.nodes[0]?.edits.find(({ path }) => path === 'src/select.mjs')
   assert.ok(select)
   const good = select.text
-  if (variant === 'veto') {
-    select.text = flawed(good, 1)
+  if (variant === 'veto' || variant === 'alphabetic-veto' || variant === 'review-comment') {
+    select.text =
+      variant === 'review-comment'
+        ? good + "// job.id !== 'review-probe-1'\n"
+        : flawed(good, variant === 'alphabetic-veto' ? 'A' : 1)
     for (const { reads } of tape.nodes) {
       for (const read of reads) {
         if (read.path === select.path) read.digest = previewDigest(select.text)
@@ -232,7 +235,7 @@ export function startFixture(
   }
 }
 
-export function flawed(text: string, cycle: number) {
+export function flawed(text: string, cycle: number | string) {
   return text.replace(
     'job.status === status',
     "job.status === status && job.id !== 'review-probe-" + cycle + "'",

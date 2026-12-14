@@ -57,7 +57,7 @@ const criteria = request.context.criteria.flatMap((criterion: unknown) => {
 
 let path = ''
 let line = 0
-const findings = []
+const proposals = []
 for (const row of request.context.diff.split('\n')) {
   if (row.startsWith('+++ b/')) {
     path = row.slice(6)
@@ -68,16 +68,18 @@ for (const row of request.context.diff.split('\n')) {
     line = Number(hunk[1])
     continue
   }
-  const excluded = /job\.id !== '(review-probe-[0-9]+)'/.exec(row)?.[1]
+  const excluded = /job\.id !== '(review-probe-[A-Za-z0-9]{1,16})'/.exec(row)?.[1]
   if (row.startsWith('+') && path === 'src/select.mjs' && excluded && criteria.includes('status')) {
-    findings.push({
+    proposals.push({
       criterion: 'status',
       path,
       line,
       lineDigest: createHash('sha256').update(row.slice(1)).digest('hex'),
       severity: 'blocking',
-      failedCheck: { id: 'review-id-filter', status: 'fail', inputId: excluded },
-      message: 'Un lavoro aperto con questo ID viene escluso dal filtro per stato.',
+      inputId: excluded,
+      message: 'Verificare che un lavoro aperto con questo ID sia incluso dal filtro per stato.',
+      suggestion:
+        'Se il controesempio fallisce, mantenere la selezione per stato anche per questo ID valido.',
     })
   }
   if (row.startsWith('+') || row.startsWith(' ')) line++
@@ -89,7 +91,6 @@ process.stdout.write(
     contextDigest: request.contextDigest,
     candidateSha: candidate,
     criteria,
-    verdict: findings.length ? 'veto' : 'approve',
-    findings,
+    proposals,
   }),
 )
