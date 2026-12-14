@@ -2,6 +2,8 @@
 
 Il [candidato locale 1.0.0-rc.1](docs/M11.md) include una procedura Linux da copia pulita, il controllo dei prerequisiti e tre prove dalla Dashboard. Il profilo sintetico è ripetibile offline con cache pronta. Nel confronto reale con Codex un piano su tre ha completato la consegna locale. Gli altri due sono sospesi.
 
+La [guida desktop M12](docs/M12.md) descrive il launcher Linux e i collaudi ancora necessari per Windows 11 con WSL2 e macOS su Apple Silicon con guest Linux.
+
 ## Avvio locale
 
 Su Linux usa Node.js 22.22.1, pnpm 11.25.0, Git con `merge-tree --write-tree` e `flock`. Esegui i comandi dalla radice del progetto. Al primo avvio, o dopo una modifica alle dipendenze, installa dal lockfile e verifica la migrazione SQLite.
@@ -12,7 +14,7 @@ pnpm migrate
 pnpm run local
 ```
 
-`pnpm run local` compila il progetto e avvia il servizio. Apri la [landing locale](http://127.0.0.1:4317/) e seleziona **Beta locale** per raggiungere la Dashboard **Attività locali**. Il servizio ascolta su loopback e salva il database in `.forgecrade/state.sqlite`. Per fermarlo usa Ctrl+C. Per gli avvii successivi basta `pnpm run local`. Con una build già pronta puoi avviare direttamente il servizio con `node apps/local/dist/cli.js serve`.
+`pnpm run local` compila il progetto e avvia il servizio. Apri la [landing locale](http://127.0.0.1:4317/) e seleziona **Beta locale** per raggiungere la Dashboard **Attività locali**. Il servizio ascolta su loopback e salva il database in `.forgecrade/state.sqlite`. Per fermarlo usa Ctrl+C. Per gli avvii successivi basta `pnpm run local`. Con una build già pronta puoi avviare il launcher con `pnpm desktop`.
 
 Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutti i pacchetti già in cache puoi installare con `pnpm install --offline --frozen-lockfile`. Il workspace esclude il postinstall di esbuild 0.28.2 e usa il binario di piattaforma incluso tra le dipendenze opzionali fissate dal lockfile.
 
@@ -81,7 +83,7 @@ pnpm test
 pnpm screenshots
 ```
 
-`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173, 4174 e 4175. Playwright Test usa il canale Chrome già installato. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
+`pnpm test` e `pnpm screenshots` eseguono ciascuno la build e aprono temporaneamente l’anteprima su loopback, porte 4173, 4174 e 4175. Su Linux x64 Playwright Test usa il canale Chrome già installato. Su Linux ARM64 usa Chromium di sistema in `/usr/bin/chromium`, percorso ancora da qualificare. Con Chromium predisposto per la versione di Playwright nel lockfile puoi usare `PW_CHANNEL=chromium pnpm test`. Con `pnpm test` vengono eseguiti anche i test sintetici dell’adapter e dei controlli Git, ripetibili separatamente con `pnpm test:harness`. La suite browser copre flussi, tastiera, focus, contrasto con axe, movimento ridotto, assenza di overflow e richieste di rete del client. Le schermate restano locali in `docs/evidence/ui/` per landing e demo M0 e in `docs/evidence/m1/` per il workspace M1.
 
 Per riprodurre le prove su T3 Code v0.1.16 segui [M0](docs/M0.md). Il banco di prova e il provider sintetico sono in [m0/](m0/). L’adapter CLI T3 del servizio M2 è in [packages/runtime](packages/runtime/src/task.ts). Vedi [ADR-001](docs/ADR-001.md) per responsabilità e limiti e [piano M1](docs/M1-PLAN.md) per i criteri delle fondazioni locali.
 

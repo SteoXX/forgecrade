@@ -1,5 +1,5 @@
 import { Projects } from './projects.js'
-import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { closeSync, mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,6 +19,32 @@ import {
 } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { FixtureService, project, seed } from './service.js'
+
+// Keep diagnostic reads compatible with a running service. The shared lock
+// excludes maintenance and the snapshot checks stability before returning data.
+async function inspectState(directory: string, command: 'inspect' | 'plan-audit') {
+  const { observerSnapshot } = await import('./worker-snapshot.js')
+  const fd = acquireDirectory(directory, undefined, true)
+  try {
+    const copy = observerSnapshot(directory, fd)
+    try {
+      // Store may migrate an older schema. Only its disposable copy is writable.
+      const store = new Store(copy.journal.databasePath)
+      try {
+        if (command === 'inspect') return store.project(project)
+        const events = store.plans.events()
+        if (events.length) replayPlan(events)
+        return PlanAudit.parse(events)
+      } finally {
+        store.close()
+      }
+    } finally {
+      copy.close()
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
 
 async function main() {
   const command = process.argv[2]
@@ -86,12 +112,30 @@ async function main() {
   const temporary = command === 'preview' || command === 'preview-mobile'
   const live = command === 'serve-t3'
   const lifetime = new AbortController()
-  if (live || command === 'serve') process.umask(0o077)
+  if (!temporary) {
+    process.umask(0o077)
+    const { inspectEngine, probeSandbox, probeLoopback, report } =
+      await import('../../../scripts/engine.mjs')
+    try {
+      inspectEngine(live, command === 'inspect' || command === 'plan-audit' ? 'inspect' : 'launch')
+      if (live || command === 'serve') {
+        probeSandbox()
+        await probeLoopback()
+      }
+    } catch (error) {
+      report(error)
+      return
+    }
+  }
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
     : fileURLToPath(
         new URL(live ? '../../../.forgecrade/t3-plan/' : '../../../.forgecrade/', import.meta.url),
       )
+  if (command === 'inspect' || command === 'plan-audit') {
+    console.log(JSON.stringify(await inspectState(join(directory, '.'), command)))
+    return
+  }
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   // Shared for the entire CLI lifetime, including listener shutdown and pending writes.
   if (!temporary) acquireDirectory(join(directory, '.'), undefined, true)
@@ -113,12 +157,6 @@ async function main() {
       return
     }
     const print = (value: unknown) => console.log(JSON.stringify(PlanOutput.parse(value)))
-    if (command === 'plan-audit') {
-      const events = store.plans.events()
-      if (events.length) replayPlan(events)
-      console.log(JSON.stringify(PlanAudit.parse(events)))
-      return
-    }
     if (command === 'plan' || command.startsWith('plan-')) {
       const root = join(directory, 'invoice')
       mkdirSync(root, { recursive: true, mode: 0o700 })
@@ -142,9 +180,8 @@ async function main() {
       console.log(JSON.stringify(store.decide(choice)))
       return
     }
-    if (command !== 'inspect')
-      seed(new FixtureService(store, new FixturePeer(join(directory, 'peer'))))
-    if (command === 'seed' || command === 'inspect') {
+    seed(new FixtureService(store, new FixturePeer(join(directory, 'peer'))))
+    if (command === 'seed') {
       console.log(JSON.stringify(store.project(project)))
       return
     }

@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
+import { browserPath } from '../../../../scripts/engine.mjs'
 import { chromium, expect } from '@playwright/test'
 import { cases, criterion, score, seedText, type ReleaseCase } from './release-fixture.js'
 
@@ -47,7 +48,7 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     phase = 'loopback'
     const service = spawn(
       process.execPath,
-      ['--import', './apps/local/dist/tests/release-peer.js', cli, 'serve'],
+      ['--import', './apps/local/dist/tests/release-peer.js', 'scripts/desktop.mjs'],
       {
         cwd: build,
         env,
@@ -85,6 +86,8 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       'apps/local/dist',
       'apps/local/package.json',
       'scripts/publish-invoice.py',
+      'scripts/engine.mjs',
+      'scripts/desktop.mjs',
     ]) {
       cpSync(resolve(entry), join(build, entry), { recursive: true })
     }
@@ -106,7 +109,7 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     }
     await start()
     phase = 'browser'
-    browser = await chromium.launch({ channel: 'chrome', env })
+    browser = await chromium.launch({ executablePath: browserPath(), env })
     const page = await browser.newPage({
       locale: 'it-IT',
       viewport: { width: 1440, height: 940 },

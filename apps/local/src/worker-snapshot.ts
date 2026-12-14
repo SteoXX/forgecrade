@@ -6,8 +6,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { directory, ensure } from '@forgecrade/runtime'
 import { ProjectJournal } from '@forgecrade/store'
 
-// The caller holds the same directory flock as the CLI, exclusively. Never
-// open the source through SQLite: even readOnly can create WAL sidecars.
+// The worker observer holds an exclusive directory lock. CLI projections hold
+// a shared lock and must also pass the stability checks. Even readOnly SQLite
+// can create WAL sidecars, so never open the original database here.
 function boundary(state: string, fd: number) {
   const locked = fstatSync(fd, { bigint: true })
   const current = lstatSync(directory(state), { bigint: true })
