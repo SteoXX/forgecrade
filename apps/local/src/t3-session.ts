@@ -44,6 +44,25 @@ function running(child: ChildProcess) {
   return child.pid !== undefined && child.exitCode === null && child.signalCode === null
 }
 
+// Even --version can leave helper links under HOME. Keep discovery out of
+// the durable tree, where a link must still stop the next engine preflight.
+export async function checkCodexVersion(codex: string, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const probe = mkdtempSync(join(tmpdir(), 'forgecrade-version-'))
+  try {
+    const child = await exec(codex, ['--version'], {
+      env: { PATH: '/usr/bin:/bin', HOME: probe, LANG: 'C.UTF-8' },
+      cwd: probe,
+      timeout: 5000,
+      signal,
+      maxBuffer: 64000,
+    })
+    if (child.stdout.trim() !== 'codex-cli 0.177.1') throw new Error('Unsupported Codex release')
+  } finally {
+    rmSync(probe, { recursive: true, force: true })
+  }
+}
+
 export function t3Session(
   directory: string,
   invoice: string,
@@ -97,10 +116,7 @@ export function t3Session(
 
   async function start() {
     lifetime.throwIfAborted()
-    const options = { env, cwd: home, timeout: 5000, signal: lifetime, maxBuffer: 64_000 }
-    const childVersion = await exec(codex, ['--version'], options)
-    if (childVersion.stdout.trim() !== 'codex-cli 0.177.1')
-      throw new Error('Unsupported Codex release')
+    await checkCodexVersion(codex, lifetime)
     const repo = join(invoice, 'repo')
     proxy = launch(['proxy', join(socket, 'proxy.sock')], env, home)
     server = launch(

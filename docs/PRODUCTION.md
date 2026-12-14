@@ -24,6 +24,8 @@ Con Node 22, pnpm 11, Chrome, Git, Python 3 e Bubblewrap funzionanti in Linux x6
 
 Usare solo con autorizzazione per **un tentativo Minutes**, un implementer e un reviewer indipendente in sola lettura, entrambi su GPT-6 Luna low. Richiede il profilo ChatGPT esistente e i binari locali [T3 0.1.16 e Codex 0.177.1](LOCAL-T3.md) con helper. Nessuna chiave, nuovo login, spesa aggiuntiva o cambio di permessi. Fermarsi in caso di quota, errore di accesso, veto o prova insufficiente. Non riaprire tentativi precedenti.
 
+Il controllo di versione di Codex usa una directory temporanea dedicata. I collegamenti degli strumenti creati dal binario durante questa verifica sono effimeri. La verifica di avvio continua a rifiutare i collegamenti nello stato persistente. Se una vecchia installazione resta bloccata, conservare le prove e verificare separatamente provenienza e titolarità dei residui a servizio fermo. Nessuna cancellazione automatica.
+
 1. Preparare una nuova estrazione privata del commit verificato senza directory `.forgecrade`, con cache delle dipendenze già disponibile. Impostare solo i percorsi dei binari come nella guida T3. Non avviare un altro servizio.
 2. Dalla radice della copia eseguire
 
