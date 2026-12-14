@@ -212,6 +212,7 @@ async function run(
   input: string,
   timeout: number,
   signal?: AbortSignal,
+  lockFd?: number,
 ): Promise<Run> {
   if (signal?.aborted) return { status: 'error', exitCode: null, reason: 'aborted' }
   if (timeout <= 0) return { status: 'timeout', exitCode: null, reason: 'suite_timeout' }
@@ -237,6 +238,7 @@ async function run(
     ],
     input,
     budget,
+    { lockFd },
   )
   if (result.stopped === 'aborted') {
     return budget.reason === deadline.reason
@@ -274,8 +276,9 @@ async function visibleScore(
   stage: string,
   check: keyof typeof visible,
   signal?: AbortSignal,
+  lockFd?: number,
 ): Promise<CheckOutcome> {
-  const result = await run(stage, visible[check], '', timeoutMs, signal)
+  const result = await run(stage, visible[check], '', timeoutMs, signal, lockFd)
   if (result.status !== 'exited') return { ...result, passed: null, total: null }
   return visibleOutcome(result.stdout, result.exitCode)
 }
@@ -330,7 +333,13 @@ function matches(result: Extract<Run, { status: 'exited' }>, vector: Vector) {
   }
 }
 
-async function externalScore(stage: string, vectors: Vector[], signal?: AbortSignal) {
+async function externalScore(
+  stage: string,
+  vectors: Vector[],
+  signal?: AbortSignal,
+  beforeLaunch?: () => Promise<void>,
+  lockFd?: number,
+) {
   const criteria = new Map<string, Omit<Count, 'criterion'>>()
   for (const { criterion } of vectors) {
     const current = criteria.get(criterion) ?? { passed: null, total: 0, completed: 0 }
@@ -345,6 +354,7 @@ async function externalScore(stage: string, vectors: Vector[], signal?: AbortSig
   let passed = 0
   let completed = 0
   for (const vector of vectors) {
+    await beforeLaunch?.()
     const budget = Math.min(timeoutMs, suiteTimeoutMs - Math.ceil(performance.now() - start))
     const result = await run(
       stage,
@@ -352,6 +362,7 @@ async function externalScore(stage: string, vectors: Vector[], signal?: AbortSig
       JSON.stringify(vector.input),
       budget,
       signal,
+      lockFd,
     )
     if (result.status !== 'exited') {
       return tally({ ...result, passed: completed ? passed : null, total: vectors.length })
@@ -369,12 +380,24 @@ async function externalScore(stage: string, vectors: Vector[], signal?: AbortSig
 
 export type CheckId = keyof typeof visible | 'legacy' | 'sealed'
 
+export function expectedSuiteDigest(
+  caseId: CaseId,
+  checkId: CheckId,
+  hash: (file: string) => string | undefined,
+) {
+  return checkId === 'unit' || checkId === 'cli'
+    ? visibleDigest(checkId, hash)
+    : manifest(caseId).suite.suites[checkId]
+}
+
 export async function check(
   repo: string,
   candidateSha: string,
   caseId: CaseId,
   checkId: CheckId,
   signal?: AbortSignal,
+  beforeLaunch?: () => Promise<void>,
+  lockFd?: number,
 ): Promise<Verdict> {
   if (!fullSha.test(candidateSha)) throw new Error('Expected full candidate SHA')
   const { suite } = manifest(caseId)
@@ -410,7 +433,7 @@ export async function check(
   const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
   const noCounts = { exitCode: null, passed: null, total: null }
   try {
-    snapshot = await readCommit(repo, candidateSha, readSignal)
+    snapshot = await readCommit(repo, candidateSha, readSignal, lockFd)
     readSignal.throwIfAborted()
   } catch {
     if (signal?.aborted) return finish({ status: 'error', ...noCounts, reason: 'aborted' })
@@ -436,8 +459,17 @@ export async function check(
     } catch {
       return { score: { status: 'error', ...noCounts, reason: 'staging_io' } }
     }
-    if (visibleCheck) return { score: await visibleScore(stage, checkId, signal) }
-    return externalScore(stage, checkId === 'legacy' ? legacy : sealed[caseId], signal)
+    if (visibleCheck) {
+      await beforeLaunch?.()
+      return { score: await visibleScore(stage, checkId, signal, lockFd) }
+    }
+    return externalScore(
+      stage,
+      checkId === 'legacy' ? legacy : sealed[caseId],
+      signal,
+      beforeLaunch,
+      lockFd,
+    )
   }
   let result: Awaited<ReturnType<typeof checkStage>>
   let cleanupFailed = false

@@ -1,6 +1,8 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import {
+  ExecutionResultV1,
+  ExecutionTapeV1,
   PreviewBriefV1,
   PreviewDigest,
   PreviewId,
@@ -12,6 +14,7 @@ import { PreviewError, previewDigest } from '@forgecrade/domain'
 import { directory } from '@forgecrade/runtime'
 import { PreviewJournal } from '@forgecrade/store'
 import { planPreview, PreviewProjects } from './preview.js'
+import { executeDag, executionResult, reconcileDag, stopDag } from './dag.js'
 
 export const previewCommands = [
   'plan-preview-context',
@@ -20,6 +23,10 @@ export const previewCommands = [
   'plan-preview-status',
   'plan-preview-events',
   'plan-preview-confirm',
+  'plan-run',
+  'plan-run-status',
+  'plan-run-stop',
+  'plan-run-reconcile',
 ] as const
 type Command = (typeof previewCommands)[number]
 
@@ -78,7 +85,11 @@ function projects(root: string, application: string) {
   }
 }
 
-function journal(state: string, mode: 'create' | 'read' | 'confirm', projectRoot?: string) {
+function journal(
+  state: string,
+  mode: 'create' | 'read' | 'confirm' | 'execute',
+  projectRoot?: string,
+) {
   const path = resolve(state)
   // The explicitly selected private state must be outside the authorized project area.
   if (projectRoot && (path === projectRoot || path.startsWith(projectRoot + sep)))
@@ -113,8 +124,66 @@ function key(runId: string, revision: string) {
 }
 
 export async function previewCli(command: Command, args: string[], application: string) {
-  const [a, b, c, d, e] = args
+  const [a, b, c, d, e, f] = args
   try {
+    if (command === 'plan-run' && args.length === 6 && a && b && c && d && e && f) {
+      const target = key(c, d)
+      const digest = PreviewDigest.safeParse(e)
+      if (!digest.success) throw new PreviewError('invalid_input')
+      let tape: ExecutionTapeV1
+      try {
+        tape = ExecutionTapeV1.parse(jsonFile(f).value)
+      } catch {
+        throw new PreviewError('invalid_input')
+      }
+      const local = projects(b, application)
+      const records = journal(a, 'execute', local.root)
+      try {
+        const record = records.lookup(target)
+        if (!record) throw new PreviewError('unknown_preview')
+        const { codaDagProfile } = await import('./tests/coda/dag-profile.js')
+        const profile = codaDagProfile(record.intent.context.case.caseId)
+        printExecution(
+          await executeDag(records, local, resolve(a), target, digest.data, tape, profile),
+        )
+      } finally {
+        records.close()
+      }
+      return
+    }
+    if (
+      (command === 'plan-run-status' ||
+        command === 'plan-run-stop' ||
+        command === 'plan-run-reconcile') &&
+      (args.length === 3 || (command === 'plan-run-reconcile' && args.length === 4 && d)) &&
+      a &&
+      b &&
+      c
+    ) {
+      const target = key(b, c)
+      const local = d ? projects(d, application) : undefined
+      const records = journal(a, command === 'plan-run-status' ? 'read' : 'confirm', local?.root)
+      try {
+        const result =
+          command === 'plan-run-stop'
+            ? stopDag(records, target)
+            : command === 'plan-run-reconcile'
+              ? await reconcileDag(
+                  records,
+                  resolve(a),
+                  target,
+                  local && {
+                    projects: local,
+                    profile: (await import('./tests/coda/dag-profile.js')).codaDagProfile,
+                  },
+                )
+              : executionResult(target, records.execution(target))
+        printExecution(result)
+      } finally {
+        records.close()
+      }
+      return
+    }
     if (command === 'plan-preview-context' && args.length === 3 && a && b && c) {
       const parameters = input(b, c)
       const { context, contextDigest } = await projects(a, application).context(
@@ -192,4 +261,10 @@ export async function previewCli(command: Command, args: string[], application: 
 function print(response: PreviewResponseV1) {
   console.log(JSON.stringify(PreviewResponseV1.parse(response)))
   if (response.kind === 'refusal') process.exitCode = response.reason === 'journal_busy' ? 75 : 2
+}
+
+function printExecution(response: ReturnType<typeof executionResult>) {
+  const result = ExecutionResultV1.parse(response)
+  console.log(JSON.stringify(result))
+  if (result.status === 'failed' || result.status === 'paused') process.exitCode = 2
 }

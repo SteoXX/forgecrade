@@ -127,17 +127,26 @@ export function runSandbox(
   args: string[],
   input: string,
   signal: AbortSignal,
-  { maxOutput = outputBytes, fd3 }: { maxOutput?: number; fd3?: string } = {},
+  {
+    maxOutput = outputBytes,
+    fd3,
+    lockFd,
+  }: {
+    maxOutput?: number
+    fd3?: string
+    lockFd?: number | undefined
+  } = {},
 ): Promise<SandboxResult> {
   const empty = { code: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
   if (signal.aborted) return Promise.resolve({ ...empty, stopped: 'aborted' })
   return new Promise((resolve) => {
     // The host process starts a new session. Keep Bubblewrap's namespace init in
     // this group so stopping it also closes pipes inherited from an exited launcher.
-    const child = spawn('/usr/bin/bwrap', [...sandbox, ...args], {
+    const sync = lockFd === undefined ? [] : ['--sync-fd', '4']
+    const child = spawn('/usr/bin/bwrap', [...sandbox, ...sync, ...args], {
       env,
       detached: true,
-      stdio: fd3 === undefined ? 'pipe' : ['pipe', 'pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe', fd3 === undefined ? 'ignore' : 'pipe', lockFd ?? 'ignore'],
     })
     let stopped: SandboxStop | null = null
     function stop(reason: SandboxStop) {
@@ -151,10 +160,10 @@ export function runSandbox(
         child.kill('SIGKILL')
       }
     }
-    function collect(stream: NodeJS.ReadableStream) {
+    function collect(stream: NodeJS.ReadableStream | null) {
       const chunks: Buffer[] = []
       let size = 0
-      stream.on('data', (chunk: Buffer) => {
+      stream?.on('data', (chunk: Buffer) => {
         if (stopped) return
         size += chunk.length
         if (size > maxOutput) stop('output_limit')
@@ -170,10 +179,10 @@ export function runSandbox(
       abort[Symbol.dispose]()
       resolve({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), stopped })
     })
-    child.stdin.on('error', () => {
+    child.stdin?.on('error', () => {
       /* An early child exit is classified on close. */
     })
-    child.stdin.end(input)
+    child.stdin?.end(input)
     const extra = child.stdio[3]
     if (fd3 !== undefined && extra instanceof Writable) {
       extra.on('error', () => {
@@ -347,7 +356,7 @@ function realDirectory(path: string) {
   return resolved
 }
 
-export function generate(destination: string) {
+function* seedSteps(destination: string): Generator<string[], string, string> {
   const repo = resolve(destination)
   if (
     destination.split('/').includes('..') ||
@@ -356,16 +365,40 @@ export function generate(destination: string) {
     throw new Error('Expected Coda destination in a real parent')
   }
   mkdirSync(repo, { mode: 0o700 })
-  git(repo, 'init', '--quiet', '--initial-branch=main', '--object-format=sha1', '--template=')
+  yield ['init', '--quiet', '--initial-branch=main', '--object-format=sha1', '--template=']
   writeFileSync(join(repo, '.git', 'config'), gitConfig)
   mkdirSync(join(repo, 'src'))
   mkdirSync(join(repo, 'test'))
   for (const [file, body] of Object.entries(source)) writeFileSync(join(repo, file), body)
-  git(repo, 'add', '--', ...files)
-  git(repo, 'commit', '--quiet', '-m', 'Coda fixture base')
-  const sha = git(repo, 'rev-parse', 'HEAD')
-  if (sha !== baseSha || git(repo, 'remote') !== '') throw new Error('Unexpected Coda base')
+  yield ['add', '--', ...files]
+  yield ['commit', '--quiet', '-m', 'Coda fixture base']
+  const sha = yield ['rev-parse', 'HEAD']
+  if (sha !== baseSha || (yield ['remote']) !== '') throw new Error('Unexpected Coda base')
   return sha
+}
+
+export function generate(destination: string) {
+  const steps = seedSteps(destination)
+  let step = steps.next()
+  while (!step.done) step = steps.next(git(resolve(destination), ...step.value))
+  return step.value
+}
+
+export async function seedCoda(
+  repo: string,
+  command: (args: string[]) => Promise<string>,
+  guard: () => Promise<void>,
+) {
+  const steps = seedSteps(repo)
+  await guard()
+  let step = steps.next()
+  while (!step.done) {
+    await guard()
+    const output = await command(step.value)
+    await guard()
+    step = steps.next(output)
+  }
+  return step.value
 }
 
 async function inspectMetadata(metadata: string, signal: AbortSignal) {
@@ -387,7 +420,13 @@ async function inspectMetadata(metadata: string, signal: AbortSignal) {
   }
 }
 
-async function readGit(objects: string, signal: AbortSignal, args: string[], input?: string) {
+async function readGit(
+  objects: string,
+  signal: AbortSignal,
+  args: string[],
+  lockFd?: number,
+  input?: string,
+) {
   const result = await runSandbox(
     [
       ...Object.entries(localGitEnv).flatMap(([key, value]) => ['--setenv', key, value]),
@@ -414,6 +453,7 @@ async function readGit(objects: string, signal: AbortSignal, args: string[], inp
     signal,
     {
       fd3: 'ref: refs/heads/main\n',
+      lockFd,
       maxOutput: input === undefined ? outputBytes : graphLimits.bytes,
     },
   )
@@ -534,7 +574,7 @@ function snapshotFiles(graph: GitGraph, tree: string) {
   return snapshot
 }
 
-export async function readCommit(path: string, sha: string, signal: AbortSignal) {
+export async function readCommit(path: string, sha: string, signal: AbortSignal, lockFd?: number) {
   signal.throwIfAborted()
   if (!fullSha.test(sha)) throw new Error('Invalid Coda commit')
   const repo = realDirectory(path)
@@ -546,14 +586,19 @@ export async function readCommit(path: string, sha: string, signal: AbortSignal)
 
   // Git enumerates the bounded graph. Only independently hashed bytes are used
   // to establish ancestry and construct the snapshot.
-  const listing = await readGit(objects, signal, [
-    'rev-list',
-    '--objects',
-    '--no-object-names',
-    '--missing=error',
-    '--max-count=' + (graphLimits.commits + 1),
-    sha,
-  ])
+  const listing = await readGit(
+    objects,
+    signal,
+    [
+      'rev-list',
+      '--objects',
+      '--no-object-names',
+      '--missing=error',
+      '--max-count=' + (graphLimits.commits + 1),
+      sha,
+    ],
+    lockFd,
+  )
   const ids = listing.toString('latin1').split('\n')
   if (
     ids.pop() !== '' ||
@@ -563,7 +608,7 @@ export async function readCommit(path: string, sha: string, signal: AbortSignal)
     new Set(ids).size !== ids.length
   )
     throw new Error('Invalid Coda object listing')
-  const raw = await readGit(objects, signal, ['cat-file', '--batch'], ids.join('\n') + '\n')
+  const raw = await readGit(objects, signal, ['cat-file', '--batch'], lockFd, ids.join('\n') + '\n')
   const graph = verifyBatch(ids, raw)
   return snapshotFiles(graph, verifyAncestry(graph, sha))
 }
