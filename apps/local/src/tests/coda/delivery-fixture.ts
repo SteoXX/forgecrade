@@ -10,42 +10,17 @@ import {
   PreviewContextV1,
   PreviewDigest,
   PreviewResponseV1,
-  ReviewReplyV1,
   ReviewV1,
+  DeliveryResponseV1,
 } from '@forgecrade/contracts'
 import { deliveryRef, previewDigest, previewJson } from '@forgecrade/domain'
 import { env } from '@forgecrade/runtime'
 import { workspace } from '../../dag.js'
 import { codaPlan, codaTape } from './dag-fixture.js'
-import { codaDagAvailable, codaInputs } from './dag-profile.js'
-import { baseSha, generate, git, gitBytes, prlimit, runSandbox, type CaseId } from './fixture.js'
+import { codaInputs } from './dag-profile.js'
+import { baseSha, generate, git, gitBytes, type CaseId } from './fixture.js'
 
 const cli = fileURLToPath(new URL('../../cli.js', import.meta.url))
-const peer = fileURLToPath(new URL('./review-peer.js', import.meta.url))
-
-export async function reviewFile(context: string) {
-  assert.ok(codaDagAvailable())
-  const result = await runSandbox(
-    [
-      '--ro-bind',
-      process.execPath,
-      '/runtime/node',
-      '--ro-bind',
-      peer,
-      '/review.mjs',
-      ...prlimit,
-      '/runtime/node',
-      '/review.mjs',
-    ],
-    context,
-    AbortSignal.timeout(5000),
-  )
-  assert.equal(result.stopped, null)
-  assert.equal(result.code, 0)
-  assert.equal(result.stderr.length, 0)
-  return ReviewReplyV1.parse(JSON.parse(result.stdout.toString()))
-}
-
 export function cliCall(args: string[], expected = 0, preload?: string) {
   const result = cliProcess(args, preload)
   assert.equal(result.status, expected, result.stderr || result.stdout)
@@ -113,6 +88,7 @@ export function startFixture(
   caseId: CaseId,
   variant: 'clean' | 'veto' | 'sealed-fail' = 'clean',
   start = true,
+  maxAttempts?: number,
 ) {
   const origin = join(root, 'projects', 'Coda')
   const projects = join(root, 'projects')
@@ -144,6 +120,7 @@ export function startFixture(
   )
   const context = PreviewContextV1.parse(response.context)
   const plan = codaPlan(context, caseId)
+  if (maxAttempts !== undefined) plan.limits.maxAttempts = maxAttempts
   const tape = codaTape(origin, plan, caseId)
   const select = tape.nodes[0]?.edits.find(({ path }) => path === 'src/select.mjs')
   assert.ok(select)
@@ -207,20 +184,14 @@ export function startFixture(
   }
   const call = (command: string, args: string[] = [], expected = 0, preload?: string) =>
     cliCall([command, ...target, ...args], expected, preload)
-  const review = async (sha: string) => {
-    const context = reviewContext(sha)
-    const file = data('review.json', await reviewFile(previewJson(context)))
-    return deliveryReport(call('plan-review', [sha, file]))
-  }
   const reviewContext = (sha: string) => {
-    const context = call('plan-review-context', [sha])
-    assert.ok(
-      context &&
-        typeof context === 'object' &&
-        'kind' in context &&
-        context.kind === 'review_context',
-    )
+    const context = DeliveryResponseV1.parse(call('plan-review-context', [sha]))
+    assert.equal(context.kind, 'review_context')
     return context
+  }
+  const review = (sha: string, expected = 0) => {
+    const context = reviewContext(sha)
+    return deliveryReport(call('plan-review', [sha, context.contextDigest], expected))
   }
   const correct = (sha: string, id: string, text = good, expected = 0) => {
     const path = 'src/select.mjs'

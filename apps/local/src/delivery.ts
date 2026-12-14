@@ -5,7 +5,8 @@ import {
   AttemptV1,
   CheckV1,
   DecisionV1,
-  ReviewReplyV1,
+  ReviewContextV1,
+  DeliveryResponseV1,
   ReviewV1,
   type CorrectionTapeV1,
   type DecisionIntentV1,
@@ -25,8 +26,9 @@ import { tryAcquireDirectory, tryAcquireHostQa } from '@forgecrade/runtime'
 import type { PreviewJournal } from '@forgecrade/store'
 import { workspace, type DagProfile } from './dag.js'
 import { DagGit } from './dag-git.js'
-import { DeliveryGit } from './delivery-git.js'
+import { DeliveryGit, PublishInterrupted } from './delivery-git.js'
 import type { PreviewProjects } from './preview.js'
+import { codaReviewer } from './tests/coda/reviewer.js'
 
 class DeliveryHalt extends Error {
   constructor(readonly reason: DeliveryReason) {
@@ -40,7 +42,10 @@ function requireEvidence(ok: unknown): asserts ok {
 type ReviewContext = ReturnType<typeof reviewContext>
 type Snapshot = ReadonlyMap<string, Buffer>
 type Clock = () => number
-type Records = Pick<PreviewJournal, 'lookup' | 'execution' | 'delivery' | 'deliveryChange'>
+type Records = Pick<
+  PreviewJournal,
+  'lookup' | 'execution' | 'delivery' | 'deliveryChange' | 'deliveryCanCorrect'
+>
 
 function reviewContext(
   criteria: { id: string; text: string }[],
@@ -48,26 +53,76 @@ function reviewContext(
   diff: string,
   checks: CheckV1[],
 ) {
-  // The reviewer gets only the material needed to make findings. This file
-  // exchange conveys no process, filesystem, journal or provider capability.
-  return { version: 1, role: 'reviewer', candidateSha: sha, criteria, diff, checks }
+  return ReviewContextV1.parse({
+    version: 1,
+    role: 'reviewer',
+    candidateSha: sha,
+    criteria,
+    diff,
+    checks,
+  })
 }
 const digest = (value: unknown) => previewDigest(previewJson(value))
 
 export type DeliveryCommand =
   | { kind: 'context'; sha: string }
-  | { kind: 'review'; sha: string; reply: () => unknown }
+  | { kind: 'review'; sha: string; contextDigest: string }
   | { kind: 'correct'; sha: string; tape: CorrectionTapeV1 }
   | { kind: 'decide'; sha: string; action: DecisionIntentV1['action']; evidence: string }
   | { kind: 'status' | 'reconcile' }
 
-export function stopDelivery(records: Records, key: PreviewKey, clock: Clock = Date.now) {
+function summarizeStop(key: PreviewKey, events: DeliveryEvent[]) {
+  const end = events.at(-1)
+  return DeliveryResponseV1.parse({
+    kind: 'delivery_stop',
+    version: 1,
+    ...key,
+    status:
+      end?.kind === 'stop_confirmed' ? 'stopped' : end?.kind === 'halt' ? 'paused' : 'stopping',
+    reason: end?.kind === 'stop_confirmed' ? 'stopped' : end?.kind === 'halt' ? end.reason : null,
+    stopMs: end?.kind === 'stop_confirmed' ? end.durationMs : null,
+    events: events.map((event, index) => ({ ...event, sequence: index + 1 })),
+  })
+}
+
+function observeStop(records: Records, key: PreviewKey, clock: Clock, ownerDrained: boolean) {
   return records.deliveryChange(key, (history) => {
+    const stop = history.find(({ kind }) => kind === 'stop_request')
+    if (!stop || history.at(-1)?.kind !== 'stop_request') return undefined
+    const at = clock()
+    const prior = history.at(-2)
+    if (!ownerDrained && prior?.kind === 'correction_intent')
+      return { kind: 'halt', reason: 'unknown_result', at }
+    if (!ownerDrained && prior?.kind === 'check_intent') {
+      // The Coda sandbox inherits the QA lock. A lost coordinator therefore
+      // does not prove that the check has stopped.
+      const qa = tryAcquireHostQa()
+      if (qa === null) return undefined
+      closeSync(qa)
+    }
+    return { kind: 'stop_confirmed', at, durationMs: at - stop.at }
+  })
+}
+
+export function stopDelivery(
+  records: Records,
+  state: string,
+  key: PreviewKey,
+  clock: Clock = Date.now,
+) {
+  const events = records.deliveryChange(key, (history) => {
     if (history.some(({ kind }) => kind === 'decision')) throw new PreviewError('decision_consumed')
-    if (!history.some(({ kind }) => kind === 'halt'))
-      return { kind: 'halt', reason: 'stopped', at: clock() }
+    if (!history.some(({ kind }) => kind === 'halt' || kind === 'stop_request'))
+      return { kind: 'stop_request', at: clock() }
     return undefined
   })
+  const fd = tryAcquireDirectory(state)
+  if (fd === null) return summarizeStop(key, events)
+  try {
+    return summarizeStop(key, observeStop(records, key, clock, false))
+  } finally {
+    closeSync(fd)
+  }
 }
 
 export async function runDelivery(
@@ -78,6 +133,7 @@ export async function runDelivery(
   profile: DagProfile,
   command: DeliveryCommand,
   clock: Clock = Date.now,
+  interrupt?: AbortSignal,
 ) {
   const fd = tryAcquireDirectory(state)
   if (fd === null) throw new PreviewError('execution_busy')
@@ -109,12 +165,18 @@ export async function runDelivery(
     )
       throw new PreviewError('incompatible_replay')
 
+    const reviewer = codaReviewer()
     const root = workspace(state, key)
     const abort = new AbortController()
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)])
+    const signal = AbortSignal.any([
+      abort.signal,
+      AbortSignal.timeout(120_000),
+      ...(interrupt ? [interrupt] : []),
+    ])
     const stopIfHalted = () => {
       const current = fold(history())
       if (current.halt) throw new DeliveryHalt(current.halt.reason)
+      if (current.stopRequestedAt !== undefined) throw new DeliveryHalt('stopped')
       if (clock() >= grant.expiresAt) throw new DeliveryHalt('deadline')
     }
     const guard = async () => {
@@ -134,15 +196,20 @@ export async function runDelivery(
           const at = clock()
           const current = fold(events)
           if (current.halt) throw new DeliveryHalt(current.halt.reason)
+          if (current.stopRequestedAt !== undefined) throw new DeliveryHalt('stopped')
           if (active && at >= grant.expiresAt) throw new DeliveryHalt('deadline')
           return { ...event, at }
         },
         active ? planDigest : undefined,
       )
+    const budgetExhausted = (s: ReturnType<typeof fold>) =>
+      s.review?.verdict === 'veto' &&
+      (s.fixes >= plan.limits.maxCorrections || !records.deliveryCanCorrect(key))
     const result = (override?: DeliveryReason) => {
       const events = history()
       const s = fold(events)
-      const reason = override ?? s.halt?.reason ?? null
+
+      const reason = override ?? s.halt?.reason ?? (budgetExhausted(s) ? 'budget' : null)
       return {
         version: 1,
         kind: 'result' as const,
@@ -154,17 +221,20 @@ export async function runDelivery(
             : reason === 'stopped'
               ? 'stopped'
               : 'paused'
-          : (s.decision?.outcome ??
-            (s.review?.verdict === 'veto'
-              ? 'vetoed'
-              : s.review
-                ? 'awaiting_decision'
-                : s.pending
-                  ? 'pending'
-                  : s.candidate.remaining.length
-                    ? 'awaiting_qa'
-                    : 'awaiting_review')),
+          : s.stopRequestedAt !== undefined
+            ? 'stopping'
+            : (s.decision?.outcome ??
+              (s.review?.verdict === 'veto'
+                ? 'vetoed'
+                : s.review
+                  ? 'awaiting_decision'
+                  : s.pending
+                    ? 'pending'
+                    : s.candidate.remaining.length
+                      ? 'awaiting_qa'
+                      : 'awaiting_review')),
         reason,
+        stopMs: s.stopMs ?? null,
         candidateSha: s.candidate.sha,
         review: s.review ?? null,
         evidenceDigest: s.review ? evidenceDigest(s.candidate, s.review) : null,
@@ -188,7 +258,11 @@ export async function runDelivery(
     function verifyFindings(review: ReviewV1, files: Snapshot) {
       for (const finding of review.findings) {
         const line = files.get(finding.path)?.toString('utf8').split('\n')[finding.line - 1]
-        if (line === undefined || previewDigest(line) !== finding.lineDigest)
+        if (
+          line === undefined ||
+          previewDigest(line) !== finding.lineDigest ||
+          !line.includes("job.id !== '" + finding.failedCheck.inputId + "'")
+        )
           throw new DeliveryHalt('peer_mismatch')
       }
     }
@@ -201,6 +275,9 @@ export async function runDelivery(
         event.kind === 'check_receipt' && event.attemptId === attemptId ? [event.check] : [],
       )
     }
+
+    const contextBinding = (context: ReviewContext, attemptId: string) =>
+      digest({ key, planDigest, owner: grant.owner, attemptId, context })
 
     async function verify(events: DeliveryEvent[]) {
       const s = fold(events)
@@ -219,7 +296,10 @@ export async function runDelivery(
         (event) => event.kind === 'reserve' && event.attemptId === initialCandidate.attemptId,
       )
       requireEvidence(initialQa?.kind === 'commit' && aggregate?.kind === 'reserve')
-      const reviewChecks = new Map<string, { files: Snapshot; context: ReviewContext }>()
+      const reviewChecks = new Map<
+        string,
+        { files: Snapshot; context: ReviewContext; contextDigest: string }
+      >()
       const verifyCandidate = async (attemptId: string, sha: string, input?: string) => {
         await evidenceGit.verify({ attemptId, sha })
         const checks = receipts([...execution, ...events], attemptId)
@@ -232,10 +312,8 @@ export async function runDelivery(
           await evidenceGit.parent(sha, input)
           await evidenceGit.checkout(files, input, attemptId)
         }
-        reviewChecks.set(sha, {
-          files,
-          context: reviewContext(intent.context.criteria, sha, diff, checks),
-        })
+        const context = reviewContext(intent.context.criteria, sha, diff, checks)
+        reviewChecks.set(sha, { files, context, contextDigest: contextBinding(context, attemptId) })
       }
       for (const event of execution) {
         if (event.kind !== 'dispatch') continue
@@ -287,13 +365,14 @@ export async function runDelivery(
           const proof = reviewChecks.get(input)
           requireEvidence(
             proof &&
-              digest(proof.context) === event.contextDigest &&
+              proof.contextDigest === event.contextDigest &&
+              event.reviewerDigest === reviewer.digest &&
               previewDigest(proof.context.diff) === event.diffDigest,
           )
           inReview = event
         } else if (event.kind === 'review') {
           const proof = reviewChecks.get(input)
-          requireEvidence(inReview && proof && event.review.contextDigest === digest(proof.context))
+          requireEvidence(inReview && proof && event.review.contextDigest === proof.contextDigest)
           verifyFindings(event.review, proof.files)
         } else if (event.kind === 'corrected') {
           await verifyCandidate(event.attemptId, event.sha, input)
@@ -323,13 +402,6 @@ export async function runDelivery(
         const timeout = Math.min(remaining, profile.timeout(checkId))
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
         let qaFd: number | null = null
-        const poll = setInterval(() => {
-          try {
-            stopIfHalted()
-          } catch (error) {
-            abort.abort(error)
-          }
-        }, 75)
         try {
           while (qaFd === null) {
             deadline.throwIfAborted()
@@ -356,14 +428,27 @@ export async function runDelivery(
           if (check.status !== 'pass')
             throw new DeliveryHalt(check.status === 'fail' ? 'check_failed' : 'unknown_result')
         } finally {
-          clearInterval(poll)
           if (qaFd !== null) closeSync(qaFd)
         }
       }
     }
 
     const initialCandidate = fold([]).candidate
+    // The effect owner drains its children before confirming a requested stop.
+    const poll = setInterval(() => {
+      try {
+        const current = fold(history())
+        if (!current.halt && current.stopRequestedAt !== undefined)
+          abort.abort(new DeliveryHalt('stopped'))
+      } catch (error) {
+        abort.abort(error)
+      }
+    }, 75)
     try {
+      if (initial.stopRequestedAt !== undefined && !initial.halt) {
+        if (command.kind !== 'status') observeStop(records, key, clock, false)
+        return result()
+      }
       if ('sha' in command && command.sha !== initial.candidate.sha)
         throw new PreviewError('digest_mismatch')
       if (
@@ -374,7 +459,7 @@ export async function runDelivery(
       )
         throw new PreviewError('decision_consumed')
       const proof = await verify(history())
-      if (initial.halt) return result()
+      if (initial.halt || budgetExhausted(initial)) return result()
       if (initial.decision) {
         if (command.kind !== 'decide' && command.kind !== 'reconcile' && command.kind !== 'status')
           throw new PreviewError('decision_consumed')
@@ -409,55 +494,68 @@ export async function runDelivery(
         case 'context': {
           if (initial.review) return result()
           await checkCandidate()
-          const { context } = await verify(history())
+          const { context, contextDigest } = await verify(history())
           stopIfHalted()
           return {
             version: 1,
             kind: 'review_context' as const,
             context,
-            contextDigest: digest(context),
+            contextDigest,
           }
         }
         case 'review': {
+          if (command.contextDigest !== proof.contextDigest)
+            throw new DeliveryHalt('review_conflict')
           if (initial.review) return result()
           if (initial.candidate.remaining.length) throw new PreviewError('delivery_unavailable')
           const attemptId = randomUUID()
-          const contextDigest = digest(proof.context)
+          const { context, contextDigest } = proof
           await guard()
           append({
             kind: 'review_intent',
             attemptId,
+            candidateSha: command.sha,
             contextDigest,
-            diffDigest: previewDigest(proof.context.diff),
+            diffDigest: previewDigest(context.diff),
+            reviewerDigest: reviewer.digest,
           })
-          const reply = ReviewReplyV1.safeParse(command.reply())
-          if (!reply.success || reply.data.contextDigest !== contextDigest)
-            throw new DeliveryHalt('peer_mismatch')
-          const { verdict, findings } = reply.data
+          await guard()
+          const deadline = AbortSignal.any([
+            signal,
+            AbortSignal.timeout(Math.max(1, Math.min(5_000, grant.expiresAt - clock()))),
+          ])
+          const response = await reviewer.run(
+            { version: 1, attemptId, context, contextDigest },
+            deadline,
+            fd,
+          )
+          stopIfHalted()
+          if (!response) throw new DeliveryHalt('unknown_result')
+          if (!response.reply.success) throw new DeliveryHalt('peer_mismatch')
+          const reply = response.reply.data
           const allowed = new Set(plan.nodes.flatMap(({ writes }) => writes))
           if (
-            findings.some(
-              ({ path, criterion }) => !allowed.has(path) || !initial.criteria.includes(criterion),
+            reply.attemptId !== attemptId ||
+            reply.candidateSha !== command.sha ||
+            reply.contextDigest !== contextDigest ||
+            previewJson(reply.criteria) !== previewJson(initial.criteria) ||
+            reply.findings.some(
+              ({ path, criterion }) => !allowed.has(path) || !reply.criteria.includes(criterion),
             )
           )
             throw new DeliveryHalt('peer_mismatch')
           const review = ReviewV1.parse({
-            version: 1,
+            ...reply,
             ...key,
-            attemptId,
-            reviewer: 'offline-review-file-v1',
-            candidateSha: command.sha,
-            contextDigest,
-            criteria: initial.criteria,
-            verdict,
-            findings,
+            reviewer: 'offline-coda-review-v1',
+            reviewerDigest: reviewer.digest,
+            replyDigest: digest(reply),
+            durationMs: response.durationMs,
           })
           verifyFindings(review, proof.files)
           await verify(history())
           await guard()
           append({ kind: 'review', review })
-          if (review.verdict === 'veto' && initial.fixes >= plan.limits.maxCorrections)
-            throw new DeliveryHalt('budget')
           return result()
         }
         case 'correct': {
@@ -519,6 +617,7 @@ export async function runDelivery(
             diffDigest: previewDigest(proof.context.diff),
             evidenceDigest: command.evidence,
             action: command.action,
+            risk: 'local',
             destination: deliveryRef(key),
             expiresAt: grant.expiresAt,
           }
@@ -564,6 +663,18 @@ export async function runDelivery(
             ? error.reason
             : 'unknown_result'
       const s = fold(history())
+      if (s.stopRequestedAt !== undefined && !s.halt) {
+        observeStop(records, key, clock, !initial.pending)
+        return result()
+      }
+      // An interrupted publisher may have committed. Keep its decision open
+      // for a fresh process with a live signal to inspect the actual ref.
+      if (
+        s.dispatched &&
+        s.decision?.outcome === 'pending' &&
+        (signal.aborted || error instanceof PublishInterrupted)
+      )
+        return result('unknown_result')
       if (
         s.halt ||
         s.decision?.outcome === 'delivered' ||
@@ -571,8 +682,10 @@ export async function runDelivery(
         command.kind === 'status'
       )
         return result(reason)
-      append({ kind: 'halt', reason }, false)
+      append({ kind: 'halt', reason: reason === 'stopped' ? 'unknown_result' : reason }, false)
       return result()
+    } finally {
+      clearInterval(poll)
     }
   } finally {
     closeSync(fd)

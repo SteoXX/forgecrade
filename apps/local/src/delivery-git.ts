@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { addAbortListener } from 'node:events'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
@@ -223,17 +224,33 @@ export class DeliveryGit {
         ' ' +
         decision.candidateSha,
     }
-    this.signal.throwIfAborted()
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(5_000)])
+    signal.throwIfAborted()
     return new Promise<number | null>((resolve, reject) => {
       const child = spawn('/usr/bin/python3', [publishScript], {
         cwd: directory(this.git.repo),
         env: { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
-        timeout: 5000,
-        killSignal: 'SIGKILL',
+        detached: true,
         stdio: ['pipe', 'ignore', 'ignore', fd],
       })
-      child.once('error', reject)
-      child.once('close', resolve)
+      const cancellation = addAbortListener(signal, () => {
+        if (child.pid === undefined) return
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
+          child.kill('SIGKILL')
+        }
+      })
+      let launchError: Error | undefined
+      child.once('error', (error) => {
+        launchError = error
+      })
+      child.once('close', (code) => {
+        cancellation[Symbol.dispose]()
+        if (signal.aborted) reject(new PublishInterrupted())
+        else if (launchError) reject(launchError)
+        else resolve(code)
+      })
       child.stdin?.on('error', () => {
         /* Close and on-disk evidence determine the outcome. */
       })
@@ -241,3 +258,5 @@ export class DeliveryGit {
     })
   }
 }
+
+export class PublishInterrupted extends Error {}

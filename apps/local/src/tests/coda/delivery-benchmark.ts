@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { PreviewJournal } from '@forgecrade/store'
 import { previewDigest, previewJson } from '@forgecrade/domain'
 import { deliveryReport, startFixture } from './delivery-fixture.js'
 import { codaDagAvailable, codaInputs } from './dag-profile.js'
@@ -57,6 +59,7 @@ function freeze() {
       'apps/local/dist/tests/coda/dag-fixture.js',
       'apps/local/dist/tests/coda/dag-profile.js',
       'apps/local/dist/tests/coda/review-peer.js',
+      'apps/local/dist/tests/coda/reviewer.js',
       'apps/local/dist/tests/coda/delivery-fixture.js',
     ]),
     suiteCodeDigest: sha256([
@@ -79,7 +82,6 @@ function freeze() {
       'plan-preview-confirm',
       'plan-run',
       'plan-review-context',
-      'sandbox-review-peer',
       'plan-review',
       'plan-decide',
       'plan-delivery-reconcile',
@@ -97,23 +99,80 @@ function freeze() {
   }
 }
 
-async function trial(id: CaseId, index: number) {
+function partialEvidence(root: string, id: CaseId) {
+  const store = join(root, 'state', 'preview.sqlite')
+  if (!existsSync(store)) return null
+  let journal: PreviewJournal | undefined
+  try {
+    journal = new PreviewJournal(store, 'read')
+    const key = { runId: 'offline-' + id, revision: 1 }
+    const preview = journal.lookup(key)
+    const qa = journal.execution(key)
+    const delivery = journal.delivery(key)
+    const recent = [...delivery].reverse()
+    const lastReview = recent.find((event) => event.kind === 'review')
+    const lastDecision = recent.find((event) => event.kind === 'decision')
+    const lastCorrection = recent.find((event) => event.kind === 'corrected')
+    const finish = qa.at(-1)
+    return {
+      planDigest: preview?.outcome?.kind === 'proposal' ? preview.outcome.planDigest : null,
+      candidate:
+        lastCorrection?.kind === 'corrected'
+          ? lastCorrection.sha
+          : finish?.kind === 'finish'
+            ? finish.candidate
+            : null,
+      base: preview?.intent.context.case.baseSha ?? null,
+      qaGate: qa.map(({ kind, at }, index) => ({ kind, at, sequence: index + 1 })),
+      deliveryGate: delivery.map(({ kind, at }, index) => ({ kind, at, sequence: index + 1 })),
+      checks: [...qa, ...delivery].flatMap((event) =>
+        event.kind === 'check_receipt' ? [{ ...event.check, attemptId: event.attemptId }] : [],
+      ),
+      authoredContexts: qa.flatMap((event) =>
+        event.kind === 'dispatch' ? [event.attempt.contextDigest] : [],
+      ),
+      reviewerDigest: lastReview?.kind === 'review' ? lastReview.review.reviewerDigest : null,
+      reviewContextDigest: lastReview?.kind === 'review' ? lastReview.review.contextDigest : null,
+      reviewReplyDigest: lastReview?.kind === 'review' ? lastReview.review.replyDigest : null,
+      evidenceDigest: lastDecision?.kind === 'decision' ? lastDecision.intent.evidenceDigest : null,
+      authorAttempts: qa.filter((event) => event.kind === 'reserve' && event.role === 'author')
+        .length,
+      reviewAttempts: delivery.filter((event) => event.kind === 'review_intent').length,
+      corrections: delivery.filter((event) => event.kind === 'correction_intent').length,
+      decisions: delivery.filter((event) => event.kind === 'decision').length,
+    }
+  } catch {
+    // Invalid journal contents are not evidence. Keep observations already
+    // retained from earlier validated CLI responses.
+    return null
+  } finally {
+    journal?.close()
+  }
+}
+
+export async function trial(id: CaseId, index: number) {
   const start = performance.now()
   let preparedAt = start
   let accepted = false
   let judgedMs: number | null = null
   let decidedMs: number | null = null
   let stage = 'prepare'
+  let observed: NonNullable<ReturnType<typeof partialEvidence>> | null = null
+  let effectProof: { ref: string; reflogDigest: string } | null = null
+  let originalDigest: string | null = null
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-bench-'))
   try {
     stage = 'preview_and_qa'
     const sample = startFixture(root, id)
     preparedAt = sample.preparedAt
+    originalDigest = sample.verifyOrigin()
+    observed = partialEvidence(root, id)
     const qa = sample.qa
     const candidate = qa?.candidateSha
     assert.ok(qa && candidate)
     stage = 'sealed_qa_and_review'
-    const ready = await sample.review(candidate)
+    const ready = sample.review(candidate)
+    observed = partialEvidence(root, id) ?? observed
     accepted =
       ready.status === 'awaiting_decision' &&
       ready.review?.verdict === 'approve' &&
@@ -133,10 +192,11 @@ async function trial(id: CaseId, index: number) {
     const result = deliveryReport(
       sample.call('plan-decide', [candidate, 'deliver', ready.evidenceDigest]),
     )
+    observed = partialEvidence(root, id) ?? observed
     assert.equal(result.status, 'delivered')
     assert.ok(result.decision && result.review)
     decidedMs = Math.round(performance.now() - preparedAt)
-    const effect = sample.effect(candidate, result.decision.decisionId)
+    effectProof = sample.effect(candidate, result.decision.decisionId)
     stage = 'effect_replay'
     const replay = deliveryReport(sample.call('plan-delivery-reconcile'))
     assert.deepEqual(replay, result)
@@ -175,7 +235,9 @@ async function trial(id: CaseId, index: number) {
       reviewContextDigest: result.review.contextDigest,
       authoredContexts,
       originalDigest: sample.original,
-      ...effect,
+      ...effectProof,
+      reviewerDigest: result.review.reviewerDigest,
+      reviewReplyDigest: result.review.replyDigest,
       refCount: 1,
       reflogCount: 1,
       authorAttempts: counts,
@@ -191,6 +253,9 @@ async function trial(id: CaseId, index: number) {
     }
   } catch {
     return {
+      observations: partialEvidence(root, id) ?? observed,
+      effectProof,
+      originalDigest,
       index,
       id,
       started: true,
@@ -213,77 +278,81 @@ async function trial(id: CaseId, index: number) {
   }
 }
 
-const [mode, manifestPath] = process.argv.slice(2)
-assert.equal(git('.', 'status', '--porcelain'), '')
-const frozen = freeze()
-assert.ok(frozen.host.capability, 'Requires the Coda Bubblewrap and Node capabilities')
-if (mode === 'freeze' && process.argv.length === 3) {
-  process.stdout.write(
-    previewJson({
-      id: 'm17-23-offline-' + frozen.softwareSha.slice(0, 12),
-      class: 'benchmark_sintetico_offline',
-      timestamp: new Date().toISOString(),
-      frozen,
-    }) + '\n',
-  )
-} else {
-  assert.equal(mode, 'run')
-  assert.ok(manifestPath && process.argv.length === 4)
-  const prescription: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
-  assert.ok(
-    prescription &&
-      typeof prescription === 'object' &&
-      'id' in prescription &&
-      'frozen' in prescription,
-  )
-  const manifestDigest = previewDigest(readFileSync(manifestPath))
-  assert.equal(previewJson(prescription.frozen), previewJson(frozen))
-  const trials: Awaited<ReturnType<typeof trial>>[] = []
-  let stopped: string | null = null
-  for (const [index, id] of order.entries()) {
+async function main() {
+  const [mode, manifestPath] = process.argv.slice(2)
+  assert.equal(git('.', 'status', '--porcelain'), '')
+  const frozen = freeze()
+  assert.ok(frozen.host.capability, 'Requires the Coda Bubblewrap and Node capabilities')
+  if (mode === 'freeze' && process.argv.length === 3) {
+    process.stdout.write(
+      previewJson({
+        id: 'm17-23-offline-' + frozen.softwareSha.slice(0, 12),
+        class: 'benchmark_sintetico_offline',
+        timestamp: new Date().toISOString(),
+        frozen,
+      }) + '\n',
+    )
+  } else {
+    assert.equal(mode, 'run')
+    assert.ok(manifestPath && process.argv.length === 4)
+    const prescription: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    assert.ok(
+      prescription &&
+        typeof prescription === 'object' &&
+        'id' in prescription &&
+        'frozen' in prescription,
+    )
+    const manifestDigest = previewDigest(readFileSync(manifestPath))
+    assert.equal(previewJson(prescription.frozen), previewJson(frozen))
+    const trials: Awaited<ReturnType<typeof trial>>[] = []
+    let stopped: string | null = null
+    for (const [index, id] of order.entries()) {
+      if (
+        sha256(launcher) !== frozen.executableDigest ||
+        manifestDigest !== previewDigest(readFileSync(manifestPath))
+      ) {
+        stopped = 'campaign_drift'
+        break
+      }
+      if (!codaDagAvailable()) {
+        stopped = 'isolation_unavailable'
+        break
+      }
+      const record = await trial(id, index + 1)
+      trials.push(record)
+      if (record.stop) {
+        stopped = 'effect_uncertain'
+        break
+      }
+    }
     if (
       sha256(launcher) !== frozen.executableDigest ||
       manifestDigest !== previewDigest(readFileSync(manifestPath))
-    ) {
+    )
       stopped = 'campaign_drift'
-      break
-    }
-    if (!codaDagAvailable()) {
-      stopped = 'isolation_unavailable'
-      break
-    }
-    const record = await trial(id, index + 1)
-    trials.push(record)
-    if (record.stop) {
-      stopped = 'effect_uncertain'
-      break
-    }
+    const summary = (['q1', 'q2'] as const).map((id) => {
+      const rows = trials.filter((row) => row.id === id)
+      return {
+        id,
+        scheduled: 3,
+        notStarted: 3 - rows.length,
+        accepted: aggregate(rows.map((row) => ({ ...row, wallMs: row.judgedMs ?? row.wallMs }))),
+        delivered: aggregate(
+          rows.map((row) => ({
+            ...row,
+            accepted: row.delivered,
+            wallMs: row.decidedMs ?? row.wallMs,
+          })),
+        ),
+      }
+    })
+    // Ratios and medians may be fractional. Only the frozen v1 input uses integer-only JSON.
+    process.stdout.write(
+      JSON.stringify({ id: prescription.id, manifestDigest, stopped, summary, trials }) + '\n',
+    )
+    if (stopped || trials.filter(({ delivered }) => delivered).length !== order.length)
+      process.exitCode = 2
   }
-  if (
-    sha256(launcher) !== frozen.executableDigest ||
-    manifestDigest !== previewDigest(readFileSync(manifestPath))
-  )
-    stopped = 'campaign_drift'
-  const summary = (['q1', 'q2'] as const).map((id) => {
-    const rows = trials.filter((row) => row.id === id)
-    return {
-      id,
-      scheduled: 3,
-      notStarted: 3 - rows.length,
-      accepted: aggregate(rows.map((row) => ({ ...row, wallMs: row.judgedMs ?? row.wallMs }))),
-      delivered: aggregate(
-        rows.map((row) => ({
-          ...row,
-          accepted: row.delivered,
-          wallMs: row.decidedMs ?? row.wallMs,
-        })),
-      ),
-    }
-  })
-  // Ratios and medians may be fractional. Only the frozen v1 input uses integer-only JSON.
-  process.stdout.write(
-    JSON.stringify({ id: prescription.id, manifestDigest, stopped, summary, trials }) + '\n',
-  )
-  if (stopped || trials.filter(({ delivered }) => delivered).length !== order.length)
-    process.exitCode = 2
 }
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main()

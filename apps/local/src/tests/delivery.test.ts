@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   appendFileSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -11,13 +14,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
-import { DecisionV1, PreviewResponseV1, ReviewReplyV1 } from '@forgecrade/contracts'
+import {
+  DeliveryEvent,
+  DeliveryStopV1,
+  DecisionV1,
+  PreviewResponseV1,
+  ReviewReplyV1,
+} from '@forgecrade/contracts'
+import { env } from '@forgecrade/runtime'
 import { previewDigest, previewJson } from '@forgecrade/domain'
 import {
+  cliCall,
   cliProcess,
   deliveryReport,
   flawed,
-  reviewFile,
   startFixture,
   treeSnapshot,
 } from './coda/delivery-fixture.js'
@@ -30,10 +40,15 @@ const namespace = {
 }
 const storeModule = import.meta.resolve('@forgecrade/store')
 
-function setup(t: TestContext, variant?: Parameters<typeof startFixture>[2], start = true) {
+function setup(
+  t: TestContext,
+  variant?: Parameters<typeof startFixture>[2],
+  start = true,
+  maxAttempts?: number,
+) {
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  return { root, ...startFixture(root, 'q1', variant, start) }
+  return { root, ...startFixture(root, 'q1', variant, start, maxAttempts) }
 }
 
 function exact(sha: string | null | undefined) {
@@ -83,7 +98,15 @@ function fault(root: string, source: string) {
 }
 
 test('delivery contracts refuse extras, incoherent verdicts and malformed decisions without namespaces', () => {
-  const binding = { version: 1, verdict: 'approve', contextDigest: 'a'.repeat(64), findings: [] }
+  const binding = {
+    version: 1,
+    attemptId: '5fc9d18e-da21-47b6-bf64-19286926891a',
+    candidateSha: 'a'.repeat(40),
+    criteria: ['status'],
+    verdict: 'approve',
+    contextDigest: 'a'.repeat(64),
+    findings: [],
+  }
   assert.equal(ReviewReplyV1.safeParse(binding).success, true)
   assert.equal(ReviewReplyV1.safeParse({ ...binding, verdict: 'veto' }).success, false)
   assert.equal(ReviewReplyV1.safeParse({ ...binding, write: true }).success, false)
@@ -162,8 +185,29 @@ test(
         .candidateSha,
     )
     const context = sample.reviewContext(thirdSha)
-    const file = sample.data('review.json', await reviewFile(previewJson(context)))
-    const third = deliveryReport(sample.call('plan-review', [thirdSha, file], 2))
+    const crash = fault(
+      sample.root,
+      `
+import { PreviewJournal } from ${JSON.stringify(storeModule)}
+const change = PreviewJournal.prototype.deliveryChange
+PreviewJournal.prototype.deliveryChange = function (key, update, plan) {
+  let reviewed = false
+  const result = change.call(this, key, history => {
+    const event = update(history)
+    reviewed = event?.kind === 'review'
+    return event
+  }, plan)
+  if (reviewed) process.kill(process.pid, 'SIGKILL')
+  return result
+}
+`,
+    )
+    const lost = cliProcess(
+      ['plan-review', ...sample.target, thirdSha, context.contextDigest],
+      crash,
+    )
+    assert.equal(lost.signal, 'SIGKILL')
+    const third = deliveryReport(sample.call('plan-delivery-reconcile', [], 2))
     assert.equal(third.status, 'paused')
     assert.equal(third.reason, 'budget')
     assert.equal(third.corrections, 2)
@@ -365,3 +409,383 @@ PreviewJournal.prototype.deliveryChange = function (key, update, plan) {
   assert.ok(blocked.events.some((event) => event.kind === 'dispatch'))
   sample.empty()
 })
+
+test('a caller-supplied approval cannot replace an independent review', namespace, (t) => {
+  const sample = setup(t, 'veto')
+  const sha = exact(sample.qa?.candidateSha)
+  const context = sample.reviewContext(sha)
+  assert.ok('contextDigest' in context)
+  const fake = sample.data(
+    'fake-review.json',
+    ReviewReplyV1.parse({
+      version: 1,
+      attemptId: '5fc9d18e-da21-47b6-bf64-19286926891a',
+      candidateSha: sha,
+      criteria: context.context.criteria.map(({ id }) => id),
+      verdict: 'approve',
+      contextDigest: context.contextDigest,
+      findings: [],
+    }),
+  )
+  refusal(sample.call('plan-review', [sha, fake], 2), 'invalid_input')
+  sample.empty()
+})
+
+test('a discordant review request invalidates an unconsumed approval', namespace, async (t) => {
+  const sample = setup(t)
+  const sha = exact(sample.qa?.candidateSha)
+  const ready = await sample.review(sha)
+  const binding = approved(ready)
+  const currentRequest = ready.review?.contextDigest
+  assert.ok(currentRequest)
+  const replay = deliveryReport(sample.call('plan-review', [sha, currentRequest]))
+  assert.deepEqual(replay, ready)
+  const conflict = deliveryReport(sample.call('plan-review', [sha, 'a'.repeat(64)], 2))
+  assert.equal(conflict.reason, 'review_conflict')
+  const blocked = deliveryReport(sample.call('plan-decide', [sha, 'deliver', binding], 2))
+  assert.equal(blocked.decision, null)
+  sample.empty()
+})
+
+test(
+  'the first veto pauses when the shared budget cannot fund a correction and review',
+  namespace,
+  (t) => {
+    const sample = setup(t, 'veto', true, 6)
+    const sha = exact(sample.qa?.candidateSha)
+    const result = sample.review(sha, 2)
+    assert.equal(result.reason, 'budget')
+    assert.equal(result.corrections, 0)
+    assert.equal(result.reviews, 1)
+    assert.equal(result.review?.verdict, 'veto')
+    assert.deepEqual(deliveryReport(sample.call('plan-delivery-reconcile', [], 2)), result)
+    sample.empty()
+  },
+)
+
+const cli = new URL('../cli.js', import.meta.url).pathname
+function activeCli(args: string[], preload: string) {
+  const child = spawn(process.execPath, ['--no-warnings', '--import', preload, cli, ...args], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 55_000,
+    killSignal: 'SIGKILL',
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (data: Buffer) => {
+    stdout += data.toString('utf8')
+  })
+  child.stderr.on('data', (data: Buffer) => {
+    stderr += data.toString('utf8')
+  })
+  const done = new Promise<{
+    code: number | null
+    signal: string | null
+    stdout: string
+    stderr: string
+  }>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr }))
+  })
+  return { child, done }
+}
+
+function pauseChild(
+  root: string,
+  marker: string,
+  match: string,
+  ownerStore?: string,
+  delayKill = false,
+) {
+  return fault(
+    root,
+    `
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { renameSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+const launch = childProcess.spawn
+const kill = process.kill.bind(process)
+let pid
+childProcess.spawn = function (file, args, options) {
+  const launched = launch(file, args, options)
+  if (${match}) {
+    pid = launched.pid
+    kill(-pid, 'SIGSTOP')
+    let intent = undefined
+    if (${Boolean(ownerStore)}) {
+      const db = new DatabaseSync(${JSON.stringify(ownerStore ?? '')}, { readOnly: true })
+      const row = db.prepare('select body from delivery_events order by sequence desc limit 1').get()
+      db.close()
+      intent = JSON.parse(row.body)
+    }
+    const marker = ${JSON.stringify(marker)}
+    writeFileSync(marker + '.tmp', JSON.stringify({ pid, intent }))
+    renameSync(marker + '.tmp', marker)
+  }
+  return launched
+}
+if (${delayKill}) {
+  process.kill = (target, signal) => {
+    if (target === -pid && signal === 'SIGKILL') {
+      setTimeout(() => kill(target, signal), 300)
+      return true
+    }
+    return kill(target, signal)
+  }
+}
+syncBuiltinESMExports()
+`,
+  )
+}
+
+async function liveMarker(file: string) {
+  const deadline = AbortSignal.timeout(20_000)
+  while (true) {
+    deadline.throwIfAborted()
+    if (existsSync(file)) {
+      const value: unknown = JSON.parse(readFileSync(file, 'utf8'))
+      assert.ok(
+        value && typeof value === 'object' && 'pid' in value && typeof value.pid === 'number',
+      )
+      process.kill(value.pid, 0)
+      return { pid: value.pid, intent: 'intent' in value ? value.intent : undefined }
+    }
+    await delay(20, undefined, { signal: deadline })
+  }
+}
+
+function killGroup(pid: number | undefined, signal: NodeJS.Signals) {
+  if (pid === undefined) return
+  try {
+    process.kill(-pid, signal)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error
+  }
+}
+
+test(
+  'the isolated reviewer is reserved before launch and a lost reply is never resent',
+  namespace,
+  async (t) => {
+    const sample = setup(t)
+    const sha = exact(sample.qa?.candidateSha)
+    const context = sample.reviewContext(sha)
+    const marker = join(sample.root, 'review-start.json')
+    const preload = pauseChild(
+      sample.root,
+      marker,
+      "file === '/usr/bin/bwrap' && args.includes('/review.mjs')",
+      sample.store,
+    )
+    const args = ['plan-review', ...sample.target, sha, context.contextDigest]
+    const active = activeCli(args, preload)
+    let pid: number | undefined
+    try {
+      const live = await liveMarker(marker)
+      pid = live.pid
+      const event = DeliveryEvent.parse(live.intent)
+      assert.equal(event.kind, 'review_intent')
+      assert.equal(event.contextDigest, context.contextDigest)
+      assert.equal(event.candidateSha, sha)
+      active.child.kill('SIGKILL')
+      assert.equal((await active.done).signal, 'SIGKILL')
+    } finally {
+      active.child.kill('SIGKILL')
+      killGroup(pid, 'SIGKILL')
+      await active.done
+    }
+    const recovered = deliveryReport(sample.call('plan-delivery-reconcile', [], 2))
+    assert.equal(recovered.reason, 'unknown_result')
+    assert.equal(recovered.reviews, 1)
+    assert.equal(recovered.review, null)
+    const replay = deliveryReport(sample.call('plan-review', [sha, context.contextDigest], 2))
+    assert.deepEqual(replay, recovered)
+    sample.empty()
+  },
+)
+
+test('stop reports stopping until the active QA sandbox has exited', namespace, async (t) => {
+  const sample = setup(t)
+  const sha = exact(sample.qa?.candidateSha)
+  const marker = join(sample.root, 'qa-start.json')
+  const preload = pauseChild(
+    sample.root,
+    marker,
+    "file === '/usr/bin/bwrap' && args.includes('/check')",
+    sample.store,
+    true,
+  )
+  const active = activeCli(['plan-review-context', ...sample.target, sha], preload)
+  let pid: number | undefined
+  try {
+    const live = await liveMarker(marker)
+    pid = live.pid
+    assert.equal(DeliveryEvent.parse(live.intent).kind, 'check_intent')
+    const stop = DeliveryStopV1.parse(
+      cliCall(['plan-delivery-stop', sample.state, sample.key.runId, '1']),
+    )
+    assert.equal(stop.status, 'stopping')
+    assert.equal(stop.stopMs, null)
+    process.kill(pid, 0)
+    const done = await active.done
+    assert.equal(done.code, 2, done.stderr || done.stdout)
+    const drained = deliveryReport(JSON.parse(done.stdout))
+    assert.equal(drained.status, 'stopped')
+    assert.ok('stopMs' in drained && typeof drained.stopMs === 'number' && drained.stopMs >= 300)
+    const last = drained.events.at(-1)
+    assert.equal(last?.kind, 'stop_confirmed')
+    assert.throws(() => process.kill(exactPid(pid), 0), { code: 'ESRCH' })
+  } finally {
+    active.child.kill('SIGKILL')
+    killGroup(pid, 'SIGKILL')
+    await active.done
+  }
+  sample.empty()
+})
+
+function exactPid(pid: number | undefined) {
+  assert.ok(pid)
+  return pid
+}
+
+test(
+  'two equivalent decisions overlap with one publisher and one Git effect',
+  namespace,
+  async (t) => {
+    const sample = setup(t)
+    const sha = exact(sample.qa?.candidateSha)
+    const ready = sample.review(sha)
+    const binding = approved(ready)
+    const marker = join(sample.root, 'publish-start.json')
+    const preload = pauseChild(
+      sample.root,
+      marker,
+      "file === '/usr/bin/python3' && args[0].endsWith('/publish-invoice.py')",
+      sample.store,
+    )
+    const args = ['plan-decide', ...sample.target, sha, 'deliver', binding]
+    const active = activeCli(args, preload)
+    let pid: number | undefined
+    try {
+      const live = await liveMarker(marker)
+      pid = live.pid
+      assert.equal(DeliveryEvent.parse(live.intent).kind, 'dispatch')
+      refusal(cliCall(args, 2), 'execution_busy')
+      killGroup(pid, 'SIGCONT')
+      const first = await active.done
+      assert.equal(first.code, 0, first.stderr || first.stdout)
+      const delivered = deliveryReport(JSON.parse(first.stdout))
+      assert.equal(delivered.status, 'delivered')
+      assert.deepEqual(deliveryReport(cliCall(args)), delivered)
+      sample.effect(sha, exact(delivered.decision?.decisionId))
+    } finally {
+      active.child.kill('SIGKILL')
+      killGroup(pid, 'SIGKILL')
+      await active.done
+    }
+  },
+)
+
+test(
+  'interrupting the publisher leaves the consumed decision for reconciliation',
+  namespace,
+  async (t) => {
+    const sample = setup(t)
+    const sha = exact(sample.qa?.candidateSha)
+    const ready = sample.review(sha)
+    const binding = approved(ready)
+    const marker = join(sample.root, 'publish-start.json')
+    const preload = pauseChild(
+      sample.root,
+      marker,
+      "file === '/usr/bin/python3' && args[0].endsWith('/publish-invoice.py')",
+      sample.store,
+    )
+    const args = ['plan-decide', ...sample.target, sha, 'deliver', binding]
+    const active = activeCli(args, preload)
+    let pid: number | undefined
+    try {
+      const live = await liveMarker(marker)
+      pid = live.pid
+      assert.equal(DeliveryEvent.parse(live.intent).kind, 'dispatch')
+      active.child.kill('SIGTERM')
+      const interrupted = await active.done
+      assert.equal(interrupted.code, 2, interrupted.stderr || interrupted.stdout)
+      const reconciled = deliveryReport(sample.call('plan-delivery-reconcile', [], 2))
+      assert.equal(reconciled.reason, 'unknown_result')
+      assert.equal(reconciled.decision?.outcome, 'suspended')
+      assert.equal(reconciled.events.filter(({ kind }) => kind === 'dispatch').length, 1)
+      sample.empty()
+    } finally {
+      active.child.kill('SIGKILL')
+      killGroup(pid, 'SIGKILL')
+      await active.done
+    }
+  },
+)
+
+test(
+  'an interrupted qualification trial retains observed candidate and review evidence',
+  namespace,
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-bench-test-'))
+    t.after(() => rmSync(root, { force: true, recursive: true }))
+    const preload = fault(
+      root,
+      `
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+const launch = childProcess.spawnSync
+childProcess.spawnSync = function (file, args, options) {
+  if (args.includes('plan-decide')) throw new Error('test interruption')
+  return launch(file, args, options)
+}
+syncBuiltinESMExports()
+`,
+    )
+    const benchmark = new URL('./coda/delivery-benchmark.js', import.meta.url)
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        '--import',
+        preload,
+        '--input-type=module',
+        '-e',
+        `import { trial } from ${JSON.stringify(benchmark.href)}
+console.log(JSON.stringify(await trial('q1', 1)))`,
+      ],
+      { env, encoding: 'utf8', timeout: 55_000 },
+    )
+    assert.ifError(child.error)
+    assert.equal(child.status, 0, child.stderr)
+    const report: unknown = JSON.parse(child.stdout)
+    assert.ok(
+      report &&
+        typeof report === 'object' &&
+        'observations' in report &&
+        'accepted' in report &&
+        report.accepted === true &&
+        'delivered' in report &&
+        report.delivered === false &&
+        'stop' in report &&
+        report.stop === true,
+    )
+    const { observations } = report
+    assert.ok(
+      observations &&
+        typeof observations === 'object' &&
+        'candidate' in observations &&
+        observations.candidate &&
+        'reviewReplyDigest' in observations &&
+        observations.reviewReplyDigest &&
+        'checks' in observations &&
+        Array.isArray(observations.checks) &&
+        observations.checks.length === 7 &&
+        'reviewAttempts' in observations &&
+        observations.reviewAttempts === 1,
+    )
+  },
+)

@@ -3,6 +3,7 @@ import type {
   DecisionIntentV1,
   DecisionV1,
   DeliveryEvent,
+  DeliveryReason,
   ExecutionEvent,
   PlanV1,
   PreviewIntentV1,
@@ -70,7 +71,10 @@ export function validateDelivery(
   let reviews = 0
   let decision: DecisionV1 | undefined
   let dispatched = false
-  let halt: Extract<DeliveryEvent, { kind: 'halt' }> | undefined
+  let halt: { reason: DeliveryReason } | undefined
+  let stopRequestedAt: number | undefined
+  let stopMs: number | undefined
+
   let previous = finish.at
   const reserve = (id: string) => {
     requireEvidence(!used.has(id))
@@ -84,12 +88,15 @@ export function validateDelivery(
         event.at >= previous,
     )
     previous = event.at
-    if (event.kind !== 'halt' && event.kind !== 'delivered')
-      requireEvidence(event.at < grant.expiresAt)
+    const stopping = event.kind === 'stop_request' || event.kind === 'stop_confirmed'
+    const terminal = event.kind === 'halt' || event.kind === 'delivered'
+    if (!terminal && !stopping) {
+      requireEvidence(stopRequestedAt === undefined && event.at < grant.expiresAt)
+    }
     if (decision) requireEvidence(['dispatch', 'delivered', 'halt'].includes(event.kind))
-    if (pendingCheck) requireEvidence(event.kind === 'check_receipt' || event.kind === 'halt')
-    if (pendingReview) requireEvidence(event.kind === 'review' || event.kind === 'halt')
-    if (correction) requireEvidence(event.kind === 'corrected' || event.kind === 'halt')
+    if (pendingCheck) requireEvidence(event.kind === 'check_receipt' || terminal || stopping)
+    if (pendingReview) requireEvidence(event.kind === 'review' || terminal || stopping)
+    if (correction) requireEvidence(event.kind === 'corrected' || terminal || stopping)
     switch (event.kind) {
       case 'check_intent':
         requireEvidence(
@@ -115,6 +122,7 @@ export function validateDelivery(
       case 'review_intent':
         requireEvidence(
           !review &&
+            event.candidateSha === candidate.sha &&
             !candidate.remaining.length &&
             candidate.checks.every(({ status }) => status === 'pass'),
         )
@@ -122,11 +130,12 @@ export function validateDelivery(
         reviews++
         pendingReview = event
         break
-      case 'review':
+      case 'review': {
         requireEvidence(
           pendingReview &&
             event.review.attemptId === pendingReview.attemptId &&
             event.review.contextDigest === pendingReview.contextDigest &&
+            event.review.reviewerDigest === pendingReview.reviewerDigest &&
             event.review.candidateSha === candidate.sha &&
             event.review.runId === key.runId &&
             event.review.revision === key.revision &&
@@ -135,10 +144,34 @@ export function validateDelivery(
               (finding) => allowed.has(finding.path) && criteria.includes(finding.criterion),
             ),
         )
+        const {
+          version,
+          attemptId,
+          contextDigest,
+          candidateSha,
+          criteria: covered,
+          verdict,
+          findings,
+        } = event.review
+        requireEvidence(
+          event.review.replyDigest ===
+            previewDigest(
+              previewJson({
+                version,
+                attemptId,
+                contextDigest,
+                candidateSha,
+                criteria: covered,
+                verdict,
+                findings,
+              }),
+            ),
+        )
         review = event.review
         reviewDiff = pendingReview.diffDigest
         pendingReview = undefined
         break
+      }
       case 'correction_intent':
         requireEvidence(
           review?.verdict === 'veto' &&
@@ -207,6 +240,17 @@ export function validateDelivery(
         requireEvidence(decision && dispatched && decision.decisionId === event.decisionId)
         decision = { ...decision, outcome: 'delivered' }
         break
+      case 'stop_request':
+        requireEvidence(!decision && stopRequestedAt === undefined)
+        stopRequestedAt = event.at
+        break
+      case 'stop_confirmed':
+        requireEvidence(
+          stopRequestedAt !== undefined && event.durationMs === event.at - stopRequestedAt,
+        )
+        halt = { reason: 'stopped' }
+        stopMs = event.durationMs
+        break
       case 'halt':
         halt = event
         if (decision) decision = { ...decision, outcome: 'suspended' }
@@ -225,6 +269,8 @@ export function validateDelivery(
     decision,
     dispatched,
     halt,
+    stopRequestedAt,
+    stopMs,
     fixes,
     reviews,
     pending: Boolean(pendingCheck || pendingReview || correction),

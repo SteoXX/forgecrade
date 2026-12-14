@@ -471,6 +471,20 @@ export class PreviewJournal {
     })
   }
 
+  deliveryCanCorrect(key: PreviewKey) {
+    return this.#runTransaction(key.runId, 'DEFERRED', () => {
+      const outcome = this.#read(key)?.outcome
+      if (outcome?.kind !== 'proposal') throw new PreviewError('incompatible_replay')
+      try {
+        this.#attemptBudget(key.runId, outcome.plan.limits.maxAttempts, 2)
+        return true
+      } catch (error) {
+        if (error instanceof PreviewError && error.reason === 'budget') return false
+        throw error
+      }
+    })
+  }
+
   deliveryChange(
     key: PreviewKey,
     change: (history: DeliveryEvent[]) => DeliveryEvent | undefined,

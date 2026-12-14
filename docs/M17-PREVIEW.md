@@ -114,20 +114,20 @@ Il gate D usa la stessa copia Coda, il lock QA e il journal della preview. Dopo 
 
 ```sh
 node "$CLI" plan-review-context "$STATE" "$PROJECTS" "$RUN" 1 "$SHA" > "$STAGE/review-context.json"
-node "$CODA" dag-review "$STAGE/review-context.json" > "$STAGE/review.json"
-node "$CLI" plan-review "$STATE" "$PROJECTS" "$RUN" 1 "$SHA" "$STAGE/review.json"
+CONTEXT=$(node --input-type=module -e 'import { readFileSync } from "node:fs"; console.log(JSON.parse(readFileSync(process.argv[1])).contextDigest)' "$STAGE/review-context.json")
+node "$CLI" plan-review "$STATE" "$PROJECTS" "$RUN" 1 "$SHA" "$CONTEXT"
 node "$CLI" plan-delivery-status "$STATE" "$PROJECTS" "$RUN" 1
 ```
 
-`plan-review-context` completa le prove mancanti. Sul primo candidato esegue l'oracolo esterno `sealed` oltre alle ricevute già registrate. Su un candidato corretto esegue `unit`, `cli`, `legacy` e `sealed`. Il reviewer riceve SHA, criteri, diff e ricevute redatte. `dag-review` è il peer deterministico del banco, isolato in un processo senza montare repository, journal o suite e con il proprio eseguibile in sola lettura. `plan-review` accetta una risposta legata al digest di quel contesto. Un veto contiene criterio, file, numero di riga e digest del testo della riga nello SHA candidato, senza newline.
+`plan-review-context` completa le prove mancanti. Sul primo candidato esegue l'oracolo esterno `sealed` oltre alle ricevute già registrate. Su un candidato corretto esegue `unit`, `cli`, `legacy` e `sealed`. Prima dell’avvio del reviewer, `plan-review` prenota il tentativo nel journal e verifica il budget. Il peer deterministico riceve dallo standard input solo il materiale di review e i riferimenti al tentativo. Bubblewrap monta in sola lettura l’eseguibile fissato e isola repository, journal e suite. La CLI acquisisce la risposta dal processo che ha avviato. La ricevuta lega l’identità del peer e del tentativo a SHA, contesto e criteri dichiarati. Un veto contiene severità, criterio, controllo redatto e posizione verificabile. Ripetere SHA e digest rilegge la stessa ricevuta. Un digest discordante sospende il gate. Una risposta persa lascia il tentativo consumato e il gate sospeso senza reinvio.
 
-Dopo `vetoed` fornisci all'autore il finding. `CORRECTION` è un file JSON con `version: 1`, `reviewAttemptId` della review e `edits`. Ogni modifica contiene `path`, digest SHA-256 `before` dei byte del file su `SHA` e `text` con il nuovo contenuto. I file sono quelli del finding. Aggiorna `SHA` al valore emesso dal comando, quindi ripeti contesto e review sul nuovo candidato. Al terzo veto il gate si sospende. Le prenotazioni di planner, autori, reviewer e correzioni concorrono allo stesso tetto di nove tentativi.
+Dopo `vetoed` fornisci all'autore il finding. `CORRECTION` è un file JSON con `version: 1`, `reviewAttemptId` della review e `edits`. Ogni modifica contiene `path`, digest SHA-256 `before` dei byte del file su `SHA` e `text` con il nuovo contenuto. I file sono quelli del finding. Aggiorna `SHA` al valore emesso dal comando, quindi ripeti contesto e review sul nuovo candidato. Il gate si sospende anche dopo un riavvio quando il veto esaurisce le correzioni o il budget residuo per correzione e review. Le prenotazioni di planner, autori, reviewer e correzioni concorrono allo stesso tetto di nove tentativi.
 
 ```sh
 node "$CLI" plan-correct "$STATE" "$PROJECTS" "$RUN" 1 "$SHA" "$CORRECTION"
 ```
 
-Dopo `awaiting_decision` l'operatore sceglie `deliver` o `reject` sullo SHA esatto. Imposta `EVIDENCE` al campo `evidenceDigest` del risultato della review. Il rifiuto consuma il gate. La consegna crea la ref indicata in `decision.destination` nella copia isolata sotto `$STATE/dag-…/repo`. Il risultato `delivered` richiede la ref sul candidato, una sola voce di reflog correlata alla decisione e oggetti verificati. La CLI registra il consumo prima dell'operazione Git.
+Dopo `awaiting_decision` l'operatore sceglie `deliver` o `reject` sullo SHA esatto. Imposta `EVIDENCE` al campo `evidenceDigest` del risultato della review. La decisione è vincolata al rischio locale della ref privata. Il rifiuto consuma il gate. La consegna crea la ref indicata in `decision.destination` nella copia isolata sotto `$STATE/dag-…/repo`. Il risultato `delivered` richiede la ref sul candidato, una sola voce di reflog correlata alla decisione e oggetti verificati. La CLI registra il consumo prima dell'operazione Git.
 
 ```sh
 node "$CLI" plan-decide "$STATE" "$PROJECTS" "$RUN" 1 "$SHA" deliver "$EVIDENCE"
@@ -135,6 +135,8 @@ node "$CLI" plan-delivery-status "$STATE" "$PROJECTS" "$RUN" 1
 node "$CLI" plan-delivery-reconcile "$STATE" "$PROJECTS" "$RUN" 1
 ```
 
-`plan-delivery-stop "$STATE" "$RUN" 1` ferma nuove partenze prima della decisione e cancella i controlli in corso. Se la decisione è in corso o è stata consumata usa `plan-delivery-reconcile`. Dopo un riavvio il comando riconcilia la ref e il reflog con la decisione, anche se la scadenza è trascorsa dopo l'effetto. Se il comando Git poteva essere partito e la prova è incompleta, il gate restituisce `paused` con `unknown_result`. Se si è fermato prima dell'invio, restituisce `not_dispatched` finché l'autorizzazione era valida. In entrambi i casi conserva le evidenze e non reinvia. Ripetere la stessa decisione rilegge l'esito con le relative verifiche. Una scelta diversa richiede un altro run.
+`plan-delivery-stop "$STATE" "$RUN" 1` registra la richiesta di arresto prima della decisione. `stopping` indica che il drenaggio è in corso. `stopped` con `stopMs` indica la cessazione confermata. Se interrompi il processo durante la pubblicazione, usa `plan-delivery-reconcile` per ispezionare l’effetto prima di riprendere. Dopo un riavvio il comando riconcilia la ref e il reflog con la decisione, anche se la scadenza è trascorsa dopo l'effetto. Se il comando Git poteva essere partito e la prova è incompleta, il gate restituisce `paused` con `unknown_result`. Se si è fermato prima dell'invio, restituisce `not_dispatched` finché l'autorizzazione era valida. In entrambi i casi conserva le evidenze e non reinvia. Ripetere la stessa decisione rilegge l'esito con le relative verifiche. Una scelta diversa richiede un altro run.
 
 Il collaudo usa `node --test apps/local/dist/tests/delivery.test.js`. Per una serie sintetica congelata su un commit pulito, esegui `node apps/local/dist/tests/coda/delivery-benchmark.js freeze` e salva l'output in un manifest privato. Passa quel file al sottocomando `run` dopo averlo reso di sola lettura. Il runner verifica revisioni e digest prima delle tre prove Q1 e delle tre Q2 e riporta separatamente candidati accettati e consegne dimostrate.
+
+Le anteprime e gli eventi QA precedenti restano leggibili. Una vecchia ricevuta di review importata da file richiede un nuovo run, perché manca la provenienza del processo isolato. Se la campagna si interrompe, il rapporto conserva i gate, gli SHA, i digest e le ricevute redatte osservati fino a quel momento.

@@ -19,6 +19,12 @@ export const ReviewFindingV1 = z.strictObject({
   path: PreviewFile,
   line: z.int().positive(),
   lineDigest: PreviewDigest,
+  severity: z.literal('blocking'),
+  failedCheck: z.strictObject({
+    id: z.literal('review-id-filter'),
+    status: z.literal('fail'),
+    inputId: PreviewId,
+  }),
   message: z
     .string()
     .min(1)
@@ -33,14 +39,26 @@ const consistentVerdict = ({ verdict, findings }: z.infer<typeof verdictFields>)
   (verdict === 'veto') === findings.length > 0 &&
   new Set(findings.map(({ path, line }) => path + ':' + line)).size === findings.length
 
-export const ReviewReplyV1 = verdictFields
-  .extend({ version, contextDigest: PreviewDigest })
-  .refine(consistentVerdict)
-export const ReviewV1 = PreviewKey.extend({
-  ...verdictFields.shape,
+export const ReviewContextV1 = z.strictObject({
+  version,
+  role: z.literal('reviewer'),
+  candidateSha: sha,
+  criteria: PreviewBriefV1.shape.criteria,
+  diff: z.string().min(1).max(196608),
+  checks: z.array(CheckV1).max(65),
+})
+export type ReviewContextV1 = z.infer<typeof ReviewContextV1>
+export const ReviewRequestV1 = z.strictObject({
   version,
   attemptId: id,
-  reviewer: z.literal('offline-review-file-v1'),
+  contextDigest: PreviewDigest,
+  context: ReviewContextV1,
+})
+export type ReviewRequestV1 = z.infer<typeof ReviewRequestV1>
+
+const reviewReply = verdictFields.extend({
+  version,
+  attemptId: id,
   candidateSha: sha,
   contextDigest: PreviewDigest,
   criteria: z
@@ -48,6 +66,14 @@ export const ReviewV1 = PreviewKey.extend({
     .min(1)
     .max(64)
     .refine((ids) => new Set(ids).size === ids.length),
+})
+export const ReviewReplyV1 = reviewReply.refine(consistentVerdict)
+export const ReviewV1 = PreviewKey.extend({
+  ...reviewReply.shape,
+  reviewer: z.literal('offline-coda-review-v1'),
+  reviewerDigest: PreviewDigest,
+  replyDigest: PreviewDigest,
+  durationMs: time,
 }).refine(consistentVerdict)
 export type ReviewV1 = z.infer<typeof ReviewV1>
 
@@ -72,6 +98,7 @@ export const DecisionIntentV1 = PreviewKey.extend({
   diffDigest: PreviewDigest,
   evidenceDigest: PreviewDigest,
   action: z.enum(['deliver', 'reject']),
+  risk: z.literal('local'),
   destination: z.string().regex(/^refs\/forgecrade\/delivery\/[a-f0-9]{64}$/),
   expiresAt: time,
 })
@@ -97,6 +124,7 @@ export const DeliveryReason = z.enum([
   'budget',
   'check_failed',
   'peer_mismatch',
+  'review_conflict',
   'stopped',
   'not_dispatched',
 ])
@@ -110,6 +138,8 @@ export const DeliveryEvent = z.discriminatedUnion('kind', [
     attemptId: id,
     contextDigest: PreviewDigest,
     diffDigest: PreviewDigest,
+    candidateSha: sha,
+    reviewerDigest: PreviewDigest,
   }),
   event.extend({ kind: z.literal('review'), review: ReviewV1 }),
   event.extend({
@@ -127,6 +157,67 @@ export const DeliveryEvent = z.discriminatedUnion('kind', [
   event.extend({ kind: z.literal('decision'), intent: DecisionIntentV1 }),
   event.extend({ kind: z.literal('dispatch'), decisionId: id }),
   event.extend({ kind: z.literal('delivered'), decisionId: id }),
-  event.extend({ kind: z.literal('halt'), reason: DeliveryReason }),
+  event.extend({ kind: z.literal('stop_request') }),
+  event.extend({ kind: z.literal('stop_confirmed'), durationMs: time }),
+  event.extend({ kind: z.literal('halt'), reason: DeliveryReason.exclude(['stopped']) }),
 ])
 export type DeliveryEvent = z.infer<typeof DeliveryEvent>
+
+const [first, ...others] = DeliveryEvent.options
+const sequence = z.int().positive()
+const DeliveryLog = z
+  .array(
+    z.discriminatedUnion('kind', [
+      first.extend({ sequence }),
+      ...others.map((entry) => entry.extend({ sequence })),
+    ]),
+  )
+  .max(64)
+  .refine((events) => events.every((entry, index) => entry.sequence === index + 1))
+
+export const DeliveryResultV1 = PreviewKey.extend({
+  version,
+  kind: z.literal('result'),
+  planDigest: PreviewDigest,
+  status: z.enum([
+    'paused',
+    'failed',
+    'stopping',
+    'stopped',
+    'pending',
+    'delivered',
+    'rejected',
+    'suspended',
+    'vetoed',
+    'awaiting_decision',
+    'awaiting_qa',
+    'awaiting_review',
+  ]),
+  reason: DeliveryReason.nullable(),
+  stopMs: time.nullable(),
+  candidateSha: sha,
+  review: ReviewV1.nullable(),
+  evidenceDigest: PreviewDigest.nullable(),
+  decision: DecisionV1.nullable(),
+  corrections: z.int().min(0).max(2),
+  reviews: z.int().min(0).max(3),
+  events: DeliveryLog,
+})
+export const DeliveryStopV1 = PreviewKey.extend({
+  version,
+  kind: z.literal('delivery_stop'),
+  status: z.enum(['stopping', 'stopped', 'paused']),
+  reason: DeliveryReason.nullable(),
+  stopMs: time.nullable(),
+  events: DeliveryLog,
+})
+export const DeliveryResponseV1 = z.discriminatedUnion('kind', [
+  DeliveryResultV1,
+  DeliveryStopV1,
+  z.strictObject({
+    version,
+    kind: z.literal('review_context'),
+    context: ReviewContextV1,
+    contextDigest: PreviewDigest,
+  }),
+])

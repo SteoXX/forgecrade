@@ -3,6 +3,7 @@ import { join, resolve, sep } from 'node:path'
 import {
   CaseV1,
   CorrectionTapeV1,
+  DeliveryResponseV1,
   ExecutionResultV1,
   ExecutionTapeV1,
   PreviewBriefV1,
@@ -139,17 +140,7 @@ export async function previewCli(command: Command, args: string[], application: 
     if (command === 'plan-delivery-stop' && args.length === 3 && a && b && c) {
       const records = journal(a, 'deliver')
       try {
-        const events = stopDelivery(records, key(b, c))
-        const last = events.at(-1)
-        const reason = last?.kind === 'halt' ? last.reason : 'unknown_result'
-        console.log(
-          JSON.stringify({
-            kind: 'result',
-            status: reason === 'stopped' ? 'stopped' : 'paused',
-            reason,
-            events,
-          }),
-        )
+        printDelivery(stopDelivery(records, resolve(a), key(b, c)))
       } finally {
         records.close()
       }
@@ -164,17 +155,27 @@ export async function previewCli(command: Command, args: string[], application: 
         const record = records.lookup(target)
         if (!record) throw new PreviewError('unknown_preview')
         const { codaDagProfile } = await import('./tests/coda/dag-profile.js')
-        const output = await runDelivery(
-          records,
-          local,
-          resolve(a),
-          target,
-          codaDagProfile(record.intent.context.case.caseId),
-          delivery,
-        )
-        console.log(JSON.stringify(output))
-        if (output.kind === 'result' && ['paused', 'failed', 'stopped'].includes(output.status))
-          process.exitCode = 2
+        const interrupt = new AbortController()
+        const stop = () => interrupt.abort()
+        process.once('SIGINT', stop)
+        process.once('SIGTERM', stop)
+        try {
+          printDelivery(
+            await runDelivery(
+              records,
+              local,
+              resolve(a),
+              target,
+              codaDagProfile(record.intent.context.case.caseId),
+              delivery,
+              Date.now,
+              interrupt.signal,
+            ),
+          )
+        } finally {
+          process.removeListener('SIGINT', stop)
+          process.removeListener('SIGTERM', stop)
+        }
       } finally {
         records.close()
       }
@@ -323,8 +324,8 @@ function deliveryCommand(
   if (length === 4 && command === 'plan-delivery-reconcile') return { kind: 'reconcile' }
   if (!CaseV1.shape.baseSha.safeParse(sha).success || sha === undefined) return
   if (length === 5 && command === 'plan-review-context') return { kind: 'context', sha }
-  if (length === 6 && command === 'plan-review' && value)
-    return { kind: 'review', sha, reply: () => jsonFile(value).value }
+  if (length === 6 && command === 'plan-review' && value && PreviewDigest.safeParse(value).success)
+    return { kind: 'review', sha, contextDigest: value }
   if (length === 6 && command === 'plan-correct' && value) {
     try {
       return { kind: 'correct', sha, tape: CorrectionTapeV1.parse(jsonFile(value).value) }
@@ -341,6 +342,13 @@ function deliveryCommand(
   )
     return { kind: 'decide', sha, action: value, evidence: binding }
   return undefined
+}
+
+function printDelivery(response: unknown) {
+  const validated = DeliveryResponseV1.parse(response)
+  console.log(JSON.stringify(validated))
+  if (validated.kind === 'result' && ['paused', 'failed', 'stopped'].includes(validated.status))
+    process.exitCode = 2
 }
 
 function print(response: PreviewResponseV1) {
