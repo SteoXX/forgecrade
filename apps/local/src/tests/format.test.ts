@@ -647,3 +647,78 @@ for (const fault of [
     assert.equal(git('show-ref'), refs)
     assert.deepEqual(calls, ['minutes', 'inspect'])
   })
+
+for (const format of ['legacy', 'veto'] as const)
+  test(
+    'Minutes archives a verified ' + format + ' veto even before the failure marker',
+    async (t) => {
+      const { root, project, current, start, service, git, calls } = await fixture(t, format)
+      await current.command(start)
+      await current.wait()
+      unlinkSync(join(root, 'failed.json'))
+      const restarted = service()
+      const view = restarted.view()
+      assert.equal(view.status, 'failed')
+      assert.equal(view.reason, format === 'veto' ? 'TESTS' : undefined)
+      await assert.rejects(restarted.command({ ...project, action: 'reconcile' }))
+      const copy = minutesCopy(root)
+      assert.equal(copy.report.unresolved, 0)
+      assert.equal(copy.report.receipts, 2)
+      assert.equal(copy.data.minutes?.review?.pass, false)
+      assert.equal(copy.data.minutes?.failed, undefined)
+      assert.equal(copy.git('for-each-ref', formatRef), '')
+      assert.equal(git('for-each-ref', formatRef), '')
+      assert.deepEqual(calls, ['minutes', 'inspect'])
+      const db = inventory(join(copy.target, 'state.sqlite'))
+      const proof = copy.data.receipts.at(-1)
+      assert.ok(proof)
+      proof.receipt.output = 'REJECT ' + project.base
+      assert.equal(histories(db, copy.data).unresolved, 1)
+      copy.data.receipts.pop()
+      assert.equal(histories(db, copy.data).unresolved, 1)
+    },
+  )
+
+for (const fault of ['missing', 'sha', 'turn', 'reason', 'intent', 'review'])
+  test('Minutes leaves an unverified veto suspended: ' + fault, async (t) => {
+    const { root, project, current, start, service, git, calls } = await fixture(t, 'veto')
+    await current.command(start)
+    await current.wait()
+    if (fault !== 'intent') unlinkSync(join(root, 'failed.json'))
+    const prefix = join(root, 't3-receipts', project.run + '-inspect')
+    const file = prefix + '.receipt'
+    const proof = records.shape.receipts.element.parse({
+      intent: JSON.parse(readFileSync(prefix + '.intent', 'utf8')),
+      receipt: JSON.parse(readFileSync(file, 'utf8')),
+    })
+    if (fault === 'missing') unlinkSync(file)
+    else if (fault === 'intent') unlinkSync(prefix + '.intent')
+    else if (fault === 'review') {
+      const path = join(root, 'review.json')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          turn: { ...proof.receipt.turn, inputSha: project.base },
+          pass: false,
+          reason: 'TESTS',
+        }),
+      )
+    } else {
+      if (fault === 'sha') proof.receipt.output = 'REJECT ' + project.base + ' TESTS'
+      if (fault === 'turn') proof.receipt.turn.runId = 'other'
+      if (fault === 'reason')
+        proof.receipt.output = 'REJECT ' + proof.receipt.turn.inputSha + ' LOGIC'
+      writeFileSync(file, JSON.stringify(proof.receipt))
+    }
+    const view = service().view()
+    assert.equal(view.status, 'paused')
+    assert.equal(view.reason, undefined)
+    assert.equal(view.gate, undefined)
+    const copy = minutesCopy(root)
+    assert.equal(copy.report.unresolved, 1)
+    assert.equal(copy.report.receipts, 1)
+    assert.equal(copy.data.minutes?.review?.pass, false)
+    assert.equal(copy.git('for-each-ref', formatRef), '')
+    assert.equal(git('for-each-ref', formatRef), '')
+    assert.deepEqual(calls, ['minutes', 'inspect'])
+  })

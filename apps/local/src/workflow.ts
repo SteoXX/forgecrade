@@ -303,7 +303,7 @@ export class Workflows {
       let holding: Promise<void> | undefined
       const onStop = (error: ProviderStop) => {
         // Keep the first provider reason ahead of secondary aborts and
-        // inconclusive peers. A confirmed quota stop always takes precedence.
+        // inconclusive peers. Quota takes precedence only among observed reports.
         if (cause && (cause.reason === 'quota' || error.reason !== 'quota')) return
         cause = error
         fence.abort(error)

@@ -811,3 +811,42 @@ for (const reporter of ['upper', 'examples'])
         [undefined, undefined],
       )
     })
+
+test('rate limit remains the reason when cancellation stops observation before a quota report', async (t) => {
+  const { store, git, service, launch, flow, project } = await setup(t, 1)
+  const sent: string[] = [],
+    observed: string[] = []
+  const worker = new Workflows(
+    store.projects,
+    git,
+    new AbortController().signal,
+    false,
+    undefined,
+    async ({ a, guard, signal, onStop }) => {
+      guard()
+      sent.push(a.task)
+      await Promise.resolve()
+      // Both requests have left. The quota response would be observed one tick later.
+      if (a.task === 'examples') await Promise.resolve()
+      signal.throwIfAborted()
+      const code = a.task === 'examples' ? 'usage_limit_reached' : 'rate_limit'
+      observed.push(code)
+      checkProvider({ code }, onStop)
+      throw new Error('Expected provider stop')
+    },
+  )
+  store.projects.command(git.scope, launch, () => worker.guard(launch))
+  worker.start(launch)
+  await worker.wait()
+  service.recover()
+  await service.command(project, launch)
+  await service.wait()
+  assert.deepEqual(sent.sort(), ['examples', 'upper'])
+  assert.deepEqual(observed, ['rate_limit'])
+  assert.equal(flow()?.reason, 'rate_limit')
+  assert.equal(flow()?.status, 'paused')
+  assert.deepEqual(
+    flow()?.attempts.map((a) => a.outcome),
+    [undefined, undefined],
+  )
+})

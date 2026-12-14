@@ -18,7 +18,14 @@ import {
 import { turnIntent, turnReceipt, ensure, directory } from '@forgecrade/runtime'
 import type { inventory } from '@forgecrade/store'
 import { confirm, deliveryProof } from './format-git.js'
-import { registry, review, decision, validMinutesDecision } from './format.js'
+import {
+  registry,
+  review,
+  decision,
+  validMinutesDecision,
+  readVetoProof,
+  validMinutesVeto,
+} from './format.js'
 import { unfinished, type History } from './archive-git.js'
 
 export function readBytes(path: string, max = 65536) {
@@ -101,13 +108,22 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
     list.push(h)
     return h
   }
-  function turn(h: History, key: string, t: PlanTurn, expected: string | RegExp, version?: 2) {
+  function turn(
+    h: History,
+    key: string,
+    t: PlanTurn,
+    expected: string | RegExp,
+    version?: 2,
+    verified?: Records['receipts'][number],
+  ) {
     const file = root && join(root, h.area, 't3-receipts', key)
     if (file)
-      data.receipts.push({
-        intent: turnIntent.parse(json(file + '.intent')),
-        receipt: turnReceipt.parse(json(file + '.receipt')),
-      })
+      data.receipts.push(
+        verified ?? {
+          intent: turnIntent.parse(json(file + '.intent')),
+          receipt: turnReceipt.parse(json(file + '.receipt')),
+        },
+      )
     const item = data.receipts[index++]
     if (!item) throw new Error('Missing turn')
     const { intent, receipt } = item
@@ -173,38 +189,44 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
       h.commits.push(m.evidence.candidate)
       turn(h, run + '-minutes', m.evidence.implementation, 'DONE', 2)
     }
-    if (m.review) {
-      ensure(m.evidence?.candidate === m.review.turn.inputSha)
-      const result = parseMinutesVerdict(
-        turn(h, run + '-inspect', m.review.turn, /^(?:APPROVE|REJECT) /, 2),
-        m.review.turn.inputSha,
-      )
-      ensure(
-        result.pass === m.review.pass &&
-          ('reason' in result ? result.reason : undefined) ===
-            ('reason' in m.review ? m.review.reason : undefined),
-      )
-    }
-    if (m.decision) {
-      const valid =
-        !m.failed && validMinutesDecision(m.project, m.gate, m.decision, m.evidence, m.review)
-      if (!valid) unresolved++
-      else if (m.decision.action === 'approve') {
-        // Older copies contain only a decision. A matching SHA alone does
-        // not attribute the original publication to this Minutes run.
-        if (isDeepStrictEqual(m.publication, deliveryProof(run, m.decision.candidate)))
-          h.refs[formatRef] = m.decision.candidate
-        else unresolved++
+    if (m.review?.pass === false) {
+      // The review may be durable before the separate failed marker. Keep
+      // the recorded claim but never assign an unrelated receipt to it.
+      const key = run + '-inspect'
+      const proof = root ? readVetoProof(join(root, h.area), run) : data.receipts[index]
+      if (proof && validMinutesVeto(m.project, m.evidence, m.review, proof)) {
+        turn(h, key, m.review.turn, /^REJECT /, 2, proof)
+        if (m.gate || m.decision) unresolved++
+      } else {
+        if (!root && proof?.intent.key === key) index++
+        unresolved++
       }
     } else {
-      if (m.gate)
-        ensure(
-          m.gate.run === run &&
-            m.gate.base === base &&
-            !!m.review?.pass &&
-            m.gate.candidate === m.evidence?.candidate,
-        )
-      if (m.start && !m.failed) unresolved++
+      if (m.review) {
+        ensure(m.evidence?.candidate === m.review.turn.inputSha)
+        turn(h, run + '-inspect', m.review.turn, 'APPROVE ' + m.review.turn.inputSha, 2)
+      }
+      if (m.decision) {
+        const valid =
+          !m.failed && validMinutesDecision(m.project, m.gate, m.decision, m.evidence, m.review)
+        if (!valid) unresolved++
+        else if (m.decision.action === 'approve') {
+          // Older copies contain only a decision. A matching SHA alone does
+          // not attribute the original publication to this Minutes run.
+          if (isDeepStrictEqual(m.publication, deliveryProof(run, m.decision.candidate)))
+            h.refs[formatRef] = m.decision.candidate
+          else unresolved++
+        }
+      } else {
+        if (m.gate)
+          ensure(
+            m.gate.run === run &&
+              m.gate.base === base &&
+              !!m.review?.pass &&
+              m.gate.candidate === m.evidence?.candidate,
+          )
+        if (m.start && !m.failed) unresolved++
+      }
     }
   }
   for (const project of db.projects)

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { fstatSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, fstatSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -19,6 +19,8 @@ import {
 } from '@forgecrade/contracts'
 import {
   T3Turns,
+  turnIntent,
+  turnReceipt,
   directory,
   durable,
   ensure,
@@ -47,6 +49,51 @@ export const decision = FormatGate.extend({
   action: z.enum(['approve', 'reject']),
   at: z.int().positive(),
 })
+// Observing a veto must not open a T3 session or require a live worktree.
+export function readVetoProof(root: string, run: string) {
+  try {
+    const prefix = join(directory(join(root, 't3-receipts')), run + '-inspect')
+    const read = (suffix: string): unknown => {
+      const file = prefix + suffix
+      const info = lstatSync(file)
+      ensure(info.isFile() && info.nlink === 1 && info.size <= 4096)
+      return JSON.parse(readFileSync(file, 'utf8'))
+    }
+    return {
+      intent: turnIntent.parse(read('.intent')),
+      receipt: turnReceipt.parse(read('.receipt')),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export function validMinutesVeto(
+  project: z.infer<typeof FormatProject>,
+  evidence: z.infer<typeof FormatEvidence> | undefined,
+  reviewer: z.infer<typeof review>,
+  proof: ReturnType<typeof readVetoProof>,
+) {
+  if (!proof || !evidence || reviewer.pass) return false
+  const { intent, receipt } = proof
+  if (
+    intent.key !== project.run + '-inspect' ||
+    intent.dispatchVersion !== 2 ||
+    intent.sha !== evidence.candidate ||
+    evidence.implementation.inputSha !== project.base ||
+    evidence.exit !== 0 ||
+    reviewer.turn.inputSha !== evidence.candidate ||
+    reviewer.turn.threadId === evidence.implementation.threadId ||
+    !isDeepStrictEqual(receipt.turn, reviewer.turn)
+  )
+    return false
+  try {
+    const verdict = parseMinutesVerdict(receipt.output, evidence.candidate)
+    return !verdict.pass && verdict.reason === reviewer.reason
+  } catch {
+    return false
+  }
+}
 // A decision's lifetime is historical. Check it at consumption, even when
 // the current time is well past the gate's expiry.
 export function validMinutesDecision(
@@ -294,10 +341,7 @@ export class FormatService {
       const evidence = this.read('evidence', FormatEvidence)
       if (evidence) view.evidence = evidence
       const reviewer = this.read('review', review)
-      if (reviewer) {
-        view.reviewer = reviewer.turn
-        if (!reviewer.pass && reviewer.reason) view.reason = reviewer.reason
-      }
+      if (reviewer) view.reviewer = reviewer.turn
       const gate = this.read('gate', FormatGate)
       if (!choice && gate) view.status = 'invalidated'
       if (choice) {
@@ -305,10 +349,23 @@ export class FormatService {
         if (original(this.repo, p.base, true).draftChanged) view.draftChanged = true
       } else ensure(isDeepStrictEqual(p, this.project()))
       if (!choice && !gate) view.status = 'registered'
-      if (!this.read('start', FormatStart)) return view
+      const start = this.read('start', FormatStart)
+      if (!start) {
+        ensure(!reviewer)
+        return view
+      }
       if (this.active) view.status = 'running'
-      else if (reviewer?.pass === false || this.read('failed', z.literal(true)))
+      else if (reviewer?.pass === false) {
+        ensure(
+          !choice &&
+            !gate &&
+            start.run === p.run &&
+            start.base === p.base &&
+            validMinutesVeto(p, evidence, reviewer, readVetoProof(this.root, p.run)),
+        )
         view.status = 'failed'
+        if (reviewer.reason) view.reason = reviewer.reason
+      } else if (this.read('failed', z.literal(true))) view.status = 'failed'
       else if (choice?.action === 'reject') view.status = 'rejected'
       else if (choice) {
         ensure(validMinutesDecision(p, gate, choice, evidence, reviewer))
