@@ -1,5 +1,7 @@
 # Forgecrade
 
+Per pianificare lo sviluppo dopo M15 consulta lo [stato verificato](docs/STATUS.md), la [roadmap M17–M24](docs/ROADMAP.md) e il [piano M17](docs/M17-PLAN.md). Per proseguire da un nuovo thread parti dalla [guida per l’orchestratore Codex](docs/ORCHESTRATOR.md).
+
 Il [candidato locale 1.0.0-rc.1](docs/M11.md) include una procedura Linux da copia pulita, il controllo dei prerequisiti e tre prove dalla Dashboard. Il profilo sintetico è ripetibile offline con cache pronta. Nel confronto reale con Codex un piano su tre ha completato la consegna locale. Gli altri due sono sospesi.
 
 La [guida desktop M12](docs/M12.md) descrive il launcher Linux e i collaudi ancora necessari per Windows 11 con WSL2 e macOS su Apple Silicon con guest Linux.
