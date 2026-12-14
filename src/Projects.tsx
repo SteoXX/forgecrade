@@ -20,6 +20,7 @@ const statuses = {
   ready: 'Richiesta pronta',
   needs_input: 'Serve un chiarimento',
   checking: 'Controllo in corso',
+  planning: 'Planner in lettura',
   passed: 'Controllo base superato',
   failed: 'Controllo fallito',
   interrupted: 'Controllo interrotto',
@@ -29,6 +30,8 @@ const statuses = {
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
   compose: 'Proposta valutata',
+  suggest: 'Tentativo del planner riservato',
+  suggested: 'Esito del planner',
   launch: 'Piano autorizzato',
   pause: 'Piano sospeso',
   decide: 'Decisione registrata',
@@ -155,6 +158,7 @@ export default function Projects() {
   const checking = project?.runs.some(
     (run) =>
       run.status === 'checking' ||
+      run.status === 'planning' ||
       run.workflow?.status === 'running' ||
       run.workflow?.status === 'approved',
   )
@@ -270,6 +274,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   const running = data.runs.some(
     (r) =>
       r.status === 'checking' ||
+      r.status === 'planning' ||
       (r.workflow && ['running', 'gate', 'approved'].includes(r.workflow.status)),
   )
   async function start(event: FormEvent<HTMLFormElement>) {
@@ -371,7 +376,8 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             <option value="">Nuova richiesta</option>
             {data.runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.id.slice(0, 8)} · {r.branch} · {statuses[r.status]}
+                {r.id.slice(0, 8)} · {r.branch} ·{' '}
+                {r.plannerPersisting ? 'Salvataggio in attesa' : statuses[r.status]}
               </option>
             ))}
           </select>
@@ -427,6 +433,13 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             Domanda bloccante (facoltativa)
             <input name="question" maxLength={2000} />
           </label>
+          {data.profile === 'test' && (
+            <small>
+              Per una proposta dal testo usa la base standard Testo, descrivi in italiano spazi e
+              lettere e indica come criterio un solo esempio con virgolette, come{' '}
+              <code className="verbatim">{'"  Luna  BLU " → "luna  blu"'}</code>.
+            </small>
+          )}
           <small>Senza criteri o con una domanda aperta la richiesta attende un chiarimento.</small>
           <div className="project-pair">
             <label>
@@ -491,7 +504,9 @@ function Run({
   const profile = run.profile
   return (
     <section className="project-run" aria-label="Dettaglio richiesta">
-      <h3 aria-live="polite">{statuses[run.status]}</h3>
+      <h3 aria-live="polite">
+        {run.plannerPersisting ? 'Salvataggio in attesa' : statuses[run.status]}
+      </h3>
       <p className="actions">
         <GitBranch />
         {run.branch} · {priorities[run.priority]} · {run.seconds} s
@@ -510,7 +525,7 @@ function Run({
           <p className="verbatim">{item.answer}</p>
         </div>
       ))}
-      {run.pending && !run.selection && run.status === 'needs_input' && (
+      {run.pending && !run.planning && !run.selection && run.status === 'needs_input' && (
         <form
           key={run.answers.length}
           onSubmit={(event) => {
@@ -536,7 +551,7 @@ function Run({
         Profilo · <code>{profileCommands[profile]}</code>
       </p>
       <Work run={run} live={live} send={send} scope={scope} disabled={disabled} />
-      {run.status === 'ready' && !run.selection && profile !== 'intake' && (
+      {run.status === 'ready' && !run.planning && !run.selection && profile !== 'intake' && (
         <>
           <small>
             Verranno eseguiti i file del commit indicato, senza rete e senza modificare il checkout.

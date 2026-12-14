@@ -77,7 +77,7 @@ export function selectionIssue(selection: TextSelection) {
   if (!selectedFiles(files)) return 'files'
   // Each selected step must be observable, not just a no-op on the supplied example.
   if (
-    !input.trim() ||
+    !input.length ||
     formatExample(ops, input) !== expected ||
     ops.some(
       (op) =>
@@ -206,7 +206,10 @@ export function validateWork(run: IntakeRun, input: unknown, project: string) {
   return plan
 }
 export function runningWork(run: IntakeRun) {
-  return !!run.workflow && ['running', 'gate', 'approved'].includes(run.workflow.status)
+  return (
+    run.status === 'planning' ||
+    (!!run.workflow && ['running', 'gate', 'approved'].includes(run.workflow.status))
+  )
 }
 export function readyTasks(run: IntakeRun) {
   const flow = run.workflow
@@ -274,6 +277,9 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
     check(!!result.turn === (flow.mode === 't3' && !qa))
     if (result.turn) {
       const turn = result.turn
+      check(
+        turn.threadId !== run.planning?.turn?.threadId && turn.runId !== run.planning?.turn?.runId,
+      )
       check(
         turn.inputSha === a.input &&
           turn.startedAt <= turn.completedAt &&

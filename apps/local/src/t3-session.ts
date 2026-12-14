@@ -48,7 +48,7 @@ export function t3Session(
   directory: string,
   invoice: string,
   lifetime: AbortSignal,
-  role?: 'minutes' | 'inspect' | 'module' | 'examples' | 'audit',
+  role?: 'minutes' | 'inspect' | 'module' | 'examples' | 'audit' | 'suggest',
 ): T3PlanPort {
   const t3 = file(process.env.FORGECRADE_T3_BINARY, true)
   const codex = file(process.env.FORGECRADE_CODEX_BINARY, true)

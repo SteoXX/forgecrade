@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import {
   workRef,
   TextSelection,
@@ -125,6 +125,57 @@ function Composer({ run, scope, send, disabled }: Omit<WorkProps, 'live'>) {
     </section>
   )
 }
+function Suggest({ run, scope, send, disabled, live }: WorkProps) {
+  const [allowed, setAllowed] = useState(false)
+  const ask = (mode: 'local' | 't3') =>
+    void send({
+      ...scope(),
+      action: 'suggest',
+      run: run.id,
+      sha: run.sha,
+      mode,
+      files: [...workFiles],
+    })
+  return (
+    <section className="work" aria-label="Suggerimento dal testo">
+      <h3>Proposta dal testo</h3>
+      <p>
+        Il planner legge la richiesta in italiano e propone operazioni sugli spazi e sulle lettere.
+        Il criterio deve contenere un esempio come{' '}
+        <code className="verbatim">{'"  Luna  BLU " → "luna  blu"'}</code>. Il controllo
+        dell’esempio resta locale.
+      </p>
+      <p>
+        Solo base standard Testo senza remoti e con dati sintetici. Un solo tentativo in lettura per
+        richiesta, fino a tre minuti. I worker richiedono un’autorizzazione separata.
+      </p>
+      <label className="scope-check">
+        <input
+          type="checkbox"
+          checked={allowed}
+          disabled={disabled}
+          onChange={(event) => setAllowed(event.target.checked)}
+        />
+        Autorizzo la lettura di index.mjs e index.test.mjs alla base indicata
+      </label>
+      <Button disabled={disabled || !allowed} onClick={() => ask('local')}>
+        Suggerisci con peer locale
+      </Button>
+      {live && (
+        <details>
+          <summary>Planner reale · T3 / Codex</summary>
+          <p>
+            Un turno con gpt-6-luna sul profilo configurato. Il provider riceve la richiesta ammessa
+            e può leggere i due file sintetici. Nessun avvio automatico del piano.
+          </p>
+          <Button disabled={disabled || !allowed} onClick={() => ask('t3')}>
+            Chiedi la proposta a Codex
+          </Button>
+        </details>
+      )}
+    </section>
+  )
+}
 type WorkProps = {
   run: IntakeRun
   scope: () => { project: string; version: number; key: string }
@@ -137,22 +188,60 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
     plan = run.proposal,
     gate = flow?.gate
   const [now, setNow] = useState(Date.now)
+  const [accepted, setAccepted] = useState('')
+  const status = useRef<HTMLHeadingElement>(null)
+  const gateFocus = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return
+    return () => {
+      if (!element.contains(document.activeElement)) return
+      status.current?.focus({ preventScroll: true })
+      status.current?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+    }
+  }, [])
+  const planning = run.planning
+  const confirmation =
+    planning?.digest && run.selection
+      ? { attempt: planning.id, digest: planning.digest, selection: run.selection }
+      : undefined
+  const locked = disabled || !!(planning && accepted !== planning.digest)
   useEffect(() => {
     if (flow?.status !== 'gate') return
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [flow?.status])
+  if (run.previewBlocked) return <p role="alert">Base o ricevuta non confermata. Avvio sospeso.</p>
+  if (planning && !plan)
+    return (
+      <section className="work" aria-label="Stato del planner">
+        <h3>{planning.mode === 't3' ? 'T3 · Codex' : 'Peer locale'} · Tentativo 1 di 1</h3>
+        <p role="status">
+          {run.plannerPersisting
+            ? 'Esito conservato. Registrazione in attesa. Nessun nuovo invio.'
+            : run.status === 'planning'
+              ? 'Analisi in sola lettura. Nessun worker avviato.'
+              : run.pending +
+                ' Nessun nuovo invio per questa richiesta. Crea una nuova richiesta per precisare il testo.'}
+        </p>
+      </section>
+    )
   if (
     !plan &&
     run.profile === 'test' &&
     (run.status === 'ready' || (run.status === 'needs_input' && run.selection))
   )
-    return <Composer run={run} scope={scope} send={send} disabled={disabled} />
+    return (
+      <>
+        {!run.selection && (
+          <Suggest run={run} scope={scope} send={send} disabled={disabled} live={live} />
+        )}
+        <Composer run={run} scope={scope} send={send} disabled={disabled} />
+      </>
+    )
   if (!plan || (!flow && run.status !== 'ready')) return null
   const expired = gate && now >= gate.expiresAt
   return (
     <section className="work" aria-label="Piano di sviluppo">
-      <h3 aria-live="polite">
+      <h3 aria-live="polite" tabIndex={-1} ref={status}>
         {flow
           ? flow.status === 'gate' && expired
             ? 'Approvazione scaduta'
@@ -167,6 +256,17 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
           : 'Profilo Testo'}{' '}
         · {plan.parallel} worker max · {plan.seconds} s per controllo
       </p>
+      {confirmation && (
+        <>
+          <p>
+            Proposta dal testo · {planning?.mode === 't3' ? 'T3 · Codex' : 'Peer locale'} ·
+            Tentativo 1 di 1
+          </p>
+          <p>
+            Digest della proposta · <code>{confirmation.digest}</code>
+          </p>
+        </>
+      )}
       {plan.binding && (
         <p>
           Planner v{plan.binding.planner} · Validatore v{plan.binding.validator} · Esempio
@@ -175,6 +275,12 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             {JSON.stringify(plan.binding.selection.input)} →{' '}
             {JSON.stringify(plan.binding.selection.expected)}
           </code>
+        </p>
+      )}
+      {plan.nodes.some((n) => n.id === 'spaces') && (
+        <p>
+          Spazi · Elimina quelli esterni e riduce ogni sequenza interna di spazi bianchi a uno
+          spazio.
         </p>
       )}
       <ol>
@@ -198,12 +304,24 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             <code>node --test index.test.mjs</code>. La QA usa anche casi indipendenti. Il runner
             prepara il test con il nome index.test.mjs. La consegna richiede una decisione separata.
           </p>
+          {confirmation && (
+            <label className="scope-check">
+              <input
+                type="checkbox"
+                disabled={disabled}
+                checked={accepted === confirmation.digest}
+                onChange={(event) => setAccepted(event.target.checked ? confirmation.digest : '')}
+              />
+              Confermo operazioni, file, esempio e digest del piano
+            </label>
+          )}
           <Button
-            disabled={disabled}
+            disabled={locked}
             onClick={() =>
               void send({
                 ...scope(),
                 action: 'launch',
+                ...(confirmation && { confirmation }),
                 run: run.id,
                 sha: run.sha,
                 mode: 'local',
@@ -222,11 +340,12 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
                 gpt-6-luna. Nessun cambio di piano.
               </p>
               <Button
-                disabled={disabled}
+                disabled={locked}
                 onClick={() =>
                   void send({
                     ...scope(),
                     action: 'launch',
+                    ...(confirmation && { confirmation }),
                     run: run.id,
                     sha: run.sha,
                     mode: 't3',
@@ -305,7 +424,7 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
                     Scade alle {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}. Il branch e
                     il checkout resteranno invariati.
                   </p>
-                  <div className="actions">
+                  <div className="actions" ref={gateFocus}>
                     {(['approve', 'reject'] as const).map((choice) => (
                       <Button
                         key={choice}

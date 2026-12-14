@@ -225,13 +225,13 @@ def mount(*args):
 def file_grants(role):
     if role in ("minutes", "inspect"):
         return {name: role == "minutes" for name in ("format.mjs", "format.test.mjs")}
-    if role in ("module", "examples", "audit"):
+    if role in ("module", "examples", "audit", "suggest"):
         return {"index.mjs": role == "module", "index.test.mjs": role == "examples"}
     raise ValueError("invalid checkout role")
 
 
 def format_checkout(runtime, role):
-    if role not in ("minutes", "inspect", "module", "examples", "audit"):
+    if role not in ("minutes", "inspect", "module", "examples", "audit", "suggest"):
         raise ValueError("invalid format role")
     root = runtime / "worktrees" / "repo"
     checkouts = list(root.glob("factory-*"))
