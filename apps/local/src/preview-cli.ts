@@ -1,0 +1,195 @@
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
+import {
+  PreviewBriefV1,
+  PreviewDigest,
+  PreviewId,
+  PreviewKey,
+  PreviewManifestV1,
+  PreviewResponseV1,
+} from '@forgecrade/contracts'
+import { PreviewError, previewDigest } from '@forgecrade/domain'
+import { directory } from '@forgecrade/runtime'
+import { PreviewJournal } from '@forgecrade/store'
+import { planPreview, PreviewProjects } from './preview.js'
+
+export const previewCommands = [
+  'plan-preview-context',
+  'plan-preview',
+  'plan-preview-read',
+  'plan-preview-status',
+  'plan-preview-events',
+  'plan-preview-confirm',
+] as const
+type Command = (typeof previewCommands)[number]
+
+function jsonFile(path: string) {
+  const maxBytes = 262_144
+  const fd = openSync(
+    resolve(path),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  )
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > maxBytes) throw new PreviewError('invalid_input')
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let total = 0
+    while (total < buffer.length) {
+      const count = readSync(fd, buffer, total, buffer.length - total, null)
+      if (!count) break
+      total += count
+    }
+    const bytes = buffer.subarray(0, total)
+    const source = bytes.toString('utf8')
+    if (total > maxBytes || !Buffer.from(source).equals(bytes))
+      throw new PreviewError('invalid_input')
+    const value: unknown = JSON.parse(source)
+    // In valid JSON, a string immediately followed by a colon is an object key.
+    // Re-serialization emits one key per own property, exposing duplicate keys.
+    const keys = (json: string) =>
+      [...json.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)].filter((match) => match[1]).length
+    if (keys(source) !== keys(JSON.stringify(value))) throw new PreviewError('invalid_input')
+    return { value, digest: previewDigest(bytes) }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function input(briefPath: string, manifestPath: string) {
+  try {
+    const brief = jsonFile(briefPath)
+    const manifest = jsonFile(manifestPath)
+    return {
+      brief: PreviewBriefV1.parse(brief.value),
+      manifest: PreviewManifestV1.parse(manifest.value),
+      briefDigest: brief.digest,
+      suiteDigest: manifest.digest,
+    }
+  } catch {
+    throw new PreviewError('invalid_input')
+  }
+}
+
+function projects(root: string, application: string) {
+  try {
+    return new PreviewProjects(directory(resolve(root)), application)
+  } catch {
+    throw new PreviewError('repository_unavailable')
+  }
+}
+
+function journal(state: string, mode: 'create' | 'read' | 'confirm', projectRoot?: string) {
+  const path = resolve(state)
+  // The explicitly selected private state must be outside the authorized project area.
+  if (projectRoot && (path === projectRoot || path.startsWith(projectRoot + sep)))
+    throw new PreviewError('invalid_input')
+  try {
+    if (mode === 'create') {
+      // Check the parent before creating anything so symlink ancestors cannot redirect a write.
+      directory(resolve(path, '..'))
+      mkdirSync(path, { mode: 0o700, recursive: true })
+    }
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (!info) throw new PreviewError('unknown_preview')
+    directory(path)
+  } catch (error) {
+    if (error instanceof PreviewError) throw error
+    throw new PreviewError('invalid_input')
+  }
+  const file = join(path, 'preview.sqlite')
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const info = lstatSync(file + suffix, { throwIfNoEntry: false })
+    if (!info && !suffix && mode !== 'create') throw new PreviewError('unknown_preview')
+    if (info && (!info.isFile() || info.nlink !== 1)) throw new PreviewError('invalid_input')
+  }
+  return new PreviewJournal(file, mode)
+}
+
+function key(runId: string, revision: string) {
+  const parsed = PreviewKey.safeParse({ runId, revision: Number(revision) })
+  if (!parsed.success || String(parsed.data.revision) !== revision)
+    throw new PreviewError('invalid_input')
+  return parsed.data
+}
+
+export async function previewCli(command: Command, args: string[], application: string) {
+  const [a, b, c, d, e] = args
+  try {
+    if (command === 'plan-preview-context' && args.length === 3 && a && b && c) {
+      const parameters = input(b, c)
+      const { context, contextDigest } = await projects(a, application).context(
+        parameters,
+        AbortSignal.timeout(parameters.manifest.limits.planningMs),
+      )
+      console.log(JSON.stringify({ context, contextDigest }))
+      return
+    }
+    let response: PreviewResponseV1
+    if (command === 'plan-preview' && args.length === 5 && a && b && c && d && e) {
+      const parameters = input(c, d)
+      const local = projects(b, application)
+      const records = journal(a, 'create', local.root)
+      try {
+        response = await planPreview(records, local, parameters, () => {
+          try {
+            return jsonFile(e).value
+          } catch {
+            throw new PreviewError('invalid_reply')
+          }
+        })
+      } finally {
+        records.close()
+      }
+    } else if (
+      (command === 'plan-preview-read' ||
+        command === 'plan-preview-status' ||
+        command === 'plan-preview-events') &&
+      args.length === 3 &&
+      a &&
+      b &&
+      c
+    ) {
+      const records = journal(a, 'read')
+      try {
+        if (command === 'plan-preview-events') {
+          const after = Number(c)
+          if (
+            !Number.isSafeInteger(after) ||
+            after < 0 ||
+            String(after) !== c ||
+            !PreviewId.safeParse(b).success
+          )
+            throw new PreviewError('invalid_input')
+          response = records.events(b, after)
+        } else response = records.response(key(b, c), command === 'plan-preview-status')
+      } finally {
+        records.close()
+      }
+    } else if (command === 'plan-preview-confirm' && args.length === 5 && a && b && c && d && e) {
+      const target = key(c, d)
+      const digest = PreviewDigest.safeParse(e)
+      if (!digest.success) throw new PreviewError('invalid_input')
+      const local = projects(b, application)
+      const records = journal(a, 'confirm', local.root)
+      try {
+        const record = records.lookup(target)
+        if (!record) throw new PreviewError('unknown_preview')
+        if (record.outcome?.kind !== 'proposal') throw new PreviewError('revision_conflict')
+        if (record.outcome.planDigest !== digest.data) throw new PreviewError('digest_mismatch')
+        await local.current(record.intent, AbortSignal.timeout(5000))
+        response = records.confirm(target, digest.data)
+      } finally {
+        records.close()
+      }
+    } else throw new PreviewError('invalid_input')
+    print(response)
+  } catch (error) {
+    if (!(error instanceof PreviewError)) throw error
+    print({ kind: 'refusal', reason: error.reason, receipt: null })
+  }
+}
+
+function print(response: PreviewResponseV1) {
+  console.log(JSON.stringify(PreviewResponseV1.parse(response)))
+  if (response.kind === 'refusal') process.exitCode = response.reason === 'journal_busy' ? 75 : 2
+}

@@ -1,5 +1,6 @@
 import { initializePilot, pilotLocal, pilotReport, PilotProjects } from './pilot.js'
 import { Projects } from './projects.js'
+import { previewCli, previewCommands } from './preview-cli.js'
 import { closeSync, mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,6 +56,12 @@ async function main() {
     command === 'pilot-audit' ||
     ((command === 'snapshot' || command === 'restore') && process.argv[3] === 'pilot')
   const application = fileURLToPath(new URL('../../../', import.meta.url))
+  const preview = previewCommands.find((item) => item === command)
+  if (preview) {
+    process.umask(0o077)
+    await previewCli(preview, process.argv.slice(3), application)
+    return
+  }
   const pilotState = join(application, '.forgecrade', 'pilot')
   if (pilot) {
     process.umask(0o077)
