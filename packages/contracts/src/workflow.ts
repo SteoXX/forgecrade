@@ -1,6 +1,13 @@
 import { z } from './shared.js'
 import { PlanTurn } from './plan.js'
 
+export const workLimits = Object.freeze({
+  workers: 2,
+  repairs: 2,
+  attempts: 9,
+  plannerMs: 180000,
+  planMs: 720000,
+})
 const sha = PlanTurn.shape.inputSha
 const task = z.enum(['spaces', 'trim', 'upper', 'lower', 'examples', 'qa', 'review'])
 export type WorkTask = z.infer<typeof task>
@@ -33,7 +40,7 @@ const binding = z.strictObject({
 })
 export const WorkPlan = z.strictObject({
   binding: binding.optional(),
-  parallel: z.int().min(1).max(2),
+  parallel: z.int().min(1).max(workLimits.workers),
   seconds: z.int().min(1).max(15),
   nodes: z
     .array(
@@ -56,7 +63,10 @@ export const WorkMode = z.enum(['local', 't3'])
 const attempt = z.strictObject({
   id: z.uuid(),
   task,
-  number: z.int().min(1).max(3),
+  number: z
+    .int()
+    .min(1)
+    .max(1 + workLimits.repairs),
   input: sha,
   parents: z.array(sha).min(1).max(2),
 })
@@ -131,7 +141,7 @@ export const Workflow = z.strictObject({
         outcome: outcome.optional(),
       }),
     )
-    .max(9),
+    .max(workLimits.attempts),
   // Computed on read from the exact candidate, never accepted in a decision.
   pendingDelivery: z.literal(true).optional(),
   diff: z.string().max(65536).optional(),

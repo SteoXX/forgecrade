@@ -1,3 +1,4 @@
+import { privateBranch } from './pilot-base.js'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, lstatSync, readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs'
@@ -198,7 +199,15 @@ export class WorkGit {
   async init() {
     mkdirSync(this.root, { mode: 0o700 })
     mkdirSync(this.repo, { mode: 0o700 })
-    await git(this.repo, 'init', '--template=', '-q', '-b', 'main', '--object-format=sha1')
+    await git(
+      this.repo,
+      'init',
+      '--template=',
+      '-q',
+      '-b',
+      privateBranch(this.run.sha),
+      '--object-format=sha1',
+    )
     const base = this.run.sha
     // Rebuild only the authorized inputs. The scale fixture regenerates its frozen library.
     const input = await checkSource(this.source, this.run, this.catalog)
@@ -219,7 +228,7 @@ export class WorkGit {
     )
     if (commit.toString().split('\n')[1]?.startsWith('parent '))
       writeFileSync(join(this.repo, '.git/shallow'), base + '\n', { flag: 'wx' })
-    await git(this.repo, 'update-ref', 'refs/heads/main', base)
+    await git(this.repo, 'update-ref', 'refs/heads/' + privateBranch(base), base)
   }
   async combine(parents: string[]) {
     const [a, b] = parents
@@ -341,7 +350,10 @@ export class WorkGit {
   async observedCommit(path: string, a: WorkAttempt) {
     const role = a.task === 'examples' ? 'examples' : 'module'
     await this.verifyBranch(path, a, 'factory/' + a.id + '/' + role)
-    ensure((await git(this.repo, 'rev-parse', 'refs/heads/main')) === this.run.sha)
+    ensure(
+      (await git(this.repo, 'rev-parse', 'refs/heads/' + privateBranch(this.run.sha))) ===
+        this.run.sha,
+    )
     ensure((await git(this.source, 'for-each-ref', workRef(this.run.id))) === '')
     const ref = 'refs/forgecrade/attempts/' + a.id
     const row = await git(this.repo, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
@@ -390,7 +402,22 @@ export class WorkGit {
   }
   async publish(flow: Workflow, confirmIdentity: () => void) {
     const gate = flow.gate
-    if (!gate || flow.status !== 'approved') throw new Error('Missing approval')
+    if (!gate || flow !== this.run.workflow || flow.status !== 'approved')
+      throw new Error('Missing approval')
+    const qa = flow.attempts.at(-2),
+      review = flow.attempts.at(-1)
+    ensure(
+      qa?.task === 'qa' &&
+        qa.input === gate.candidate &&
+        qa.outcome?.commit === gate.candidate &&
+        qa.outcome.verdict === 'passed' &&
+        qa.outcome.exit === 0 &&
+        review?.task === 'review' &&
+        review.id !== qa.id &&
+        review.input === gate.candidate &&
+        review.outcome?.commit === gate.candidate &&
+        review.outcome.verdict === 'approved',
+    )
     const ref = workRef(this.run.id)
     const candidate = gate.candidate
     const paths = flow.attempts.flatMap((a) => [

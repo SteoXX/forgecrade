@@ -202,11 +202,13 @@ export const BackupSummary = z.strictObject({
 import { BrowserPlan } from './plan.js'
 import { BrowserTask } from './slice.js'
 import { FormatView } from './format.js'
+export const pilotRequests = 8
 export const Dashboard = z.strictObject({
   schema: z.literal(1),
   planner: z.literal('t3').optional(),
   minutes: FormatView.optional(),
   projectsEnabled: z.literal(true).optional(),
+  pilot: z.literal(true).optional(),
   task: BrowserTask,
   plan: BrowserPlan.nullable(),
 })

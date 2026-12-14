@@ -189,10 +189,15 @@ function managedTree(root, tree) {
 
 export function checkManaged(app, live = false, purpose = 'launch') {
   const state = join(app, '.forgecrade')
-  const area = live ? join(state, 't3-plan') : state
+  const area = live === 'pilot' ? join(state, 'pilot') : live ? join(state, 't3-plan') : state
   canonical(state, true)
   const existing = canonical(area, true)
   canonical(join(area, 'projects'), true)
+  canonical(join(area, 'service-owner'), true)
+  if (live === 'pilot') {
+    canonical(join(area, 'pilot.id'), true, true)
+    managedTree(join(area, 'projects', 'Pilot'), 'pilot')
+  }
   for (const name of [
     'peer',
     'toy',
@@ -201,7 +206,7 @@ export function checkManaged(app, live = false, purpose = 'launch') {
     'workflows',
     'snapshots',
     'restored',
-    ...(live ? ['minutes', 't3-home', 't3-runtime', 'codex-data', 'intervals'] : []),
+    ...(live === true ? ['minutes', 't3-home', 't3-runtime', 'codex-data', 'intervals'] : []),
   ])
     managedTree(join(area, name), name)
   for (const name of [
@@ -211,7 +216,7 @@ export function checkManaged(app, live = false, purpose = 'launch') {
     'toy/state/worktrees/repo',
     'invoice/repo',
     'invoice/t3-receipts',
-    ...(live ? ['minutes/repo', 'minutes/t3-receipts', 't3-runtime/worktrees'] : []),
+    ...(live === true ? ['minutes/repo', 'minutes/t3-receipts', 't3-runtime/worktrees'] : []),
   ])
     canonical(join(area, name), true)
   for (const suffix of ['', '-wal', '-shm', '-journal'])
@@ -242,7 +247,7 @@ export function inspectEngine(live = false, purpose = 'launch') {
   })
   try {
     const state = join(app, '.forgecrade')
-    const area = live ? join(state, 't3-plan') : state
+    const area = live === 'pilot' ? join(state, 'pilot') : live ? join(state, 't3-plan') : state
     const projects = process.env.FORGECRADE_PROJECT_ROOT
     const scratch = tmpdir()
     canonical(app)
@@ -265,7 +270,7 @@ export function inspectEngine(live = false, purpose = 'launch') {
   } catch {
     throw storageError()
   }
-  if (live && (process.arch !== 'x64' || /microsoft|wsl/i.test(release())))
+  if (live === true && (process.arch !== 'x64' || /microsoft|wsl/i.test(release())))
     throw new EngineError(
       'T3 resta limitato a Linux x64 qualificato. Avvia il profilo locale sintetico.',
     )

@@ -5,10 +5,13 @@ import { once } from 'node:events'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { browserPath } from '../../../../scripts/engine.mjs'
+import { browserPath, probeLoopback } from '../../../../scripts/engine.mjs'
 import { chromium, expect } from '@playwright/test'
+import { pilotBase, pilotBranch } from '../pilot-base.js'
+import { checkPilotHistory } from './pilot-history.js'
 import { cases, criterion, score, seedText, type ReleaseCase } from './release-fixture.js'
 
+const pilot = process.argv[2] === '--pilot'
 const origin = 'http://127.0.0.1:4317'
 let phase = 'setup'
 async function qualify(example: ReleaseCase, repair: boolean) {
@@ -16,9 +19,10 @@ async function qualify(example: ReleaseCase, repair: boolean) {
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-release-'))
   const build = join(root, 'build')
   const home = join(root, 'profile')
-  const projects = join(root, 'projects')
-  const repo = join(projects, example.name)
-  const state = join(build, '.forgecrade')
+  const state = join(build, '.forgecrade', pilot ? 'pilot' : '.')
+  const projects = join(pilot ? state : root, 'projects')
+  const name = pilot ? 'Pilot' : example.name
+  const repo = join(projects, name)
   const env = {
     PATH: '/usr/bin:/bin',
     HOME: home,
@@ -26,10 +30,18 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_TERMINAL_PROMPT: '0',
-    FORGECRADE_PROJECT_ROOT: projects,
+    ...(!pilot && { FORGECRADE_PROJECT_ROOT: projects }),
     RELEASE_TEST_DISAGREEMENT: repair ? '1' : '0',
   }
   const cli = 'apps/local/dist/cli.js'
+  const command = (...args: string[]) =>
+    execFileSync(process.execPath, [cli, ...args], {
+      cwd: build,
+      env,
+      encoding: 'utf8',
+      timeout: 30000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
   let child: ChildProcess | undefined
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
   async function stop() {
@@ -44,11 +56,13 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       clearTimeout(timer)
     }
   }
-  async function start() {
+  async function start(drain = false) {
     phase = 'loopback'
     const service = spawn(
       process.execPath,
-      ['--import', './apps/local/dist/tests/release-peer.js', 'scripts/desktop.mjs'],
+      pilot
+        ? [...(drain ? ['--import', './apps/local/dist/tests/pilot-drain.js'] : []), cli, 'pilot']
+        : ['--import', './apps/local/dist/tests/release-peer.js', 'scripts/desktop.mjs'],
       {
         cwd: build,
         env,
@@ -80,7 +94,7 @@ async function qualify(example: ReleaseCase, repair: boolean) {
   try {
     phase = 'copy'
     mkdirSync(home)
-    mkdirSync(projects)
+    if (!pilot) mkdirSync(projects)
     for (const entry of [
       'dist',
       'apps/local/dist',
@@ -92,12 +106,17 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       cpSync(resolve(entry), join(build, entry), { recursive: true })
     }
     symlinkSync(resolve('apps/local/node_modules'), join(build, 'apps/local/node_modules'), 'dir')
-    const { base, git, snapshot } = seedText(repo)
+    if (pilot) {
+      phase = 'pilot initialization'
+      assert.equal(JSON.parse(command('pilot-init')).base, pilotBase)
+      assert.throws(() => command('pilot-init'))
+    }
+    const { base, git, snapshot } = seedText(repo, pilot)
     writeFileSync(join(repo, 'index.mjs'), '// draft\n')
     writeFileSync(join(repo, 'notes.txt'), 'notes\n', { flag: 'wx' })
     const before = snapshot()
     phase = 'migration'
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; !pilot && i < 2; i++) {
       const output = execFileSync(process.execPath, [cli, 'migrate'], {
         cwd: build,
         env,
@@ -128,19 +147,27 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       if (req.method() === 'POST') {
         const data: unknown = req.postDataJSON()
         writes.push(
-          data && typeof data === 'object' && 'action' in data ? String(data.action) : 'register',
+          req.url().endsWith('/history/restore')
+            ? 'restore'
+            : data && typeof data === 'object' && 'action' in data
+              ? String(data.action)
+              : 'register',
         )
       }
     })
     await page.goto(origin)
     await page.getByRole('link', { name: 'Beta locale' }).click()
-    await page.getByRole('button', { name: 'Progetti Git' }).press('Enter')
+    if (!pilot) await page.getByRole('button', { name: 'Progetti Git' }).press('Enter')
     const panel = page.getByRole('region', { name: 'Progetti Git' })
     const button = (name: string) => panel.getByRole('button', { name, exact: true })
     const work = panel.getByRole('region', { name: 'Piano di sviluppo' })
     phase = 'registration'
     await expect(panel).toContainText('Nessun repository registrato.')
-    await panel.getByLabel('Cartella Git').fill(example.name)
+    if (pilot) {
+      await expect(panel).toContainText('Pilot offline')
+      await expect(panel.getByLabel('Cartella Git')).toHaveValue(name)
+      await expect(page.getByRole('button', { name: 'Fixture', exact: true })).toHaveCount(0)
+    } else await panel.getByLabel('Cartella Git').fill(name)
     await button('Registra progetto').press('Enter')
     await panel.getByLabel('Profilo di verifica').selectOption('test')
     await button('Salva profilo').press('Enter')
@@ -179,7 +206,9 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     const ids = await attemptIds()
     assert.equal(new Set(ids).size, count)
     for (const id of ids) assert.match(id, /^[a-f0-9-]{36}$/)
-    const verifyDispatches = () => assert.deepEqual([...dispatches].sort(), [...ids].sort())
+    const verifyDispatches = () => {
+      if (!pilot) assert.deepEqual([...dispatches].sort(), [...ids].sort())
+    }
     verifyDispatches()
     if (repair) await expect(work).toContainText('Criteri superati · errore nel test generato')
     await expect(work).toContainText('QA · Tentativo ' + (repair ? 2 : 1) + ' · Test superati')
@@ -197,7 +226,26 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     assert.ok(run)
     const privateRepo = join(state, 'workflows', run, 'repo')
     const inspect = (...args: string[]) => git('-C', privateRepo, ...args)
-    assert.equal(inspect('rev-parse', 'main').trim(), base)
+    assert.equal(inspect('rev-parse', pilot ? pilotBranch : 'main').trim(), base)
+    if (pilot) {
+      assert.equal(
+        inspect('for-each-ref', '--format=%(refname)', 'refs/heads').trim(),
+        'refs/heads/' + pilotBranch,
+      )
+      assert.equal(
+        git('for-each-ref', '--format=%(refname)', 'refs/heads').trim(),
+        'refs/heads/' + pilotBranch,
+      )
+      await expect(panel).toContainText('1 / 8 richieste')
+      await expect(panel).toContainText('pilot-base')
+      await page.setViewportSize({ width: 360, height: 740 })
+      await expect(button('Diff del candidato')).toBeVisible()
+      assert.equal(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        true,
+      )
+      await page.setViewportSize({ width: 1440, height: 940 })
+    }
     const trees = inspect('worktree', 'list', '--porcelain')
     assert.equal(trees.split('\n').filter((line) => line.startsWith('worktree ')).length, count + 1)
     assert.equal(inspect('diff', '--name-only', base, sha), 'index.mjs\nindex.test.mjs\n')
@@ -254,12 +302,91 @@ async function qualify(example: ReleaseCase, repair: boolean) {
     await page.goto('about:blank')
     await stop()
     verifyDispatches()
+    phase = 'pilot archive'
+    const history = pilot ? checkPilotHistory(state, run, sha, ref, command, git) : undefined
+    let shutdown: { secondInstance: 'blocked'; results: number } | undefined
+    if (pilot) {
+      phase = 'pilot shutdown'
+      await start(true)
+      const owner = child
+      assert.ok(owner)
+      await page.goto(origin + '/beta#projects')
+      await panel.getByLabel('Storico richieste').selectOption({ value: '' })
+      await panel.getByLabel('Richiesta originale').fill('Verifica la base di prova.')
+      await panel
+        .getByLabel('Criteri di accettazione')
+        .fill('Il controllo locale termina con successo.')
+      await button('Avvia richiesta').press('Enter')
+      await button('Autorizza ed esegui test').press('Enter')
+      await expect.poll(() => dispatches).toEqual(['check-completed'])
+      await page.goto('about:blank')
+      const exited = once(owner, 'exit', { signal: AbortSignal.timeout(30000) })
+      owner.kill('SIGTERM')
+      // The port really is available. The process must still own recovery.
+      await expect.poll(() => probeLoopback().catch(() => false)).toBe(true)
+      phase = 'pilot concurrent audit'
+      const during = command('pilot-audit')
+      const pending = JSON.parse(during).runs.find(
+        (r: { status: string }) => r.status === 'checking',
+      )
+      assert.ok(pending && !pending.standalone)
+      phase = 'pilot second instance'
+      assert.throws(
+        () => command('pilot'),
+        (error: unknown) =>
+          error instanceof Error &&
+          'status' in error &&
+          error.status === 1 &&
+          'stderr' in error &&
+          String(error.stderr).includes('Local service ownership unavailable'),
+      )
+      assert.equal(command('pilot-audit'), during)
+      owner.send('persist')
+      assert.equal((await exited)[0], 0)
+      phase = 'pilot restart'
+      const persisted = command('pilot-audit')
+      const complete = JSON.parse(persisted).runs.find(
+        (r: { run: string }) => r.run === pending.run,
+      )
+      assert.equal(complete.status, 'passed')
+      assert.equal(complete.standalone.exit, 0)
+      const events: string[] = complete.audit.map((entry: { event: string }) => entry.event)
+      assert.deepEqual(events, ['start', 'authorize', 'result'])
+      shutdown = {
+        secondInstance: 'blocked',
+        results: events.filter((event) => event === 'result').length,
+      }
+      await start()
+      await page.goto(origin + '/beta#projects')
+      await expect(panel).toContainText('2 / 8 richieste')
+      phase = 'pilot dashboard restore'
+      assert.ok(history)
+      await panel.getByText('Ripristina una copia storica').press('Enter')
+      await expect(
+        panel.getByText('node apps/local/dist/cli.js snapshot pilot', { exact: true }),
+      ).toBeVisible()
+      await panel.getByLabel('Impronta SHA-256 del backup').fill(history.digest)
+      await button('Ripristina separatamente').press('Enter')
+      await expect(panel).toContainText('Copia storica verificata')
+      await expect(panel).toContainText('Da verificare manualmente 0')
+      await expect(panel).toContainText('2 / 8 richieste')
+      await page.goto('about:blank')
+      await stop()
+      assert.equal(command('pilot-audit'), persisted)
+      assert.deepEqual(dispatches, ['check-completed'])
+      assert.deepEqual(writes.slice(6), ['start', 'authorize', 'restore'])
+      assert.deepEqual(errors, [])
+    }
+    assert.equal(snapshot(), before)
+    assert.equal(refs(), sha + ' ' + ref)
     return {
-      name: example.name,
+      name,
       base,
       sha,
       gateMs: elapsed,
-      dispatches: dispatches.length,
+      ...(pilot
+        ? { history, shutdown, dashboardRestore: true }
+        : { dispatches: dispatches.length }),
       ...result,
     }
   } finally {
@@ -278,7 +405,7 @@ async function qualify(example: ReleaseCase, repair: boolean) {
 async function main() {
   process.umask(0o077)
   const repair = process.argv[2] === '--repair'
-  for (const sample of repair ? [cases[1]] : cases) {
+  for (const sample of pilot ? [cases[2]] : repair ? [cases[1]] : cases) {
     const row = await qualify(sample, repair)
     console.log(JSON.stringify({ profile: 'peer', ...row }))
   }

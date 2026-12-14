@@ -33,6 +33,7 @@ export const profileCommands = {
   build: 'node build.mjs',
 } as const
 const priority = z.enum(['low', 'normal', 'high'])
+export const standaloneChecks = 2
 const budget = z.union([z.literal(5), z.literal(10), z.literal(15)])
 const note = z.string().max(2000)
 const text = z.string().max(4000).regex(/\S/u)

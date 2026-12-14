@@ -343,7 +343,7 @@ export default function Beta() {
   const { data, now, state, refresh, decide, runPlanCommand, notice, minutesCommand } =
     useDashboard()
   const [requested, showProjects] = useState(location.hash === '#projects')
-  const projects = !!data?.projectsEnabled && requested
+  const projects = !!data?.projectsEnabled && (requested || !!data.pilot)
   function navigate(next: boolean) {
     showProjects(next)
     history.replaceState(null, '', next ? '#projects' : location.pathname)
@@ -353,9 +353,11 @@ export default function Beta() {
   const wrapped = useSyncExternalStore(watchHeader, () => wrappedHeader.matches)
   const tools = (
     <div key="brand-tools" className="actions brand-tools">
-      <a href="/app">
-        Demo <ArrowUpRight />
-      </a>
+      {!data?.pilot && (
+        <a href="/app">
+          Demo <ArrowUpRight />
+        </a>
+      )}
       <ThemeSwitch />
     </div>
   )
@@ -393,7 +395,7 @@ export default function Beta() {
         <div className="beta-frame between">
           <Brand />
           {wrapped && tools}
-          {data?.projectsEnabled && (
+          {data?.projectsEnabled && !data.pilot && (
             <nav aria-label="Dashboard locale" className="board-nav">
               <button type="button" aria-pressed={projects} onClick={() => navigate(true)}>
                 <FolderGit2 />
@@ -436,7 +438,7 @@ export default function Beta() {
               </p>
             }
           >
-            <Projects online={state === 'online'} />
+            <Projects online={state === 'online'} pilot={!!data?.pilot} />
           </Suspense>
         ) : (
           <>

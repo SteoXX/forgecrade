@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { RestoreReport, SnapshotRequest } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
-export function RestoreHistory({ disabled }: { disabled: boolean }) {
+export function RestoreHistory({ disabled, pilot }: { disabled: boolean; pilot: boolean }) {
   const [pending, setPending] = useState(false)
   const [result, setResult] = useState<RestoreReport>()
   const [error, setError] = useState('')
@@ -39,9 +39,16 @@ export function RestoreHistory({ disabled }: { disabled: boolean }) {
     <details>
       <summary>Ripristina una copia storica</summary>
       <p>
-        Usa l’impronta ottenuta a servizio fermo con <code>pnpm snapshot local</code> o{' '}
-        <code>pnpm snapshot t3</code>. Il ripristino crea una cartella separata. Progetti attivi,
-        sessioni e approvazioni restano invariati.
+        Usa l’impronta ottenuta a servizio fermo con{' '}
+        {pilot ? (
+          <code>node apps/local/dist/cli.js snapshot pilot</code>
+        ) : (
+          <>
+            <code>pnpm snapshot local</code> o <code>pnpm snapshot t3</code>
+          </>
+        )}
+        . Il ripristino crea una cartella separata. Progetti attivi, sessioni e approvazioni restano
+        invariati.
       </p>
       <form onSubmit={submit}>
         <label>

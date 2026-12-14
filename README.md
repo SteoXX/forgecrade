@@ -4,6 +4,8 @@ Il [candidato locale 1.0.0-rc.1](docs/M11.md) include una procedura Linux da cop
 
 La [guida desktop M12](docs/M12.md) descrive il launcher Linux e i collaudi ancora necessari per Windows 11 con WSL2 e macOS su Apple Silicon con guest Linux.
 
+Il [pilot offline M15](docs/M15.md) offre un percorso isolato su Linux x64 con progetto sintetico preconfigurato, limiti persistenti, audit e ripristino storico.
+
 ## Avvio locale
 
 Su Linux usa Node.js 22.22.1, pnpm 11.25.0, Git con `merge-tree --write-tree` e `flock`. Esegui i comandi dalla radice del progetto. Al primo avvio, o dopo una modifica alle dipendenze, installa dal lockfile e verifica la migrazione SQLite.

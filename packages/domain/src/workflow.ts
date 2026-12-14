@@ -1,5 +1,6 @@
 import {
   approvalLifetimeMs,
+  workLimits,
   labelFiles,
   workFiles,
   WorkPlan,
@@ -138,7 +139,7 @@ export function proposeWork(
   )
   const proposal = WorkPlan.parse({
     binding: { ...revision, project, run: run.id, sha: run.sha, selection, source },
-    parallel: run.priority === 'low' ? 1 : 2,
+    parallel: run.priority === 'low' ? 1 : workLimits.workers,
     seconds: run.seconds,
     nodes,
   })
@@ -153,7 +154,7 @@ export function validateWork(run: IntakeRun, input: unknown, project: string) {
     run.profile === 'test' &&
       !run.pending &&
       plan.seconds === run.seconds &&
-      plan.parallel === (run.priority === 'low' ? 1 : 2),
+      plan.parallel === (run.priority === 'low' ? 1 : workLimits.workers),
   )
   if (binding) {
     check(
@@ -220,7 +221,7 @@ export function readyTasks(run: IntakeRun) {
   const finding = qa?.outcome?.verdict
   if (qa && (finding === 'logic' || finding === 'test_fault')) {
     // QA rounds count the shared allowance. Each writer keeps its own sequence.
-    if (qa.number >= 3) return []
+    if (qa.number >= 1 + workLimits.repairs) return []
     const target =
       finding === 'test_fault' ? 'examples' : plan.nodes.find((n) => n.id === 'qa')?.needs[0]
     check(target)
@@ -331,7 +332,8 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
     a.outcome = result
     if (
       result.verdict === 'rejected' ||
-      ((result.verdict === 'logic' || result.verdict === 'test_fault') && a.number === 3)
+      ((result.verdict === 'logic' || result.verdict === 'test_fault') &&
+        a.number === 1 + workLimits.repairs)
     ) {
       flow.status = 'paused'
       flow.reason = result.verdict === 'rejected' ? 'rejected' : 'exhausted'
