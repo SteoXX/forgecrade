@@ -97,6 +97,8 @@ def check_branch(branch, cwd):
     ).strip()
     if not re.fullmatch(r"[a-f0-9]{40}", head) or head != intent.get("sha"):
         raise ValueError("unexpected worktree HEAD")
+    if branch.endswith("/solo") and head != "067043b33c85fa9af8893f79bed14a6899802221":
+        raise ValueError("unexpected benchmark base")
     marker = directory / (key[:36] + ".cancel")
     if marker.exists():
         raise ValueError("cancelled run")
@@ -197,7 +199,7 @@ if sys.argv[2]:
     for name in names:
         path = os.path.join(checkout, name)
         assert os.access(path, os.R_OK)
-        writable = role == "minutes" or (role == "module" and name == "index.mjs") or (
+        writable = role in ("minutes", "solo") or (role == "module" and name == "index.mjs") or (
             role == "examples" and name == "index.test.mjs")
         assert os.access(path, os.W_OK) == writable
 try:
@@ -225,13 +227,15 @@ def mount(*args):
 def file_grants(role):
     if role in ("minutes", "inspect"):
         return {name: role == "minutes" for name in ("format.mjs", "format.test.mjs")}
+    if role == "solo":
+        return {"index.mjs": True, "index.test.mjs": True}
     if role in ("module", "examples", "audit", "suggest"):
         return {"index.mjs": role == "module", "index.test.mjs": role == "examples"}
     raise ValueError("invalid checkout role")
 
 
 def format_checkout(runtime, role):
-    if role not in ("minutes", "inspect", "module", "examples", "audit", "suggest"):
+    if role not in ("minutes", "inspect", "module", "examples", "audit", "suggest", "solo"):
         raise ValueError("invalid format role")
     root = runtime / "worktrees" / "repo"
     checkouts = list(root.glob("factory-*"))
@@ -461,7 +465,7 @@ def isolated_codex():
                     continue
                 cwd = pending_threads.pop(message.get("id"), None)
                 if cwd and "result" in message:
-                    threads[thread_result(message, role in ("minutes", "module", "examples"))] = cwd
+                    threads[thread_result(message, role in ("minutes", "module", "examples", "solo"))] = cwd
                 if method in ("turn/started", "turn/completed"):
                     thread, turn, status = turn_event(message)
                     if thread not in active:

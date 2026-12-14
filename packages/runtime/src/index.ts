@@ -12,6 +12,7 @@ export {
 } from './fixture-lock.js'
 export { ProviderStop, stopReason, checkProvider } from './provider-stop.js'
 export {
+  catalogBase,
   observeWorkerTurn,
   T3Turns,
   durable,

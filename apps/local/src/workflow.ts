@@ -26,7 +26,7 @@ import {
   type LocalProjects,
 } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
-import { WorkGit, checkSource, inspectSource } from './work-git.js'
+import { WorkGit, checkSource, inspectSource, type CatalogBench } from './work-git.js'
 import { performWork, verifyReceipts, InconclusiveQA } from './work-provider.js'
 
 type Step = WorkStep['step']
@@ -41,6 +41,7 @@ export class Workflows {
     readonly live: boolean,
     private peer: PeerSuggestion = peerSuggestion,
     private readonly perform: typeof performWork = performWork,
+    private readonly catalog?: CatalogBench,
   ) {
     this.receipts = new PlannerReceipts(journal, local.scope, lifetime)
     this.root = join(dirname(journal.databasePath), 'workflows')
@@ -52,7 +53,7 @@ export class Workflows {
     const run = state.runs.find((r) => r.id === id)
     if (!run) throw new Error('Missing intake')
     const identify = () => this.local.identify(entry.name, entry.identity)
-    const git = new WorkGit(join(this.root, id), identify().repo, run)
+    const git = new WorkGit(join(this.root, id), identify().repo, run, this.catalog)
     return { git, run, identify }
   }
   private step(project: string, run: string, step: Step) {
@@ -60,7 +61,7 @@ export class Workflows {
   }
   private async verify(git: WorkGit, run: IntakeRun) {
     if (!run.workflow) throw new Error('Unknown work')
-    await checkSource(git.source, run)
+    await checkSource(git.source, run, git.catalog)
     await git.validate(run.workflow)
     await verifySuggestion(git, run)
     await verifyReceipts(git, run)
@@ -118,7 +119,9 @@ export class Workflows {
     )
     const source = selectionIssue(cmd.selection)
       ? undefined
-      : await inspectSource(git.source, run, cmd.selection.files).catch(() => undefined)
+      : await inspectSource(git.source, run, cmd.selection.files, git.catalog).catch(
+          () => undefined,
+        )
     identify()
     return proposeWork(cmd.project, run, cmd.selection, source?.kind)
   }
@@ -136,7 +139,7 @@ export class Workflows {
       verifyConfirmation(run, cmd)
       ensure(sameWork(validateWork(run, cmd.plan, cmd.project), run.proposal))
       await verifySuggestion(git, run)
-      await checkSource(git.source, run)
+      await checkSource(git.source, run, git.catalog)
     } else if (cmd.choice === 'approve') {
       ensure(
         !this.active && run.workflow?.status === 'gate' && sameWork(cmd.gate, run.workflow.gate),
@@ -262,7 +265,7 @@ export class Workflows {
   async preview(project: string, run: IntakeRun) {
     try {
       const { git, identify } = this.context(project, run.id)
-      await checkSource(git.source, run)
+      await checkSource(git.source, run, git.catalog)
       await verifySuggestion(git, run)
       identify()
       return true

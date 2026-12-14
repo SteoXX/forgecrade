@@ -15,7 +15,7 @@ import {
 } from '@forgecrade/contracts'
 import { correctedSuite } from './test-finding.js'
 import { selectedFiles } from '@forgecrade/domain'
-import { directory, env, gitOptions, ensure, regular } from '@forgecrade/runtime'
+import { catalogBase, directory, env, gitOptions, ensure, regular } from '@forgecrade/runtime'
 
 const options = [
   ...gitOptions,
@@ -63,11 +63,19 @@ async function object(repo: string, type: 'blob' | 'tree' | 'commit', id: string
   )
   return bytes
 }
-async function files(repo: string, commit: string, names: Names) {
+// Only the isolated scale harness supplies this capability. No API field,
+// repository metadata or environment variable enables it in the local service.
+export { catalogBase }
+export const catalogTree = '7b4181775e58ef4120d5d5c559b0839ec68ccc5d'
+export type CatalogBench = { source: string; generate: (repo: string) => void }
+
+async function files(repo: string, commit: string, names: Names, catalog?: CatalogBench) {
   const header = (await object(repo, 'commit', commit)).toString().split('\n')
   const tree = sha.parse(header[0]?.slice(5))
   await object(repo, 'tree', tree)
   const entries = (await git(repo, 'ls-tree', tree)).split('\n')
+  if (catalog)
+    ensure(names === workFiles && entries.pop() === '040000 tree ' + catalogTree + '\tlibrary')
   ensure(entries.length === names.length)
   const content: string[] = []
   for (const [index, name] of names.entries()) {
@@ -96,6 +104,7 @@ export async function inspectSource(
   repo: string,
   run: IntakeRun,
   requested: TextSelection['files'],
+  catalog?: CatalogBench,
 ) {
   const names = selectedFiles(requested)
   if (!names) throw new Error('Unsupported file pair')
@@ -103,7 +112,8 @@ export async function inspectSource(
     (await git(repo, 'remote')) === '' &&
       (await git(repo, 'rev-parse', '--verify', 'refs/heads/' + run.branch)) === run.sha,
   )
-  const input = await files(repo, run.sha, names)
+  if (catalog) ensure(catalog.source === repo && run.sha === catalogBase)
+  const input = await files(repo, run.sha, names, catalog)
   const [module, suite] = input
   if (!module || !suite) throw new Error('Missing input')
   // Only a named identity function and an inert test placeholder are admitted.
@@ -115,8 +125,8 @@ export async function inspectSource(
   const standard = names === workFiles && input.every((v, i) => v === workSeed[i])
   return { input, kind: standard ? ('standard' as const) : ('local' as const) }
 }
-export async function checkSource(repo: string, run: IntakeRun) {
-  const source = await inspectSource(repo, run, [...namesFor(run)])
+export async function checkSource(repo: string, run: IntakeRun, catalog?: CatalogBench) {
+  const source = await inspectSource(repo, run, [...namesFor(run)], catalog)
   ensure(source.kind === (run.proposal?.binding?.source ?? 'standard'))
   return source.input
 }
@@ -133,6 +143,7 @@ export class WorkGit {
     readonly root: string,
     readonly source: string,
     readonly run: IntakeRun,
+    readonly catalog?: CatalogBench,
   ) {
     this.repo = join(root, 'repo')
     this.names = namesFor(run)
@@ -142,11 +153,15 @@ export class WorkGit {
     mkdirSync(this.repo, { mode: 0o700 })
     await git(this.repo, 'init', '--template=', '-q', '-b', 'main', '--object-format=sha1')
     const base = this.run.sha
-    // Only the pinned commit and its two known files enter the private object store.
-    const input = await checkSource(this.source, this.run)
+    // Rebuild only the authorized inputs. The scale fixture regenerates its frozen library.
+    const input = await checkSource(this.source, this.run, this.catalog)
     for (const [index, name] of this.names.entries())
       writeFileSync(join(this.repo, name), input[index] ?? '', { flag: 'wx' })
     await git(this.repo, 'add', '--', ...this.names)
+    if (this.catalog) {
+      this.catalog.generate(this.repo)
+      await git(this.repo, 'add', '--', 'library')
+    }
     const tree = await git(this.repo, 'write-tree')
     const commit = await object(this.source, 'commit', base)
     ensure(commit.toString().startsWith('tree ' + tree + '\n'))
@@ -163,7 +178,7 @@ export class WorkGit {
     const [a, b] = parents
     if (!a) throw new Error('Empty input')
     if (!b) return a
-    await Promise.all(parents.map((parent) => files(this.repo, parent, this.names)))
+    await Promise.all(parents.map((parent) => files(this.repo, parent, this.names, this.catalog)))
     const tree = sha.parse(await git(this.repo, 'merge-tree', '--write-tree', a, b))
     return sha.parse(
       await git(this.repo, 'commit-tree', tree, '-p', a, '-p', b, '-m', 'Join verified tasks'),
@@ -190,8 +205,25 @@ export class WorkGit {
         join(this.repo, '.git'),
     )
     ensure((await git(path, 'rev-parse', 'HEAD')) === a.input)
-    ensure(readdirSync(path).sort().join(',') === '.git,' + this.names.join(','))
-    const content = await files(this.repo, commit ?? a.input, this.names)
+    ensure(
+      readdirSync(path).sort().join(',') ===
+        '.git,' + this.names.join(',') + (this.catalog ? ',library' : ''),
+    )
+    if (this.catalog) {
+      directory(join(path, 'library'))
+      ensure(
+        (await git(
+          path,
+          'status',
+          '--porcelain',
+          '--ignored',
+          '--untracked-files=all',
+          '--',
+          'library',
+        )) === '',
+      )
+    }
+    const content = await files(this.repo, commit ?? a.input, this.names, this.catalog)
     for (const [i, name] of this.names.entries()) {
       const file = join(path, name)
       const s = lstatSync(file)
@@ -320,7 +352,7 @@ export class WorkGit {
     ])
     const snapshot = stamp(paths)
     await this.validate(flow)
-    await checkSource(this.source, this.run)
+    await checkSource(this.source, this.run, this.catalog)
     ensure(Date.now() < gate.expiresAt && (await git(this.source, 'for-each-ref', ref)) === '')
     const pack = await execute(
       this.repo,
@@ -329,7 +361,7 @@ export class WorkGit {
     )
     confirmIdentity()
     await execute(this.source, ['unpack-objects', '-q'], pack)
-    await files(this.source, candidate, this.names)
+    await files(this.source, candidate, this.names, this.catalog)
     confirmIdentity()
     await execute(
       this.source,
@@ -371,7 +403,7 @@ export class WorkGit {
       )
     }
     await stable()
-    await files(this.source, candidate, this.names)
+    await files(this.source, candidate, this.names, this.catalog)
     await stable()
   }
 }

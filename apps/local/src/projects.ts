@@ -36,8 +36,9 @@ export class Projects {
     private readonly signal: AbortSignal,
     live = false,
     peer?: PeerSuggestion,
+    workflows?: Workflows,
   ) {
-    this.workflows = new Workflows(journal, git, signal, live, peer)
+    this.workflows = workflows ?? new Workflows(journal, git, signal, live, peer)
   }
   private deadline() {
     return AbortSignal.any([this.signal, AbortSignal.timeout(4000)])

@@ -67,12 +67,13 @@ const detail = z.object({
   ),
   error: z.unknown(),
 })
+export const catalogBase = '067043b33c85fa9af8893f79bed14a6899802221'
 export const intent = z.strictObject({
   version: z.literal(1),
   key: z
     .string()
     .regex(
-      /^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect|module|examples|audit|suggest)$/,
+      /^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect|module|examples|audit|suggest|solo)$/,
     ),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
@@ -214,7 +215,11 @@ async function readTurn(
       if (binding.key.endsWith('-inspect') || binding.key.endsWith('-audit'))
         parseMinutesVerdict(result.output, binding.sha)
       if (binding.key.endsWith('-suggest')) parseSuggestion(result.output)
-      if (binding.key.endsWith('-module') || binding.key.endsWith('-examples'))
+      if (
+        binding.key.endsWith('-module') ||
+        binding.key.endsWith('-examples') ||
+        binding.key.endsWith('-solo')
+      )
         ensure(result.output === 'DONE')
       return result
     }
@@ -304,6 +309,8 @@ export class T3Turns {
     onStop?: (error: ProviderStop) => void,
   ) {
     intent.parse(binding)
+    if (binding.key.endsWith('-solo'))
+      ensure(binding.dispatchVersion === 2 && binding.sha === catalogBase)
     const path = join(this.#receipts, binding.key)
     const file = path + '.receipt'
     let incomplete: string | undefined

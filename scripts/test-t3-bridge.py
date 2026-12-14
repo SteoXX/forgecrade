@@ -53,6 +53,7 @@ sys.exit(3 if sys.argv[1:] == ["-V"] else 0)
         grants = bridge["file_grants"]
         self.assertEqual(grants("module"), {"index.mjs": True, "index.test.mjs": False})
         self.assertEqual(grants("examples"), {"index.mjs": False, "index.test.mjs": True})
+        self.assertEqual(grants("solo"), {"index.mjs": True, "index.test.mjs": True})
         self.assertFalse(any(grants("audit").values()))
         self.assertEqual(grants("suggest"), {"index.mjs": False, "index.test.mjs": False})
         self.assertFalse(any(grants("inspect").values()))
@@ -113,6 +114,24 @@ sys.exit(3 if sys.argv[1:] == ["-V"] else 0)
                 marker.touch()
                 with self.assertRaisesRegex(ValueError, "cancelled"):
                     bridge["check_branch"](branch, root)
+
+    def test_single_author_requires_pinned_catalog(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, FORGECRADE_INVOICE=root):
+            directory = Path(root) / "t3-receipts"
+            directory.mkdir()
+            run = "12345678-1234-4234-8234-123456789abc"
+            key = run + "-solo"
+            branch = "factory/" + run + "/solo"
+            for sha in ("a" * 40, "067043b33c85fa9af8893f79bed14a6899802221"):
+                intent = {"key": key, "sha": sha}
+                (directory / (key + ".intent")).write_text(json.dumps(intent))
+                (directory / (key + ".preflight")).write_text(json.dumps({**intent, "branch": branch}))
+                with patch("subprocess.check_output", return_value=sha):
+                    if sha == "a" * 40:
+                        with self.assertRaisesRegex(ValueError, "benchmark base"):
+                            bridge["check_branch"](branch, root)
+                    else:
+                        self.assertEqual(bridge["check_branch"](branch, root), directory / (run + ".cancel"))
 
     def test_invalid_frame(self):
         for line in (b"[]", b"null", b'{"method":[]}', b'{"id":{}}'):
