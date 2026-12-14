@@ -3,11 +3,10 @@ import { readFileSync, realpathSync, lstatSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { DatabaseSync } from 'node:sqlite'
+import { observerSnapshot, UnstableSnapshot } from './worker-snapshot.js'
 import { z } from 'zod'
 import { LocalId, type WorkAttempt } from '@forgecrade/contracts'
 import { sameWork } from '@forgecrade/domain'
-import { ProjectJournal } from '@forgecrade/store'
 import {
   type LocalProjects,
   directory,
@@ -141,17 +140,16 @@ export async function observeWorker(
 ) {
   const [project, id, attempt] = z.tuple([LocalId, LocalId, LocalId]).parse(ids)
   const signal = AbortSignal.timeout(45000)
-  let reason = 'unavailable'
+  let reason = 'state_busy'
   try {
     return await withFixtureLockAsync(
       state,
-      async () => {
-        const file = join(state, 'state.sqlite')
-        ensure(realpathSync(file) === file)
-        const db = new DatabaseSync(file, { readOnly: true })
+      async (fd) => {
+        reason = 'snapshot_unavailable'
+        const copy = observerSnapshot(state, fd)
         try {
-          const journal = new ProjectJournal(db, Date.now, file)
-          const { entry, state: snapshot } = journal.read(projects.scope, project)
+          reason = 'unavailable'
+          const { entry, state: snapshot } = copy.journal.read(projects.scope, project)
           const run = snapshot.runs.find((r) => r.id === id)
           const flow = run?.workflow
           const a = flow?.attempts.find((x) => x.id === attempt)
@@ -178,7 +176,7 @@ export async function observeWorker(
             await verifySuggestion(git, run)
             await verifyReceipts(git, run)
             projects.identify(entry.name, entry.identity)
-            ensure(journal.read(projects.scope, project).state.version === snapshot.version)
+            copy.verify()
             signal.throwIfAborted()
           }
           await verify()
@@ -210,12 +208,18 @@ export async function observeWorker(
           signal.throwIfAborted()
           return { status: 'paused', reason: 'evidence_verified', attempt, commit }
         } finally {
-          db.close()
+          copy.close()
         }
       },
       signal,
     )
   } catch (error) {
-    return { status: 'paused', reason: stopReason(error, signal) ?? reason }
+    return {
+      status: 'paused',
+      reason:
+        error instanceof UnstableSnapshot
+          ? 'snapshot_unavailable'
+          : (stopReason(error, signal) ?? reason),
+    }
   }
 }

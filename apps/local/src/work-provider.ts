@@ -30,13 +30,13 @@ function expressions(run: IntakeRun) {
   const format = (value: string) => formatExample(ops, value)
   return { ops, format, spec }
 }
-function tests(run: IntakeRun, inputs: string[]) {
+function tests(run: IntakeRun, inputs: string[], mode: 'acceptance' | 'replay' = 'acceptance') {
   const { format, spec } = expressions(run)
   return (
     "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {format} from './" +
     namesFor(run)[0] +
     "'\n" +
-    [spec.input, ...inputs]
+    (mode === 'acceptance' ? [spec.input, ...inputs] : inputs)
       .map(
         (value, i) =>
           "test('case " +
@@ -44,7 +44,7 @@ function tests(run: IntakeRun, inputs: string[]) {
           "',()=>assert.equal(format(" +
           JSON.stringify(value) +
           '),' +
-          JSON.stringify(i === 0 ? spec.expected : format(value)) +
+          JSON.stringify(mode === 'acceptance' && i === 0 ? spec.expected : format(value)) +
           '))\n',
       )
       .join('')
@@ -111,7 +111,12 @@ function prompt(run: IntakeRun, a: WorkAttempt) {
     a.task === 'examples'
       ? a.number > 1
         ? 'Correct only the wrong expected string literals in the existing tests. Keep all cases, inputs, assertions and syntax. Use JavaScript string semantics, including accented letters.'
-        : 'Write regression tests using node:test and node:assert/strict for the requested final behavior. Use simple assert.equal(format(input), expected) with string literals. Include accented letters using JavaScript string semantics. The implementation is being written independently, so the baseline still returns its input.'
+        : [
+            'Write 1 to 16 simple regression tests for the final behavior, including accented letters with JavaScript string semantics. The baseline still returns its input.',
+            "Use exactly these imports in order: import test from 'node:test'; import assert from 'node:assert/strict'; import { format } from './index.mjs';",
+            "Then only test('name', () => { assert.equal(format('input'), 'expected'); }); with one assertion per case. You may instead declare const value = 'input'; inside the block and use format(value).",
+            'Use single or double quoted literals with up to 256 source characters each. Only newline, tab and carriage return escapes are supported. No comments, helpers, or other statements.',
+          ].join(' ')
       : a.task === 'qa'
         ? 'Read only.'
         : 'Implement this step only, preserving earlier changes. ' + instructions[a.task],
@@ -189,6 +194,7 @@ async function check(
   signal: AbortSignal,
   until: number,
   slot: CheckSlot,
+  expectedCount?: number,
 ) {
   const { stage, dispose } = checkStage(slot, [
     { name: namesFor(run)[0], bytes: module },
@@ -202,7 +208,17 @@ async function check(
     ensure(result.started && performance.now() <= until)
     const pass = /^# pass [1-9]\d*$/m.test(result.stdout)
     const fail = /^# fail [1-9]\d*$/m.test(result.stdout)
-    if (result.status === 0 && pass && !fail) return 0
+    if (result.status === 0 && pass && !fail) {
+      if (expectedCount !== undefined) {
+        const lines = result.stdout.split('\n')
+        for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo']) {
+          const matches = lines.filter((line) => line.startsWith('# ' + key + ' '))
+          const count = key === 'tests' || key === 'pass' ? expectedCount : 0
+          ensure(matches.length === 1 && matches[0] === '# ' + key + ' ' + count)
+        }
+      }
+      return 0
+    }
     if (result.status === 1 && fail && result.stdout.includes('ERR_ASSERTION')) return 1
     throw new Error('Inconclusive QA')
   } finally {
@@ -236,7 +252,21 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
             // that this module satisfies independent checks on every test input.
             const { spec } = expressions(run)
             const inputs = disputedInputs(spec, suite)
-            if (!inputs || (await verify(tests(run, inputs)))) throw new InconclusiveQA(stage)
+            // A new runner must see the exact call sequence, including repeats.
+            // Prepending the intake example changes the state of some modules.
+            if (
+              !inputs ||
+              (await check(
+                run,
+                module,
+                tests(run, inputs, 'replay'),
+                signal,
+                until,
+                slot,
+                inputs.length,
+              ))
+            )
+              throw new InconclusiveQA(stage)
             verdict = 'test_fault'
           }
         }

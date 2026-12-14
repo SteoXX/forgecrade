@@ -1,10 +1,13 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { restore, snapshot } from '../archive.js'
 import {
   cpSync,
+  closeSync,
+  readdirSync,
+  lstatSync,
   existsSync,
   symlinkSync,
   copyFileSync,
@@ -29,6 +32,7 @@ import { observeWorker } from '../worker-observer.js'
 import { correctedSuite, disputedInputs } from '../test-finding.js'
 import {
   type T3PlanPort,
+  acquireDirectory,
   env,
   gitOptions,
   checkProvider,
@@ -47,9 +51,14 @@ async function setup(t: TestContext, which = 2, layout = false) {
   const store = new Store(join(root, 'state.sqlite'))
   const git = new LocalProjects(root, root)
   const service = new Projects(store.projects, git, new AbortController().signal)
-  t.after(async () => {
+  let closed = false
+  const stopStore = async () => {
     await service.wait()
-    store.close()
+    if (!closed) store.close()
+    closed = true
+  }
+  t.after(async () => {
+    await stopStore()
     rmSync(temp, { recursive: true, force: true })
   })
   const { id: project } = await service.register({
@@ -98,6 +107,7 @@ async function setup(t: TestContext, which = 2, layout = false) {
     root,
     project,
     store,
+    stopStore,
     sample,
     git,
     service,
@@ -927,6 +937,24 @@ test('real runner distinguishes a test fault, uncertain test, module failure and
   }
   const good = 'export const format=s=>s.toLowerCase()'
   assert.equal((await qa(good, lowerSuite)).verdict, 'test_fault')
+  // An extra intake example would hide a first-call defect on the suite's own input.
+  const firstCall = "let n=0;export const format=s=>n++===0 && s==='AbC'?'Abc':s.toLowerCase()"
+  await assert.rejects(
+    qa(firstCall, lowerSuite),
+    (e) => e instanceof InconclusiveQA && e.stage === 'qa_generated',
+  )
+  const repeated = lowerSuite.replace(
+    "const value = ' A\\tB\\nC!  123-Ä ';",
+    "const value = 'AbC';",
+  )
+  assert.deepEqual(disputedInputs(lowerSelection, repeated), ['AbC', 'AbC'])
+  await assert.rejects(
+    qa(
+      'let prior;export function format(s){const same=prior===s; prior=s;return same?s:s.toLowerCase()}',
+      repeated,
+    ),
+    (e) => e instanceof InconclusiveQA && e.stage === 'qa_generated',
+  )
   assert.equal((await qa(good, repaired)).verdict, 'passed')
   assert.equal((await qa('export const format=s=>s', lowerSuite)).verdict, 'logic')
   for (const suite of [
@@ -946,6 +974,49 @@ test('real runner distinguishes a test fault, uncertain test, module failure and
     qa('export const format =', lowerSuite),
     (e) => e instanceof InconclusiveQA && e.stage === 'qa_acceptance',
   )
+  assert.deepEqual(sample.snapshot(), before)
+})
+
+test('stateful disagreement pauses before reserving any repair', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { project, launch, service, flow, sample } = await setup(t, 1)
+  const before = sample.snapshot()
+  const record = WorkGit.prototype.record
+  t.mock.method(
+    WorkGit.prototype,
+    'record',
+    function (this: WorkGit, path: string, a: Parameters<typeof record>[1]) {
+      if (a.task === 'upper')
+        writeFileSync(
+          join(path, 'index.mjs'),
+          "let count=0;export function format(s){return ++count===1 && s==='blU' ? 'Blue' : s.toUpperCase()}",
+        )
+      if (a.task === 'examples')
+        writeFileSync(
+          join(path, 'index.test.mjs'),
+          [
+            "import test from 'node:test'",
+            "import assert from 'node:assert/strict'",
+            "import {format} from './index.mjs'",
+            "test('blue',()=>assert.equal(format('blU'),'blu'))",
+          ].join('\n'),
+        )
+      return record.call(this, path, a)
+    },
+  )
+  await service.command(project, launch)
+  await service.wait()
+  assert.equal(flow()?.status, 'paused')
+  assert.equal(flow()?.reason, 'qa_generated')
+  assert.deepEqual(
+    flow()?.attempts.map((a) => [a.task, a.number]),
+    [
+      ['upper', 1],
+      ['examples', 1],
+      ['qa', 1],
+    ],
+  )
+  assert.equal(flow()?.gate, undefined)
   assert.deepEqual(sample.snapshot(), before)
 })
 
@@ -1149,7 +1220,7 @@ test('suspended writer observation accepts only matching late evidence, without 
   assert.deepEqual(calls, [])
   const reports = await Promise.all([read(), read()])
   assert.equal(reports.filter((r) => r.reason === 'evidence_verified').length, 1)
-  assert.equal(reports.filter((r) => r.reason === 'unavailable').length, 1)
+  assert.equal(reports.filter((r) => r.reason === 'state_busy').length, 1)
   assert.deepEqual(calls, ['list', 'show'])
   service.recover()
   assert.deepEqual(await read(), {
@@ -1178,6 +1249,13 @@ test('suspended writer observation accepts only matching late evidence, without 
   writeFileSync(file + '.receipt', '{}')
   assert.equal((await read()).reason, 'turn_unconfirmed')
   rmSync(file + '.receipt')
+  const suite = join(path, 'index.test.mjs')
+  const original = readFileSync(suite, 'utf8')
+  const edited = original.replace("'toy'", "'joy'")
+  assert.notEqual(edited, original)
+  assert.equal(Buffer.byteLength(original), Buffer.byteLength(edited))
+  writeFileSync(suite, edited)
+  assert.equal((await read()).reason, 'work_unconfirmed')
   writeFileSync(join(path, 'index.test.mjs'), '// newer local draft')
   assert.equal((await read()).reason, 'work_unconfirmed')
   assert.equal(readFileSync(join(path, 'index.test.mjs'), 'utf8'), '// newer local draft')
@@ -1202,23 +1280,48 @@ test('completion without an existing attempt commit does not create one, even ac
   h.invariant()
 })
 
-test('observer CLI uses a private list/show peer and discards all service writes', async (t) => {
-  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
-  const h = await heldWorker(t)
-  const commit = await h.record()
-  h.hold()
-  const base = resolve(h.root, '../..')
-  const source = fileURLToPath(new URL('../../../../', import.meta.url))
-  for (const item of ['apps/local/dist', 'apps/local/package.json', 'scripts/t3-private.py'])
-    cpSync(join(source, item), join(base, item), { recursive: true })
-  symlinkSync(join(source, 'apps/local/node_modules'), join(base, 'apps/local/node_modules'), 'dir')
-  const bundle = join(base, 'bundle')
-  mkdirSync(bundle)
-  const binary = join(bundle, 't3')
-  writeFileSync(join(bundle, 'response.json'), JSON.stringify([h.rows, h.detail]))
-  writeFileSync(
-    binary,
-    `#!/usr/bin/python3
+function inventoryHashes(root: string) {
+  return readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .sort()
+    .map((name) => {
+      const file = join(root, name)
+      const stat = lstatSync(file)
+      if (stat.isDirectory()) return [name, 'directory']
+      assert.ok(stat.isFile())
+      return [name, createHash('sha256').update(readFileSync(file)).digest('hex')]
+    })
+}
+
+for (const committed of [false, true])
+  test(
+    'observer CLI preserves the stopped inventory with ' +
+      (committed ? 'a verified commit' : 'no commit'),
+    async (t) => {
+      if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+      const h = await heldWorker(t)
+      const commit = committed ? await h.record() : undefined
+      h.hold()
+      h.invariant()
+      await h.stopStore()
+      for (const suffix of ['-wal', '-shm'])
+        assert.equal(existsSync(join(h.root, 'state.sqlite' + suffix)), false)
+      const before = inventoryHashes(h.root)
+      const base = resolve(h.root, '../..')
+      const source = fileURLToPath(new URL('../../../../', import.meta.url))
+      for (const item of ['apps/local/dist', 'apps/local/package.json', 'scripts/t3-private.py'])
+        cpSync(join(source, item), join(base, item), { recursive: true })
+      symlinkSync(
+        join(source, 'apps/local/node_modules'),
+        join(base, 'apps/local/node_modules'),
+        'dir',
+      )
+      const bundle = join(base, 'bundle')
+      mkdirSync(bundle)
+      const binary = join(bundle, 't3')
+      writeFileSync(join(bundle, 'response.json'), JSON.stringify([h.rows, h.detail]))
+      writeFileSync(
+        binary,
+        `#!/usr/bin/python3
 import json, os, sys, socket, time
 from pathlib import Path
 assert not Path('/broker').exists() and not Path('/control').exists()
@@ -1249,29 +1352,61 @@ elif args[:3]==['thread','show','thread']:
 else:
  sys.exit(2)
 `,
-    { mode: 0o700 },
+        { mode: 0o700 },
+      )
+      for (let n = 0; n < 2; n++) {
+        const result = spawnSync(
+          process.execPath,
+          ['apps/local/dist/cli.js', 'observe-worker', ...h.ids],
+          {
+            cwd: base,
+            env: { ...env, FORGECRADE_T3_BINARY: binary, FORGECRADE_PROJECT_ROOT: h.root },
+            encoding: 'utf8',
+            timeout: 45000,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        )
+        assert.equal(result.status, committed ? 0 : 2)
+        assert.deepEqual(
+          JSON.parse(result.stdout),
+          committed
+            ? { status: 'paused', reason: 'evidence_verified', attempt: h.a.id, commit }
+            : { status: 'paused', reason: 'no_attempt_commit' },
+        )
+        assert.deepEqual(inventoryHashes(h.root), before)
+      }
+    },
   )
-  const command = () =>
-    JSON.parse(
-      execFileSync(process.execPath, ['apps/local/dist/cli.js', 'observe-worker', ...h.ids], {
-        cwd: base,
-        env: { ...env, FORGECRADE_T3_BINARY: binary, FORGECRADE_PROJECT_ROOT: h.root },
-        encoding: 'utf8',
-        timeout: 45000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }),
-    )
-  const refs = h.privateGit('show-ref')
-  for (let n = 0; n < 2; n++) {
-    assert.deepEqual(command(), {
-      status: 'paused',
-      reason: 'evidence_verified',
-      attempt: h.a.id,
-      commit,
-    })
-    assert.equal(existsSync(join(h.area, h.a.id, 't3-runtime/observer.tmp')), false)
+
+test('observer preserves committed WAL frames and declines a busy or changing source', async (t) => {
+  const h = await heldWorker(t)
+  await h.record()
+  h.hold()
+  textRepository(h.root, 'NewFixture')
+  const wal = join(h.root, 'state.sqlite-wal')
+  assert.ok(lstatSync(wal).size > 32)
+  const before = inventoryHashes(h.root)
+  const lock = acquireDirectory(h.root, undefined, true)
+  try {
+    assert.equal((await h.read()).reason, 'state_busy')
+    assert.deepEqual(h.calls, [])
+  } finally {
+    closeSync(lock)
   }
-  assert.equal(h.privateGit('show-ref'), refs)
+  assert.equal((await h.read()).reason, 'evidence_verified')
+  assert.deepEqual(inventoryHashes(h.root), before)
+  const reader = h.port.cli
+  h.port.cli = async (...args) => {
+    if (args[0][1] === 'show') {
+      h.store.projects.register(h.git.scope, h.git.identify('NewFixture').identity, {
+        key: randomUUID(),
+        root: h.git.scope,
+        name: 'NewFixture',
+      })
+    }
+    return reader(...args)
+  }
+  assert.equal((await h.read()).reason, 'snapshot_unavailable')
   h.invariant()
 })
 
