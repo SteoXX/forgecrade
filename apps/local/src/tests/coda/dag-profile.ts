@@ -142,8 +142,9 @@ export function codaDagProfile(caseId: string): DagProfile {
     aggregateChecks: ['unit', 'cli', 'legacy'],
     timeout: () => checkTimeoutMs,
     async check(git, sha, id, signal, guard, lockFd) {
-      if (id !== 'unit' && id !== 'cli' && id !== 'legacy') throw new PreviewError('check_scope')
-      const files = id === 'legacy' ? [] : visible[id].slice(1)
+      if (id !== 'unit' && id !== 'cli' && id !== 'legacy' && id !== 'sealed')
+        throw new PreviewError('check_scope')
+      const files = id === 'unit' || id === 'cli' ? visible[id].slice(1) : []
       const hashes = new Map(
         await Promise.all(
           files.map(async (path) => [path, previewDigest(await git.read(sha, path))] as const),
@@ -162,7 +163,8 @@ export function codaDagProfile(caseId: string): DagProfile {
       const snapshot = await readCommit(repo, sha, signal)
       for (const receipt of receipts) {
         const id = receipt.checkId
-        if (id !== 'unit' && id !== 'cli' && id !== 'legacy') throw new PreviewError('check_scope')
+        if (id !== 'unit' && id !== 'cli' && id !== 'legacy' && id !== 'sealed')
+          throw new PreviewError('check_scope')
         const digest = expectedSuiteDigest(caseId, id, (path) => {
           const bytes = snapshot.get(path)
           return bytes && previewDigest(bytes)
@@ -175,6 +177,7 @@ export function codaDagProfile(caseId: string): DagProfile {
         )
           throw new PreviewError('digest_mismatch')
       }
+      return snapshot
     },
   }
 }

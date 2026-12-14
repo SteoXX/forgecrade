@@ -38,7 +38,12 @@ export interface DagProfile {
     guard: () => Promise<void>,
     lockFd: number,
   ): Promise<unknown>
-  verifyQa(repo: string, sha: string, receipts: CheckV1[], signal: AbortSignal): Promise<void>
+  verifyQa(
+    repo: string,
+    sha: string,
+    receipts: CheckV1[],
+    signal: AbortSignal,
+  ): Promise<ReadonlyMap<string, Buffer>>
 }
 
 class Halt extends Error {
@@ -122,7 +127,7 @@ function finishDag(
   return executionResult(key, events)
 }
 
-function workspace(state: string, key: PreviewKey) {
+export function workspace(state: string, key: PreviewKey) {
   return join(state, 'dag-' + previewDigest(previewJson(key)))
 }
 

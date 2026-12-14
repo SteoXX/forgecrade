@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { previewDigest, previewJson } from '@forgecrade/domain'
+import { deliveryReport, startFixture } from './delivery-fixture.js'
+import { codaDagAvailable, codaInputs } from './dag-profile.js'
+import { git, type CaseId } from './fixture.js'
+import { aggregate, diffSize } from './measure.js'
+import { manifest } from './oracle.js'
+
+const order: CaseId[] = ['q1', 'q1', 'q1', 'q2', 'q2', 'q2']
+const roots = [
+  'apps/local/dist',
+  'packages/contracts/dist',
+  'packages/domain/dist',
+  'packages/runtime/dist',
+  'packages/store/dist',
+]
+const launcher = roots.flatMap((root) =>
+  readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
+    .map((entry) => join(entry.parentPath, entry.name)),
+)
+launcher.push('scripts/publish-invoice.py')
+
+function sha256(paths: string[]) {
+  return previewDigest(
+    previewJson(
+      paths
+        .slice()
+        .sort()
+        .map((path) => [path, previewDigest(readFileSync(path))]),
+    ),
+  )
+}
+
+function freeze() {
+  const cases = (['q1', 'q2'] as const).map((id) => {
+    const fixture = manifest(id)
+    const input = codaInputs(id, 'Coda', { runId: 'offline-' + id, revision: 1 })
+    return {
+      id,
+      ...fixture.case,
+      visible: fixture.suite.suites.visible,
+      sealed: fixture.suite.suites.sealed,
+      inputDigest: previewDigest(previewJson(input)),
+      limits: input.manifest.limits,
+    }
+  })
+  return {
+    version: 1,
+    softwareSha: git('.', 'rev-parse', 'HEAD'),
+    executableDigest: sha256(launcher),
+    templateDigest: sha256([
+      'apps/local/dist/tests/coda/dag-fixture.js',
+      'apps/local/dist/tests/coda/dag-profile.js',
+      'apps/local/dist/tests/coda/review-peer.js',
+      'apps/local/dist/tests/coda/delivery-fixture.js',
+    ]),
+    suiteCodeDigest: sha256([
+      'apps/local/dist/tests/coda/oracle.js',
+      'apps/local/dist/tests/coda/fixture.js',
+    ]),
+    host: {
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+      pnpm: execFileSync('pnpm', ['--version'], { encoding: 'utf8' }).trim(),
+      git: git('.', '--version'),
+      capability: codaDagAvailable(),
+    },
+    cases,
+    order,
+    methods: [
+      'plan-preview-context',
+      'plan-preview',
+      'plan-preview-confirm',
+      'plan-run',
+      'plan-review-context',
+      'sandbox-review-peer',
+      'plan-review',
+      'plan-decide',
+      'plan-delivery-reconcile',
+    ],
+    cache:
+      'Fresh Git and SQLite for each trial. OS cache left in place. Offline dependencies already installed.',
+    hypothesis:
+      'Six candidates accepted by sealed QA and six exactly-once deliveries on the same frozen implementation.',
+    metric: 'Accepted SHA and one private ref with one matching reflog entry per scheduled trial.',
+    analysis:
+      'Report every scheduled trial. Aggregate observed wall time over all starts per accepted candidate and per completed delivery.',
+    stop: 'Stop on unavailable isolation, changed executable, or an uncertain Git effect. Keep incomplete trials and do not replace them.',
+    exclusions:
+      'No exclusions. Functional failures are counted. Stop conditions leave unstarted trials visible.',
+  }
+}
+
+async function trial(id: CaseId, index: number) {
+  const start = performance.now()
+  let preparedAt = start
+  let accepted = false
+  let judgedMs: number | null = null
+  let decidedMs: number | null = null
+  let stage = 'prepare'
+  const root = mkdtempSync(join(tmpdir(), 'forgecrade-delivery-bench-'))
+  try {
+    stage = 'preview_and_qa'
+    const sample = startFixture(root, id)
+    preparedAt = sample.preparedAt
+    const qa = sample.qa
+    const candidate = qa?.candidateSha
+    assert.ok(qa && candidate)
+    stage = 'sealed_qa_and_review'
+    const ready = await sample.review(candidate)
+    accepted = ready.events.some(
+      (event) =>
+        event.kind === 'check_receipt' &&
+        event.check.checkId === 'sealed' &&
+        event.check.status === 'pass',
+    )
+    judgedMs = Math.round(performance.now() - preparedAt)
+    assert.equal(ready.status, 'awaiting_decision')
+    assert.ok(ready.evidenceDigest)
+    stage = 'decision_and_effect'
+    const result = deliveryReport(
+      sample.call('plan-decide', [candidate, 'deliver', ready.evidenceDigest]),
+    )
+    assert.equal(result.status, 'delivered')
+    assert.ok(result.decision && result.review)
+    decidedMs = Math.round(performance.now() - preparedAt)
+    const effect = sample.effect(candidate, result.decision.decisionId)
+    stage = 'effect_replay'
+    const replay = deliveryReport(sample.call('plan-delivery-reconcile'))
+    assert.deepEqual(replay, result)
+    sample.verifyOrigin()
+    const counts = qa.events.filter(({ kind }) => kind === 'dispatch').length
+    const checks = [...qa.events, ...result.events].flatMap((event) =>
+      event.kind === 'check_receipt'
+        ? [{ ...event.check, sequence: event.sequence, attemptId: event.attemptId }]
+        : [],
+    )
+    const authoredContexts = qa.events.flatMap((event) =>
+      event.kind === 'dispatch' ? [event.attempt.contextDigest] : [],
+    )
+    return {
+      index,
+      id,
+      started: true,
+      accepted,
+      delivered: true,
+      reason: null,
+      stop: false,
+      prepMs: Math.round(preparedAt - start),
+      judgedMs,
+      decidedMs,
+      wallMs: Math.round(performance.now() - start),
+      operatorMs: null,
+      interventions: 0,
+      tokens: null,
+      costMicros: null,
+      providerCalls: 0,
+      candidate,
+      base: result.decision.baseSha,
+      planDigest: result.planDigest,
+      evidenceDigest: result.evidenceDigest,
+      diffDigest: result.decision.diffDigest,
+      reviewContextDigest: result.review.contextDigest,
+      authoredContexts,
+      originalDigest: sample.original,
+      ...effect,
+      refCount: 1,
+      reflogCount: 1,
+      authorAttempts: counts,
+      plannerAttempts: 1,
+      reviewAttempts: result.reviews,
+      corrections: result.corrections,
+      decisions: 1,
+      questions: 0,
+      checks,
+      diff: diffSize(sample.repo, result.decision.baseSha, candidate),
+      qaGate: qa.events.map(({ sequence, kind, at }) => ({ sequence, kind, at })),
+      deliveryGate: result.events.map(({ sequence, kind, at }) => ({ sequence, kind, at })),
+    }
+  } catch {
+    return {
+      index,
+      id,
+      started: true,
+      accepted,
+      delivered: false,
+      reason: stage,
+      stop: stage === 'decision_and_effect' || stage === 'effect_replay',
+      prepMs: Math.round(preparedAt - start),
+      judgedMs,
+      decidedMs,
+      wallMs: Math.round(performance.now() - start),
+      operatorMs: null,
+      interventions: 0,
+      tokens: null,
+      costMicros: null,
+      providerCalls: 0,
+    }
+  } finally {
+    rmSync(root, { force: true, recursive: true })
+  }
+}
+
+const [mode, manifestPath] = process.argv.slice(2)
+assert.equal(git('.', 'status', '--porcelain'), '')
+const frozen = freeze()
+assert.ok(frozen.host.capability, 'Requires the Coda Bubblewrap and Node capabilities')
+if (mode === 'freeze' && process.argv.length === 3) {
+  process.stdout.write(
+    previewJson({
+      id: 'm17-23-offline-' + frozen.softwareSha.slice(0, 12),
+      class: 'benchmark_sintetico_offline',
+      timestamp: new Date().toISOString(),
+      frozen,
+    }) + '\n',
+  )
+} else {
+  assert.equal(mode, 'run')
+  assert.ok(manifestPath && process.argv.length === 4)
+  const prescription: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  assert.ok(
+    prescription &&
+      typeof prescription === 'object' &&
+      'id' in prescription &&
+      'frozen' in prescription,
+  )
+  const manifestDigest = previewDigest(readFileSync(manifestPath))
+  assert.equal(previewJson(prescription.frozen), previewJson(frozen))
+  const trials: Awaited<ReturnType<typeof trial>>[] = []
+  for (const [index, id] of order.entries()) {
+    assert.equal(sha256(launcher), frozen.executableDigest)
+    const record = await trial(id, index + 1)
+    trials.push(record)
+    if (record.stop) break
+  }
+  assert.equal(sha256(launcher), frozen.executableDigest)
+  assert.equal(manifestDigest, previewDigest(readFileSync(manifestPath)))
+  const summary = (['q1', 'q2'] as const).map((id) => {
+    const rows = trials.filter((row) => row.id === id)
+    return {
+      id,
+      scheduled: 3,
+      notStarted: 3 - rows.length,
+      accepted: aggregate(rows.map((row) => ({ ...row, wallMs: row.judgedMs ?? row.wallMs }))),
+      delivered: aggregate(
+        rows.map((row) => ({
+          ...row,
+          accepted: row.delivered,
+          wallMs: row.decidedMs ?? row.wallMs,
+        })),
+      ),
+    }
+  })
+  process.stdout.write(previewJson({ id: prescription.id, manifestDigest, summary, trials }) + '\n')
+  if (trials.filter(({ delivered }) => delivered).length !== order.length) process.exitCode = 2
+}

@@ -7,6 +7,11 @@ import { codaPlan, codaTape } from './dag-fixture.js'
 
 async function main(args: string[]) {
   const [command, caseId, repo, sha, checkId] = args
+  if (command === 'dag-review' && args.length === 2 && caseId) {
+    const { reviewFile } = await import('./delivery-fixture.js')
+    process.stdout.write(canonical(await reviewFile(readFileSync(caseId, 'utf8'))))
+    return
+  }
   if (caseId !== 'q1' && caseId !== 'q2') throw new Error('Invalid case')
   if (command === 'manifest' && args.length === 2) {
     process.stdout.write(canonical(manifest(caseId)))
