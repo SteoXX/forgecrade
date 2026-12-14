@@ -35,6 +35,7 @@ test('minutes',()=>assert.equal(formatMinutes(65),'01:05'))
 async function fixture(
   t: TestContext,
   fault?:
+    | 'unchanged'
     | 'uncertain'
     | 'duplicate'
     | 'duplicate-run'
@@ -77,7 +78,7 @@ async function fixture(
           branch = String(args[args.indexOf('--branch') + 1])
           sha = String(args[args.indexOf('--worktree') + 1])
           git('worktree', 'add', '-q', '-b', branch, worktreePath, sha)
-          if (role === 'minutes') {
+          if (role === 'minutes' && fault !== 'unchanged') {
             writeFileSync(join(worktreePath, 'format.mjs'), source)
             writeFileSync(join(worktreePath, 'format.test.mjs'), testSource)
           }
@@ -153,38 +154,39 @@ async function fixture(
   }
 }
 
-for (const missing of [false, true])
-  test(
-    'Minutes withholds a completed review before receipt, history missing: ' + missing,
-    async (t) => {
-      const { root, git, calls, current, service, project, start, forgetHistory } = await fixture(t)
-      instrument(t.mock, root, true)
-      await current.command(start)
-      await current.wait()
-      const prefix = join(root, 't3-receipts', project.run + '-inspect')
-      assert.equal(current.view().status, 'paused')
-      assert.ok(existsSync(prefix + '.intent') && existsSync(join(root, 'held')))
-      assert.ok(!existsSync(prefix + '.receipt'))
-      t.mock.restoreAll()
-      instrument(t.mock, root, false)
-      const restarted = service()
-      if (missing) forgetHistory()
-      await restarted.command({ action: 'reconcile', ...project })
-      await restarted.wait()
-      assert.deepEqual(calls, ['minutes', 'inspect'])
-      assert.ok(!existsSync(join(root, 'blocked')))
-      assert.equal(git('for-each-ref', formatRef), '')
-      if (missing) {
-        assert.equal(restarted.view().status, 'paused')
-        assert.ok(!restarted.view().gate && !existsSync(prefix + '.receipt'))
-      } else {
-        assert.equal(restarted.view().status, 'review')
-        const digest = fingerprint(JSON.parse(readFileSync(prefix + '.receipt', 'utf8')))
-        for (const file of ['held', 'observed'])
-          assert.equal(readFileSync(join(root, file), 'utf8'), digest)
-      }
-    },
-  )
+for (const scenario of ['available', 'missing', 'unchanged'] as const)
+  test('Minutes withholds the completed worker reply before receipt: ' + scenario, async (t) => {
+    const { root, git, calls, current, service, project, start, forgetHistory } = await fixture(
+      t,
+      scenario === 'unchanged' ? 'unchanged' : undefined,
+    )
+    instrument(t.mock, root, true)
+    await current.command(start)
+    await current.wait()
+    const prefix = join(root, 't3-receipts', project.run + '-minutes')
+    assert.equal(current.view().status, 'paused')
+    assert.ok(existsSync(prefix + '.intent') && existsSync(join(root, 'held')))
+    assert.ok(!existsSync(prefix + '.receipt'))
+    t.mock.restoreAll()
+    instrument(t.mock, root, false)
+    const restarted = service()
+    if (scenario === 'missing') forgetHistory()
+    await restarted.command({ action: 'reconcile', ...project })
+    await restarted.wait()
+    assert.deepEqual(calls, scenario === 'available' ? ['minutes', 'inspect'] : ['minutes'])
+    assert.ok(!existsSync(join(root, 'blocked')))
+    assert.equal(git('for-each-ref', formatRef), '')
+    if (scenario !== 'available') {
+      assert.equal(existsSync(join(root, 'observed')), scenario === 'unchanged')
+      assert.equal(restarted.view().status, 'paused')
+      assert.ok(!restarted.view().gate && !existsSync(prefix + '.receipt'))
+    } else {
+      assert.equal(restarted.view().status, 'review')
+      const digest = fingerprint(JSON.parse(readFileSync(prefix + '.receipt', 'utf8')))
+      for (const file of ['held', 'observed'])
+        assert.equal(readFileSync(join(root, file), 'utf8'), digest)
+    }
+  })
 
 test('Minutes peer recovers a missing receipt without repeating a turn or commit', async (t) => {
   const { root, git, calls, current, service, project, start, repo } = await fixture(t)

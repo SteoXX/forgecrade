@@ -39,7 +39,8 @@ function checkTurns() {
   const sha = evidence.candidate
   assert.equal(evidence.exit, 0)
   assert.equal(git('rev-list', '--parents', '-1', sha), sha + ' ' + base)
-  assert.equal(git('rev-list', '--count', '--all'), '2')
+  // T3 owns separate checkpoint refs outside the branch histories.
+  assert.equal(git('rev-list', '--count', '--branches'), '2')
   const durations: number[] = []
   for (const role of ['minutes', 'inspect']) {
     const key = run + '-' + role
@@ -55,8 +56,11 @@ function checkTurns() {
       startedAt: turn.startedAt,
       completedAt: turn.completedAt,
     })
+    assert.equal(read(join(root, records, turn.worktree + '.started')), String(turn.startedAt))
     durations.push(turn.completedAt - turn.startedAt)
     if (role === 'minutes') {
+      for (const file of ['held', 'observed'])
+        assert.equal(read(join(marker, file)), fingerprint(receipt))
       assert.equal(receipt.output, 'DONE')
       assert.deepEqual(turn, evidence.implementation)
       assert.equal(turn.inputSha, base)
@@ -65,8 +69,6 @@ function checkTurns() {
       assert.equal(turn.inputSha, sha)
       assert.equal(receipt.output, 'APPROVE ' + sha)
       assert.deepEqual(review.parse(json('review.json')), { pass: true, turn })
-      for (const file of ['held', 'observed'])
-        assert.equal(read(join(marker, file)), fingerprint(receipt))
     }
   }
   const gate = FormatGate.parse(json('gate.json'))
@@ -190,7 +192,7 @@ async function main() {
     const { base, run } = registry.parse(json('registry.json'))
     original(repo, base)
     empty()
-    phase = 'terminal review'
+    phase = 'terminal implementation reply'
     const began = Date.now()
     await button('Avvia Minutes con Codex').click()
     await expect(label).toHaveText(
@@ -200,18 +202,20 @@ async function main() {
     await expect(label).toHaveText('Da riconciliare')
     const held = Date.now()
     assert.ok(existsSync(join(marker, 'held')))
-    const key = join(root, 't3-receipts', run + '-inspect')
+    const key = join(root, 't3-receipts', run + '-minutes')
     const intent = read(key + '.intent')
-    const evidence = read(join(root, 'evidence.json'))
+    const digest = read(join(marker, 'held'))
     const paused = async () => {
       original(repo, base)
       assert.equal(read(key + '.intent'), intent)
-      assert.equal(read(join(root, 'evidence.json')), evidence)
+      assert.equal(read(join(marker, 'held')), digest)
       assert.ok(!existsSync(join(marker, 'blocked')))
       await expect(label).toHaveText('Da riconciliare')
       await expect(button('Approva consegna locale')).toHaveCount(0)
       for (const file of [
         key + '.receipt',
+        join(root, 'evidence.json'),
+        join(marker, 'inspect.start'),
         join(root, 'review.json'),
         join(root, 'gate.json'),
         join(root, 'decision.json'),
@@ -225,19 +229,44 @@ async function main() {
     await paused()
     phase = 'reconciliation'
     const resumed = Date.now()
-    await button('Riconcilia Minutes').click()
-    try {
-      await expect(label).toHaveText(/In attesa di approvazione|Verifica non superata/, {
-        timeout: 45000,
-      })
-    } catch {
+    const endpoint = origin + '/api/beta'
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url() === endpoint && r.request().method() === 'POST' && r.ok(),
+      ),
+      button('Riconcilia Minutes').click(),
+    ])
+    // Only a poll after the reconciliation request can confirm a renewed pause.
+    const response = await page.waitForResponse(
+      async (r) =>
+        r.url() === endpoint &&
+        r.request().method() === 'GET' &&
+        r.ok() &&
+        (await r.json()).minutes.status !== 'running',
+      { timeout: 195000 },
+    )
+    if ((await response.json()).minutes.status === 'paused') {
       await paused()
+      assert.deepEqual(actions, ['register', 'start', 'reconcile'])
       phase = 'paused without gate or delivery'
+      console.log(
+        JSON.stringify({
+          phase,
+          base,
+          actions,
+          errors,
+          sameReply:
+            existsSync(join(marker, 'observed')) && read(join(marker, 'observed')) === digest,
+          toPauseMs: held - began,
+          restartMs: resumed - held,
+          reconcileMs: Date.now() - resumed,
+        }),
+      )
       throw new Error('Review unavailable')
     }
     const recovered = Date.now()
     assert.equal(read(key + '.intent'), intent)
-    assert.equal(read(join(root, 'evidence.json')), evidence)
+    assert.equal(read(join(marker, 'observed')), digest)
     empty()
     await expect(label).toHaveText('In attesa di approvazione')
     const proof = checkTurns()
@@ -257,7 +286,7 @@ async function main() {
       tests: proof.tests,
       toPauseMs: held - began,
       restartMs: resumed - held,
-      reconcileMs: recovered - resumed,
+      reconcileThroughReviewMs: recovered - resumed,
     }
     console.log(JSON.stringify({ phase: 'review', ...metrics }))
     phase = 'explicit approval'

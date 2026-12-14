@@ -1,12 +1,11 @@
 // Test-only adapter boundary. The coordinator must never see the first completed
-// review. No provider data is changed, injected into T3, or used to repair state.
+// implementation reply. No provider data is changed, injected into T3, or used to repair state.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { T3Turns, turnReceipt, type T3PlanPort } from '@forgecrade/runtime'
-import { parseMinutesVerdict } from '@forgecrade/contracts'
 
 const detail = z.object({
   thread: z.object({
@@ -52,7 +51,7 @@ export function instrument(tracker: typeof import('node:test').mock, dir: string
         assert.equal(args[0], 'thread')
         if (args[1] === 'start') {
           const file = join(dir, role + '.start')
-          if (!first || existsSync(file)) {
+          if ((role === 'minutes') !== first || existsSync(file)) {
             writeFileSync(join(dir, 'blocked'), 'duplicate')
             throw new Error('Unexpected start')
           }
@@ -62,7 +61,7 @@ export function instrument(tracker: typeof import('node:test').mock, dir: string
           assert.ok(['list', 'show'].includes(args[1] ?? '') && !authorize)
         }
         const raw = await cli(args, signal, authorize)
-        if (role !== 'inspect' || args[1] !== 'show') return raw
+        if (role !== 'minutes' || args[1] !== 'show') return raw
         const value = JSON.parse(raw)
         if (value.thread?.status !== 'completed') return raw
         const { thread, messages } = detail.parse(value)
@@ -75,12 +74,12 @@ export function instrument(tracker: typeof import('node:test').mock, dir: string
           .find((m) => m.role === 'assistant' && m.runId === runId)
           ?.text.trim()
         assert.ok(output)
-        parseMinutesVerdict(output, binding.sha)
+        assert.equal(output, 'DONE')
         const digest = digestOf(thread.projectId, thread.threadId, runId, binding.sha, output)
         const held = join(dir, 'held')
         if (first) {
           writeFileSync(held, digest, { flag: 'wx' })
-          throw new Error('Test: terminal review not delivered')
+          throw new Error('Test: terminal implementation reply not delivered')
         }
         assert.equal(readFileSync(held, 'utf8'), digest)
         writeFileSync(join(dir, 'observed'), digest, { flag: 'wx' })

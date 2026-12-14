@@ -227,7 +227,7 @@ export class FormatService {
     const implementation = await this.turns('minutes').result(
       this.binding(p, 'minutes', p.base),
       brief +
-        ' Use node:test and node:assert/strict. Only the two existing files are writable. Use shell redirection directly into each file, without temporary files or renames. No Git. Tests run separately. Reply only DONE.',
+        ' Use node:test and node:assert/strict. Only the two existing files are writable. Use shell redirection directly into each file, without temporary files or renames. No Git. Tests run separately. Read both files back from disk and check your edits. Reply only DONE after the implementation and regression tests have both been written.',
       this.signal,
       false,
       authorize,
