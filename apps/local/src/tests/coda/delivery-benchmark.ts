@@ -114,12 +114,18 @@ async function trial(id: CaseId, index: number) {
     assert.ok(qa && candidate)
     stage = 'sealed_qa_and_review'
     const ready = await sample.review(candidate)
-    accepted = ready.events.some(
-      (event) =>
-        event.kind === 'check_receipt' &&
-        event.check.checkId === 'sealed' &&
-        event.check.status === 'pass',
-    )
+    accepted =
+      ready.status === 'awaiting_decision' &&
+      ready.review?.verdict === 'approve' &&
+      ready.review.candidateSha === candidate &&
+      ready.events.some(
+        (event) =>
+          event.kind === 'check_receipt' &&
+          event.check.candidateSha === candidate &&
+          event.check.checkId === 'sealed' &&
+          event.check.status === 'pass',
+      )
+
     judgedMs = Math.round(performance.now() - preparedAt)
     assert.equal(ready.status, 'awaiting_decision')
     assert.ok(ready.evidenceDigest)
@@ -233,14 +239,31 @@ if (mode === 'freeze' && process.argv.length === 3) {
   const manifestDigest = previewDigest(readFileSync(manifestPath))
   assert.equal(previewJson(prescription.frozen), previewJson(frozen))
   const trials: Awaited<ReturnType<typeof trial>>[] = []
+  let stopped: string | null = null
   for (const [index, id] of order.entries()) {
-    assert.equal(sha256(launcher), frozen.executableDigest)
+    if (
+      sha256(launcher) !== frozen.executableDigest ||
+      manifestDigest !== previewDigest(readFileSync(manifestPath))
+    ) {
+      stopped = 'campaign_drift'
+      break
+    }
+    if (!codaDagAvailable()) {
+      stopped = 'isolation_unavailable'
+      break
+    }
     const record = await trial(id, index + 1)
     trials.push(record)
-    if (record.stop) break
+    if (record.stop) {
+      stopped = 'effect_uncertain'
+      break
+    }
   }
-  assert.equal(sha256(launcher), frozen.executableDigest)
-  assert.equal(manifestDigest, previewDigest(readFileSync(manifestPath)))
+  if (
+    sha256(launcher) !== frozen.executableDigest ||
+    manifestDigest !== previewDigest(readFileSync(manifestPath))
+  )
+    stopped = 'campaign_drift'
   const summary = (['q1', 'q2'] as const).map((id) => {
     const rows = trials.filter((row) => row.id === id)
     return {
@@ -257,6 +280,9 @@ if (mode === 'freeze' && process.argv.length === 3) {
       ),
     }
   })
-  process.stdout.write(previewJson({ id: prescription.id, manifestDigest, summary, trials }) + '\n')
-  if (trials.filter(({ delivered }) => delivered).length !== order.length) process.exitCode = 2
+  process.stdout.write(
+    previewJson({ id: prescription.id, manifestDigest, stopped, summary, trials }) + '\n',
+  )
+  if (stopped || trials.filter(({ delivered }) => delivered).length !== order.length)
+    process.exitCode = 2
 }

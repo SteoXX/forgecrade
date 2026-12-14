@@ -111,13 +111,8 @@ export class DeliveryGit {
     let current = sha
     for (const right of parentShas.slice(1).reverse()) {
       const row = await this.run('show', '-s', '--format=%P', current)
-      const [left, last] = row.trimEnd().split(' ')
-      if (
-        !left ||
-        !/^[a-f0-9]{40}$/.test(left) ||
-        row !== left + ' ' + right + '\n' ||
-        last !== right
-      )
+      const [left] = row.split(' ')
+      if (!left || !/^[a-f0-9]{40}$/.test(left) || row !== left + ' ' + right + '\n')
         throw new Error('Unverified join')
       current = left
     }

@@ -179,7 +179,7 @@ export async function runDelivery(
 
     async function snapshot(sha: string, checks: CheckV1[] = []) {
       try {
-        return await profile.verifyQa(git.repo, sha, checks, signal)
+        return await profile.verifyQa(git.repo, sha, checks, signal, true)
       } catch {
         throw new DeliveryHalt('unknown_result')
       }
@@ -225,7 +225,7 @@ export async function runDelivery(
         const checks = receipts([...execution, ...events], attemptId)
         const files = await snapshot(
           sha,
-          checks.filter(({ status }) => status === 'pass'),
+          checks.filter(({ status }) => status === 'pass' || status === 'fail'),
         )
         const diff = await evidenceGit.patch(plan.case.baseSha, sha)
         if (input) {

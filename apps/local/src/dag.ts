@@ -43,6 +43,7 @@ export interface DagProfile {
     sha: string,
     receipts: CheckV1[],
     signal: AbortSignal,
+    allowFailure?: boolean,
   ): Promise<ReadonlyMap<string, Buffer>>
 }
 

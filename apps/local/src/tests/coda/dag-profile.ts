@@ -159,7 +159,7 @@ export function codaDagProfile(caseId: string): DagProfile {
         throw new PreviewError('digest_mismatch')
       return receipt
     },
-    async verifyQa(repo, sha, receipts, signal) {
+    async verifyQa(repo, sha, receipts, signal, allowFailure = false) {
       const snapshot = await readCommit(repo, sha, signal)
       for (const receipt of receipts) {
         const id = receipt.checkId
@@ -170,7 +170,7 @@ export function codaDagProfile(caseId: string): DagProfile {
           return bytes && previewDigest(bytes)
         })
         if (
-          receipt.status !== 'pass' ||
+          (receipt.status !== 'pass' && !(allowFailure && receipt.status === 'fail')) ||
           receipt.caseId !== caseId ||
           receipt.candidateSha !== sha ||
           receipt.suiteDigest !== digest

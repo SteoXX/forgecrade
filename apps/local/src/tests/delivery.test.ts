@@ -53,6 +53,29 @@ function approved(report: ReturnType<typeof deliveryReport>) {
   return report.evidenceDigest
 }
 
+function corruptReceipt(store: string, report: ReturnType<typeof deliveryReport>) {
+  const db = new DatabaseSync(store)
+  try {
+    const schema = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name='delivery_immutable_update'")
+      .get()?.sql
+    assert.ok(typeof schema === 'string')
+    const receipt = report.events.find((event) => event.kind === 'check_receipt')
+    assert.ok(receipt?.kind === 'check_receipt')
+    const { sequence, ...event } = receipt
+    const body = previewJson({ ...event, check: { ...event.check, suiteDigest: 'a'.repeat(64) } })
+    db.exec('DROP TRIGGER delivery_immutable_update')
+    db.prepare('UPDATE delivery_events SET body=?, hash=? WHERE sequence=?').run(
+      body,
+      previewDigest(body),
+      sequence,
+    )
+    db.exec(schema)
+  } finally {
+    db.close()
+  }
+}
+
 function fault(root: string, source: string) {
   const file = join(root, 'test-fault.mjs')
   writeFileSync(file, source)
@@ -166,6 +189,9 @@ test(
     assert.equal(output.reason, 'check_failed')
     assert.equal(output.reviews, 0)
     assert.equal(output.events.find((e) => e.kind === 'check_receipt')?.check.status, 'fail')
+    corruptReceipt(sample.store, output)
+    const replay = deliveryReport(sample.call('plan-delivery-status', [], 2))
+    assert.equal(replay.reason, 'unknown_result')
     sample.empty()
   },
 )
@@ -196,31 +222,9 @@ for (const mode of [
       case 'index':
         git(worktree, 'update-index', '--skip-worktree', 'src/select.mjs')
         break
-      case 'receipt': {
-        const db = new DatabaseSync(sample.store)
-        try {
-          const schema = db
-            .prepare("SELECT sql FROM sqlite_schema WHERE name='delivery_immutable_update'")
-            .get()?.sql
-          assert.equal(typeof schema, 'string')
-          assert.ok(typeof schema === 'string')
-          const receipt = ready.events.find((event) => event.kind === 'check_receipt')
-          assert.ok(receipt?.kind === 'check_receipt')
-          const { sequence, ...event } = receipt
-          event.check.suiteDigest = 'a'.repeat(64)
-          const body = previewJson(event)
-          db.exec('DROP TRIGGER delivery_immutable_update')
-          db.prepare('UPDATE delivery_events SET body=?, hash=? WHERE sequence=?').run(
-            body,
-            previewDigest(body),
-            sequence,
-          )
-          db.exec(schema)
-        } finally {
-          db.close()
-        }
+      case 'receipt':
+        corruptReceipt(sample.store, ready)
         break
-      }
       case 'attempt':
         git(sample.repo, 'update-ref', '-d', 'refs/forgecrade/attempts/' + author.attempt.attemptId)
         break
