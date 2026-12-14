@@ -856,3 +856,202 @@ test('two overlapping intakes on real SQLite invoke one held peer and append one
   assert.deepEqual(f.counts(), [1, 2])
   f.unchangedGitAndChecks()
 })
+
+function moveSequence(database: string, from: number, to: number) {
+  const db = new DatabaseSync(database)
+  try {
+    const trigger = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name='preview_immutable_update'")
+      .get()?.sql
+    assert.ok(typeof trigger === 'string')
+    db.exec('BEGIN IMMEDIATE')
+    db.exec('DROP TRIGGER preview_immutable_update')
+    assert.equal(
+      db.prepare('UPDATE preview_events SET sequence=? WHERE sequence=?').run(to, from).changes,
+      1,
+    )
+    db.exec(trigger)
+    db.exec('COMMIT')
+  } finally {
+    db.close()
+  }
+}
+
+test('a run-wide sequence gap blocks all preview CLI replay and mutation paths', async (t) => {
+  const f = fixture(t)
+  const run = f.brief.runId
+  const key = { runId: run, revision: 1 }
+  const local = new PreviewProjects(f.root, application)
+  mkdirSync(f.state)
+  const journal = new PreviewJournal(f.database, 'create')
+  const outcome = await planPreview(journal, local, f.input, ({ context, contextDigest }) => ({
+    version: 1,
+    kind: 'proposal',
+    contextDigest,
+    plan: joinPlan(context),
+  }))
+  journal.close()
+  assert.equal(outcome.kind, 'proposal')
+  moveSequence(f.database, 2, 3)
+  const expected = { kind: 'refusal', reason: 'incompatible_replay', receipt: null }
+
+  for (const command of [
+    ['plan-preview-read', f.state, run, '1'],
+    ['plan-preview-status', f.state, run, '1'],
+    ['plan-preview-events', f.state, run, '0'],
+    ['plan-preview-events', f.state, run, '3'],
+    ['plan-preview', f.state, f.root, f.briefPath, f.manifestPath, f.replyPath],
+    ['plan-preview-confirm', f.state, f.root, run, '1', outcome.planDigest],
+  ]) {
+    await t.test(
+      command[0] === 'plan-preview-events'
+        ? command[0] + ' after ' + command[3]
+        : (command[0] ?? ''),
+      () => {
+        assert.deepEqual(JSON.parse(call(command, 2)), expected)
+        assert.deepEqual(f.counts(), [1, 3])
+        f.unchangedGitAndChecks()
+      },
+    )
+  }
+  const direct = new PreviewJournal(f.database, 'create')
+  try {
+    let peerCalls = 0
+    const next = f.writeInputs({ ...f.brief, revision: 2 })
+    await assert.rejects(
+      planPreview(direct, local, next, () => {
+        peerCalls++
+        assert.fail('Unexpected peer call')
+      }),
+      { message: 'incompatible_replay' },
+    )
+    assert.equal(peerCalls, 0)
+    assert.throws(() => direct.lookup(key), { message: 'incompatible_replay' })
+    assert.deepEqual(f.counts(), [1, 3])
+    t.diagnostic('gap: new peer calls=0; appended events=0')
+  } finally {
+    direct.close()
+  }
+})
+
+test('interleaved revisions remain readable and outcomes cannot settle across a later run gap', async (t) => {
+  const f = fixture(t)
+  const first = { runId: f.brief.runId, revision: 1 }
+  const second = { ...first, revision: 2 }
+  const local = new PreviewProjects(f.root, application)
+  const one = await local.context(f.input, AbortSignal.timeout(10_000))
+  const two = await local.context(
+    f.writeInputs({ ...f.brief, revision: 2 }),
+    AbortSignal.timeout(10_000),
+  )
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  t.after(() => records.close())
+  assert.equal(records.reserve(one), true)
+  assert.equal(records.reserve(two), true)
+  const proposed = records.finish(second, previewPlan(joinPlan(two.context), two.context))
+  assert.equal(proposed.kind, 'proposal')
+  assert.equal(proposed.receipt.sequence, 3)
+  const pending = records.response(first)
+  assert.equal(pending.kind, 'refusal')
+  assert.equal(pending.reason, 'planning_pending')
+  assert.equal(pending.receipt?.sequence, 1)
+  const page = records.events(first.runId, 0)
+  assert.equal(page.kind, 'result')
+  assert.equal(page.status, 'preview_events')
+  assert.deepEqual(
+    page.receipts.map(({ revision, sequence }) => [revision, sequence]),
+    [
+      [1, 1],
+      [2, 2],
+      [2, 3],
+    ],
+  )
+
+  const completed = records.finish(first, previewPlan(joinPlan(one.context), one.context))
+  assert.equal(completed.kind, 'proposal')
+  assert.equal(completed.receipt.sequence, 4)
+  const three = await local.context(
+    f.writeInputs({ ...f.brief, revision: 3 }),
+    AbortSignal.timeout(10_000),
+  )
+  assert.equal(records.reserve(three), true)
+
+  moveSequence(f.database, 4, 6)
+  assert.throws(
+    () =>
+      records.finish(
+        { ...first, revision: 3 },
+        previewPlan(joinPlan(three.context), three.context),
+      ),
+    { message: 'incompatible_replay' },
+  )
+  assert.deepEqual(f.counts(), [1, 6, 2, 3, 5])
+  f.unchangedGitAndChecks()
+})
+
+test('SQLite writer contention is a retryable CLI refusal with no implicit retry or journal write', async (t) => {
+  const f = fixture(t)
+  const run = f.brief.runId
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  const proposed = await planPreview(
+    records,
+    new PreviewProjects(f.root, application),
+    f.input,
+    ({ context, contextDigest }) => ({
+      version: 1,
+      kind: 'proposal',
+      contextDigest,
+      plan: joinPlan(context),
+    }),
+  )
+  records.close()
+  assert.equal(proposed.kind, 'proposal')
+
+  const preload = join(f.home, 'sqlite-attempts.mjs')
+  const launchLog = join(f.home, 'sqlite-attempts')
+  writeFileSync(
+    preload,
+    `
+    import { DatabaseSync } from 'node:sqlite'
+    import { appendFileSync } from 'node:fs'
+    const original = DatabaseSync.prototype.exec
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === 'BEGIN IMMEDIATE') appendFileSync(${JSON.stringify(launchLog)}, 'begin\\n')
+      return original.call(this, sql)
+    }
+  `,
+  )
+  const writer = new DatabaseSync(f.database)
+  const confirm = ['plan-preview-confirm', f.state, f.root, run, '1', proposed.planDigest]
+  const intake = ['plan-preview', f.state, f.root, f.briefPath, f.manifestPath, f.replyPath]
+  try {
+    writer.exec('BEGIN IMMEDIATE')
+    for (const args of [intake, confirm]) {
+      await t.test(args[0] ?? '', () => {
+        writeFileSync(launchLog, '')
+        const started = performance.now()
+        assert.deepEqual(JSON.parse(call(args, 75, preload)), {
+          kind: 'refusal',
+          reason: 'journal_busy',
+          receipt: null,
+        })
+        assert.equal(readFileSync(launchLog, 'utf8'), 'begin\n')
+        t.diagnostic(
+          'journal_busy; immediate attempts=1; elapsed=' +
+            Math.round(performance.now() - started) +
+            'ms',
+        )
+        assert.deepEqual(f.counts(), [1, 2])
+        f.unchangedGitAndChecks()
+      })
+    }
+  } finally {
+    writer.exec('ROLLBACK')
+    writer.close()
+  }
+  assert.deepEqual(f.counts(), [1, 2])
+  assert.equal(JSON.parse(call(confirm)).receipt.sequence, 3)
+  f.unchangedGitAndChecks()
+})

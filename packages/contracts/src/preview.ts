@@ -189,6 +189,7 @@ export const PreviewRefusal = z.enum([
   'outside_scope',
   'unknown_preview',
   'incompatible_replay',
+  'journal_busy',
   'revision_conflict',
   'planning_pending',
   'planning_timeout',

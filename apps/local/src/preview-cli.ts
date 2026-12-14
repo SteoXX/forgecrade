@@ -191,5 +191,5 @@ export async function previewCli(command: Command, args: string[], application: 
 
 function print(response: PreviewResponseV1) {
   console.log(JSON.stringify(PreviewResponseV1.parse(response)))
-  if (response.kind === 'refusal') process.exitCode = 2
+  if (response.kind === 'refusal') process.exitCode = response.reason === 'journal_busy' ? 75 : 2
 }

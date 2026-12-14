@@ -35,14 +35,12 @@ const schema = [
     BEGIN SELECT RAISE(ABORT,'preview journal is append only'); END`,
 ]
 
-function replayError(error: unknown): never {
-  if (
-    error instanceof Error &&
-    'errcode' in error &&
-    typeof error.errcode === 'number' &&
-    [1, 11, 17, 26].includes(error.errcode & 255)
-  )
-    throw new PreviewError('incompatible_replay')
+function journalError(error: unknown): never {
+  if (error instanceof Error && 'errcode' in error && typeof error.errcode === 'number') {
+    const code = error.errcode & 255
+    if (code === 5) throw new PreviewError('journal_busy')
+    if ([1, 11, 17, 26].includes(code)) throw new PreviewError('incompatible_replay')
+  }
   throw error
 }
 
@@ -86,7 +84,7 @@ export class PreviewJournal {
       if (mode !== 'read') this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL')
     } catch (error) {
       db?.close()
-      replayError(error)
+      journalError(error)
     }
   }
 
@@ -94,10 +92,32 @@ export class PreviewJournal {
     this.#db.close()
   }
 
-  #lastRevision(runId: string) {
-    return this.#db
-      .prepare('SELECT max(revision) AS latest FROM preview_events WHERE run=?')
-      .get(runId)?.latest
+  #runTransaction<T>(
+    runId: string,
+    mode: 'IMMEDIATE' | 'DEFERRED',
+    operation: (latest: number | null) => T,
+  ): T {
+    try {
+      return transaction(this.#db, mode, () => {
+        // The schema makes sequences positive and unique per run, so a contiguous
+        // run has exactly as many events as its largest sequence.
+        const progress = this.#db
+          .prepare(
+            `
+            SELECT count(*) = coalesce(max(sequence),0) AS continuous, max(revision) AS latest
+            FROM preview_events WHERE run=?
+          `,
+          )
+          .get(runId)
+        if (progress?.continuous !== 1) throw new PreviewError('incompatible_replay')
+        const { latest } = progress
+        if (latest !== null && typeof latest !== 'number')
+          throw new PreviewError('incompatible_replay')
+        return operation(latest)
+      })
+    } catch (error) {
+      journalError(error)
+    }
   }
 
   #append({ runId, revision }: PreviewKey, phase: PreviewReceiptV1['phase'], event: unknown) {
@@ -167,26 +187,26 @@ export class PreviewJournal {
       )
       return { intent, outcome, confirmation, receipts }
     } catch (error) {
-      if (error instanceof Error && 'errcode' in error) replayError(error)
+      if (error instanceof Error && 'errcode' in error) journalError(error)
       throw new PreviewError('incompatible_replay')
     }
   }
 
-  lookup(key: PreviewKey) {
-    return this.#read(PreviewKey.parse(key))
+  lookup(raw: PreviewKey) {
+    const key = PreviewKey.parse(raw)
+    return this.#runTransaction(key.runId, 'DEFERRED', () => this.#read(key))
   }
 
   reserve(raw: PreviewIntentV1) {
     const intent = PreviewIntentV1.parse(raw)
     const key = { runId: intent.context.runId, revision: intent.context.revision }
-    return transaction(this.#db, 'IMMEDIATE', () => {
+    return this.#runTransaction(key.runId, 'IMMEDIATE', (latest) => {
       const prior = this.#read(key)
       if (prior) {
         if (previewJson(prior.intent) !== previewJson(intent))
           throw new PreviewError('revision_conflict')
         return false
       }
-      const latest = this.#lastRevision(key.runId)
       if (key.revision !== (typeof latest === 'number' ? latest + 1 : 1))
         throw new PreviewError('revision_conflict')
       if (typeof latest === 'number') {
@@ -207,17 +227,25 @@ export class PreviewJournal {
     })
   }
 
-  finish(key: PreviewKey, outcome: PreviewOutcomeV1) {
-    return transaction(this.#db, 'IMMEDIATE', () => {
+  finish(raw: PreviewKey, outcome: PreviewOutcomeV1) {
+    const key = PreviewKey.parse(raw)
+    return this.#runTransaction(key.runId, 'IMMEDIATE', () => {
       const prior = this.#read(key)
       if (!prior || prior.outcome) throw new PreviewError('revision_conflict')
       this.#append(key, 'outcome', PreviewOutcomeV1.parse(outcome))
-      return this.response(key)
+      return this.#response(key)
     })
   }
 
-  response(key: PreviewKey, includeConfirmation = false): PreviewResponseV1 {
-    const record = this.lookup(key)
+  response(raw: PreviewKey, includeConfirmation = false): PreviewResponseV1 {
+    const key = PreviewKey.parse(raw)
+    return this.#runTransaction(key.runId, 'DEFERRED', () =>
+      this.#response(key, includeConfirmation),
+    )
+  }
+
+  #response(key: PreviewKey, includeConfirmation = false): PreviewResponseV1 {
+    const record = this.#read(key)
     if (!record) throw new PreviewError('unknown_preview')
     if (includeConfirmation && record.confirmation)
       return PreviewResponseV1.parse({
@@ -236,9 +264,8 @@ export class PreviewJournal {
   }
 
   events(runId: string, after: number): PreviewResponseV1 {
-    return transaction(this.#db, 'DEFERRED', () => {
-      if (this.#lastRevision(PreviewId.parse(runId)) === null)
-        throw new PreviewError('unknown_preview')
+    return this.#runTransaction(PreviewId.parse(runId), 'DEFERRED', (latest) => {
+      if (latest === null) throw new PreviewError('unknown_preview')
       const rows = this.#db
         .prepare(
           'SELECT revision,sequence FROM preview_events WHERE run=? AND sequence>? ORDER BY sequence LIMIT 100',
@@ -250,7 +277,7 @@ export class PreviewJournal {
           throw new PreviewError('incompatible_replay')
         let events = byRevision.get(revision)
         if (!events) {
-          events = this.lookup({ runId, revision })?.receipts ?? []
+          events = this.#read({ runId, revision })?.receipts ?? []
           byRevision.set(revision, events)
         }
         const receipt = events.find((event) => event.sequence === sequence)
@@ -261,16 +288,17 @@ export class PreviewJournal {
     })
   }
 
-  confirm(key: PreviewKey, planDigest: string) {
-    return transaction(this.#db, 'IMMEDIATE', () => {
+  confirm(raw: PreviewKey, planDigest: string) {
+    const key = PreviewKey.parse(raw)
+    return this.#runTransaction(key.runId, 'IMMEDIATE', (latest) => {
       const prior = this.#read(key)
       if (!prior) throw new PreviewError('unknown_preview')
-      if (this.#lastRevision(key.runId) !== key.revision || prior.outcome?.kind !== 'proposal')
+      if (latest !== key.revision || prior.outcome?.kind !== 'proposal')
         throw new PreviewError('revision_conflict')
       if (prior.outcome.planDigest !== planDigest) throw new PreviewError('digest_mismatch')
       if (!prior.confirmation)
         this.#append(key, 'confirmation', { version: 1, planDigest, at: this.clock() })
-      return this.response(key, true)
+      return this.#response(key, true)
     })
   }
 }
