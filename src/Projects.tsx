@@ -1,6 +1,8 @@
+import { Work } from './Work'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { FolderGit2, GitBranch, Plus, RefreshCw } from 'lucide-react'
 import {
+  briefs,
   IntakeCommand,
   ProjectList,
   ProjectView,
@@ -15,6 +17,7 @@ import './projects.css'
 const endpoint = '/api/beta/projects'
 const selected = 'forgecrade.project.v1'
 const statuses = {
+  workflow: 'Piano di sviluppo',
   ready: 'Richiesta pronta',
   needs_input: 'Serve un chiarimento',
   checking: 'Controllo in corso',
@@ -26,6 +29,10 @@ const statuses = {
 }
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
+  launch: 'Piano autorizzato',
+  pause: 'Piano sospeso',
+  decide: 'Decisione registrata',
+  step: 'Avanzamento del piano',
   register: 'Progetto registrato',
   configure: 'Profilo configurato',
   reset: 'Profilo ripristinato',
@@ -145,12 +152,18 @@ export default function Projects() {
     void load()
     return () => pending.current?.abort()
   }, [load])
-  const checking = project?.runs.some((run) => run.status === 'checking')
+  const checking = project?.runs.some(
+    (run) =>
+      run.status === 'checking' ||
+      run.workflow?.status === 'running' ||
+      run.workflow?.status === 'approved',
+  )
+  const gated = project?.runs.some((run) => run.workflow?.status === 'gate')
   useEffect(() => {
-    if (!checking || !project || error) return
-    const timer = setTimeout(() => void load(project.id, undefined, true), 800)
+    if ((!checking && !gated) || !project || error || busy) return
+    const timer = setTimeout(() => void load(project.id, undefined, true), checking ? 800 : 5000)
     return () => clearTimeout(timer)
-  }, [checking, project, error, load])
+  }, [checking, gated, busy, project, error, load])
   const disabled = busy || !!error
   async function add(event: FormEvent<HTMLFormElement>) {
     const form = event.currentTarget
@@ -169,8 +182,7 @@ export default function Projects() {
     <section className="projects" aria-label="Progetti Git">
       <div className="between">
         <p>
-          Repository locali · Analisi deterministica e controlli sulla base Git. Nessun agente
-          remoto.
+          Repository locali · Controlli sulla base Git e piani autorizzati per il profilo Testo.
         </p>
         <Button variant="outline" size="sm" disabled={busy} onClick={() => void load()}>
           <RefreshCw /> Rileggi progetti
@@ -255,7 +267,12 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   const base = data.branches.find((b) => b.branch === branch)
   const scope = () => ({ project: data.id, version: data.version, key: crypto.randomUUID() })
   const [invalid, setInvalid] = useState('')
-  const running = data.runs.some((r) => r.status === 'checking')
+  const [template, setTemplate] = useState('')
+  const running = data.runs.some(
+    (r) =>
+      r.status === 'checking' ||
+      (r.workflow && ['running', 'gate', 'approved'].includes(r.workflow.status)),
+  )
   async function start(event: FormEvent<HTMLFormElement>) {
     const fields = values(event)
     const command = IntakeCommand.safeParse({
@@ -284,6 +301,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           disabled={disabled || !run}
           onClick={() => {
             setId(null)
+            setTemplate('')
             setInvalid('')
           }}
         >
@@ -367,7 +385,8 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           run={run}
           send={send}
           scope={scope}
-          disabled={disabled || running || proposed !== data.profile}
+          live={!!data.liveWork}
+          disabled={disabled || (running && !run.workflow) || proposed !== data.profile}
         />
       ) : (
         <form onSubmit={start}>
@@ -398,13 +417,46 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
               {base.node ? ' · Node suggerito dai file nel commit' : ''}
             </small>
           )}
+          {data.profile === 'test' && (
+            <details>
+              <summary>Profilo Testo · richieste per il planner</summary>
+              <p>
+                Solo per il progetto di prova con index.mjs e index.test.mjs nella versione
+                iniziale, senza remoti. Scegli un esempio per sostituire i due campi della bozza.
+              </p>
+              <label>
+                Esempio di richiesta
+                <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+                  <option value="">Testo libero</option>
+                  {briefs.map((b, i) => (
+                    <option key={b.request} value={i}>
+                      {b.request}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </details>
+          )}
           <label>
             Richiesta originale
-            <textarea name="request" required maxLength={4000} rows={3} />
+            <textarea
+              key={'request' + template}
+              defaultValue={template ? briefs[Number(template)]?.request : ''}
+              name="request"
+              required
+              maxLength={4000}
+              rows={3}
+            />
           </label>
           <label>
             Criteri di accettazione
-            <textarea name="criteria" rows={2} maxLength={2000} />
+            <textarea
+              key={'criteria' + template}
+              defaultValue={template ? briefs[Number(template)]?.criterion : ''}
+              name="criteria"
+              rows={2}
+              maxLength={2000}
+            />
           </label>
           <label>
             Domanda bloccante (facoltativa)
@@ -458,11 +510,13 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
   )
 }
 function Run({
+  live,
   run,
   scope,
   send,
   disabled,
 }: {
+  live: boolean
   run: IntakeRun
   scope: () => { project: string; version: number; key: string }
   send: Send
@@ -516,6 +570,7 @@ function Run({
       <p>
         Profilo · <code>{profileCommands[profile]}</code>
       </p>
+      <Work run={run} live={live} send={send} scope={scope} disabled={disabled} />
       {run.status === 'ready' && profile !== 'intake' && (
         <>
           <small>

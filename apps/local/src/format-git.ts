@@ -58,9 +58,13 @@ export function original(repo: string, base: string, historical = false) {
   ensure(
     git(repo, ['rev-parse', '--show-toplevel']) === repo &&
       git(repo, ['symbolic-ref', 'HEAD']) === 'refs/heads/main' &&
-      git(repo, ['rev-parse', 'HEAD']) === base &&
       git(repo, ['remote']) === '',
   )
+  if (historical && git(repo, ['rev-parse', 'HEAD']) !== base) {
+    git(repo, ['merge-base', '--is-ancestor', base, 'HEAD'])
+    return { draftChanged: true }
+  }
+  ensure(git(repo, ['rev-parse', 'HEAD']) === base)
   try {
     ensure(
       git(repo, ['status', '--porcelain', '--ignored', '--untracked-files=all']) ===

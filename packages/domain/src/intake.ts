@@ -1,3 +1,4 @@
+import { advanceWork, proposeWork, runningWork, sameWork, validateWork } from './workflow.js'
 import type { IntakeRun, ProjectEvent, ProjectView } from '@forgecrade/contracts'
 import { Conflict } from './conflict.js'
 
@@ -33,7 +34,10 @@ export function projectState(
     requireState(
       entry.id === data.project &&
         version === state.version + 1 &&
-        (data.action === 'result' || data.version === state.version),
+        (data.action === 'result' ||
+          data.action === 'step' ||
+          data.version === state.version ||
+          (data.action === 'pause' && data.version < state.version)),
     )
     state.version = version
     const kind = data.action
@@ -44,7 +48,7 @@ export function projectState(
       case 'configure': {
         requireState(data.action === 'reset' || data.profile !== state.profile)
         for (const run of runs.values()) {
-          requireState(run.status !== 'checking')
+          requireState(run.status !== 'checking' && !runningWork(run))
           if (run.status === 'ready' || run.status === 'needs_input') run.status = 'superseded'
         }
         configuration = version
@@ -72,6 +76,8 @@ export function projectState(
         }
         run.pending = pending(run)
         if (run.pending) run.status = 'needs_input'
+        const proposal = proposeWork(run)
+        if (proposal) run.proposal = proposal
         runs.set(run.id, run)
         break
       }
@@ -80,7 +86,59 @@ export function projectState(
         requireState(!!run && run.status === 'needs_input' && run.configuration === configuration)
         run.answers.push({ id: data.key, question: run.pending, answer: data.answer, at })
         run.pending = pending(run)
-        if (!run.pending) run.status = 'ready'
+        if (!run.pending) {
+          run.status = 'ready'
+          const proposal = proposeWork(run)
+          if (proposal) run.proposal = proposal
+        }
+        break
+      }
+      case 'launch': {
+        const run = runs.get(data.run)
+        requireState(
+          !!run &&
+            run.status === 'ready' &&
+            run.sha === data.sha &&
+            run.configuration === configuration &&
+            run.profile === 'test' &&
+            state.profile === run.profile,
+        )
+        requireState(
+          !Array.from(runs.values()).some((r) => r.status === 'checking' || runningWork(r)),
+        )
+        const plan = validateWork(run, data.plan)
+        requireState(sameWork(plan, run.proposal))
+        run.workflow = {
+          mode: data.mode,
+          plan,
+          attempts: [],
+          launchVersion: version,
+          startedAt: at,
+          status: 'running',
+        }
+        run.status = 'workflow'
+        break
+      }
+      case 'pause':
+      case 'decide':
+      case 'step': {
+        const run = runs.get(data.run)
+        requireState(!!run && !!run.workflow && run.configuration === configuration)
+        if (data.action === 'step') advanceWork(run, data.step, at)
+        else if (data.action === 'pause') {
+          // Reservations can advance the journal between rendering and stopping this run.
+          requireState(
+            run.workflow.status === 'running' && data.version >= run.workflow.launchVersion,
+          )
+          advanceWork(run, { kind: 'hold', reason: 'stopped' }, at)
+        } else {
+          requireState(
+            run.workflow.status === 'gate' &&
+              sameWork(run.workflow.gate, data.gate) &&
+              at < data.gate.expiresAt,
+          )
+          run.workflow.status = data.choice === 'approve' ? 'approved' : 'rejected'
+        }
         break
       }
       case 'authorize': {
@@ -93,7 +151,9 @@ export function projectState(
             run.profile === data.profile &&
             state.profile === data.profile,
         )
-        requireState(!Array.from(runs.values()).some((r) => r.status === 'checking'))
+        requireState(
+          !Array.from(runs.values()).some((r) => r.status === 'checking' || runningWork(r)),
+        )
         run.status = 'checking'
         run.authorization = data.key
         break

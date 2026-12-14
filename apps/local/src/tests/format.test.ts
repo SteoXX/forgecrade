@@ -272,6 +272,19 @@ test('Minutes rejection is final and the checkout remains dirty', async (t) => {
   assert.equal(historical.draftChanged, true)
   assert.equal(historical.gate, undefined)
   assert.equal(historical.evidence?.candidate, gate.candidate)
+  git('add', 'format.mjs')
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    'commit',
+    '-qm',
+    'New draft',
+  )
+  assert.equal(service().view().status, 'rejected')
+  assert.equal(service().view().draftChanged, true)
+  assert.equal(service().view().gate, undefined)
 })
 
 test('Minutes detects edits within scope after review', async (t) => {

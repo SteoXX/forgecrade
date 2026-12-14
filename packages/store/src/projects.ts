@@ -8,6 +8,7 @@ import {
   Registration,
   StoredProject,
   type CheckResult,
+  type WorkStep,
 } from '@forgecrade/contracts'
 import { Conflict, projectState } from '@forgecrade/domain'
 import { transaction } from './migrations.js'
@@ -52,9 +53,15 @@ export class ProjectJournal {
   read(root: string, id: string) {
     return readProject(this.db, root, id)
   }
-  private append(root: string, data: ProjectEvent['data']) {
+  step(root: string, project: string, run: string, make: (at: number) => WorkStep['step']) {
+    return this.write(() => {
+      const at = this.clock()
+      return this.append(root, { action: 'step', project, run, step: make(at) }, at)
+    })
+  }
+  private append(root: string, data: ProjectEvent['data'], at = this.clock()) {
     const { entry, events } = this.read(root, data.project)
-    const event = ProjectEvent.parse({ version: events.length + 2, at: this.clock(), data })
+    const event = ProjectEvent.parse({ version: events.length + 2, at, data })
     const next = projectState(entry, [...events, event])
     this.db
       .prepare('INSERT INTO project_events(project,version,at,key,body) VALUES(?,?,?,?,?)')

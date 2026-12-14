@@ -16,6 +16,8 @@ Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutt
 
 Per registrare più repository locali e avviare richieste con controlli opzionali sulla base Git, segui la [guida Progetti Git](docs/M7.md).
 
+Per eseguire un piano di sviluppo con due worker, QA, review e consegna su ref locale, segui la [guida Profilo Testo](docs/M8.md).
+
 Per avviare Invoice Toy dalla Dashboard con il provider reale, segui la [guida T3 e Codex](docs/LOCAL-T3.md).
 
 Per provare la scrittura di codice e test in un worktree dedicato, segui la [guida Minutes](docs/M6.md).

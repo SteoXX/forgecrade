@@ -120,3 +120,45 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.work {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  padding: clamp(12px, 2vw, 22px);
+  background: var(--soft);
+  border-radius: 10px;
+}
+.work > ol {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+}
+.work > ol > li {
+  display: grid;
+  grid-template-columns: 1fr 1.5fr 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  background: var(--panel);
+  border-radius: 6px;
+}
+.work details {
+  border-top: 1px solid var(--stroke);
+}
+.work > button {
+  justify-self: start;
+}
+@media (max-width: 680px) {
+  .work > ol > li {
+    grid-template-columns: 1fr 1fr;
+  }
+  .work > ol code {
+    grid-column: 1/-1;
+  }
+}
+.work pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
