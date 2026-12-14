@@ -5,10 +5,10 @@ async function main(args: string[]) {
   const [command, caseId, repo, sha, checkId] = args
   if (caseId !== 'q1' && caseId !== 'q2') throw new Error('Invalid case')
   if (command === 'manifest' && args.length === 2) {
-    console.log(canonical(manifest(caseId)))
+    process.stdout.write(canonical(manifest(caseId)))
   } else if (command === 'generate' && args.length === 3 && repo) {
     generate(repo)
-    console.log(canonical(manifest(caseId).case))
+    process.stdout.write(canonical(manifest(caseId).case))
   } else if (
     command === 'check' &&
     args.length === 5 &&
@@ -17,7 +17,7 @@ async function main(args: string[]) {
     (checkId === 'unit' || checkId === 'cli' || checkId === 'legacy' || checkId === 'sealed')
   ) {
     const verdict = await check(repo, sha, caseId, checkId)
-    console.log(canonical(verdict))
+    process.stdout.write(canonical(verdict))
     process.exitCode = { pass: 0, fail: 1, timeout: 124, error: 2, skipped: 2 }[
       verdict.receipt.status
     ]

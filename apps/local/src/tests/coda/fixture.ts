@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { env, gitOptions } from '@forgecrade/runtime'
 
@@ -16,18 +16,27 @@ export interface CaseV1 {
   environmentDigest: string
 }
 
-export interface CheckV1 {
+type Progress = { passed: null; total: number | null } | { passed: number; total: number }
+
+export type CheckOutcome =
+  | { status: 'pass'; exitCode: 0; passed: number; total: number; reason: null }
+  | { status: 'fail'; exitCode: 1; passed: number; total: number; reason: 'assertions_failed' }
+  | ({ status: 'timeout'; exitCode: null; reason: 'deadline' | 'suite_timeout' } & Progress)
+  | ({
+      status: 'error'
+      exitCode: number | null
+      reason:
+        'aborted' | 'invalid_snapshot' | 'output_limit' | 'sandbox_or_process' | 'unverified_tap'
+    } & Progress)
+  | { status: 'skipped'; exitCode: null; passed: null; total: null; reason: 'aborted' }
+
+export type CheckV1 = CheckOutcome & {
   version: 1
   caseId: CaseId
   candidateSha: string
   suiteDigest: string
   checkId: string
-  status: 'pass' | 'fail' | 'timeout' | 'error' | 'skipped'
-  exitCode: number | null
-  passed: number | null
-  total: number | null
   durationMs: number | null
-  reason: string | null
 }
 
 export function canonical(value: unknown): string {
@@ -197,8 +206,26 @@ export const briefs = {
   },
 }
 
+function realDirectory(path: string) {
+  const resolved = resolve(path)
+  if (
+    path.split('/').includes('..') ||
+    realpathSync.native(path) !== resolved ||
+    !lstatSync(resolved).isDirectory()
+  ) {
+    throw new Error('Expected canonical Coda directory')
+  }
+  return resolved
+}
+
 export function generate(destination: string) {
   const repo = resolve(destination)
+  if (
+    destination.split('/').includes('..') ||
+    realDirectory(dirname(destination)) !== dirname(repo)
+  ) {
+    throw new Error('Expected Coda destination in a real parent')
+  }
   mkdirSync(repo, { mode: 0o700 })
   git(repo, 'init', '--quiet', '--initial-branch=main', '--object-format=sha1', '--template=')
   mkdirSync(join(repo, 'src'))
@@ -211,7 +238,16 @@ export function generate(destination: string) {
   return sha
 }
 
-export function stageCommit(repo: string, sha: string, stage: string) {
+export function readCommit(path: string, sha: string) {
+  const repo = realDirectory(path)
+  const gitDir = realDirectory(join(repo, '.git'))
+  if (
+    git(repo, 'rev-parse', '--show-toplevel') !== repo ||
+    git(repo, 'rev-parse', '--path-format=absolute', '--git-dir') !== gitDir ||
+    git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== gitDir
+  ) {
+    throw new Error('Expected Coda Git root')
+  }
   if (!fullSha.test(sha) || git(repo, 'cat-file', '-t', sha) !== 'commit' || git(repo, 'remote')) {
     throw new Error('Invalid Coda commit')
   }
@@ -219,6 +255,7 @@ export function stageCommit(repo: string, sha: string, stage: string) {
   const tree = gitBytes(repo, 'ls-tree', '-rz', '--full-tree', sha).toString('utf8').split('\0')
   if (tree.pop() !== '' || tree.length !== files.length) throw new Error('Invalid Coda tree')
   const pending = new Set(files)
+  const snapshot = new Map<string, Buffer>()
   for (const entry of tree) {
     const match = /^100644 blob ([a-f0-9]{40})\t([^\n]+)$/.exec(entry)
     const oid = match?.[1]
@@ -230,10 +267,9 @@ export function stageCommit(repo: string, sha: string, stage: string) {
       .update(body)
       .digest('hex')
     if (body.length > 8192 || actual !== oid) throw new Error('Invalid Coda blob')
-    const target = join(stage, file)
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, body)
+    snapshot.set(file, body)
   }
+  return snapshot
 }
 
 export function scriptDigest(url: string) {

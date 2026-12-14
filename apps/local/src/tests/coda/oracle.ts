@@ -1,8 +1,9 @@
 import { execFile, execFileSync } from 'node:child_process'
+import { addAbortListener } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { env } from '@forgecrade/runtime'
 import {
   baseSha,
@@ -14,10 +15,11 @@ import {
   fullSha,
   git,
   scriptDigest,
-  stageCommit,
+  readCommit,
   visible,
   type CaseId,
   type CaseV1,
+  type CheckOutcome,
   type CheckV1,
 } from './fixture.js'
 
@@ -137,24 +139,18 @@ export const environment = {
   sandbox: 'private namespaces; read-only /usr and /check; no host environment',
 }
 
+const oracle = scriptDigest(import.meta.url)
+
+function visibleDigest(checkId: keyof typeof visible, hash: (file: string) => string | undefined) {
+  const command = visible[checkId]
+  return digest(canonical({ files: command.slice(1).map(hash), command, oracle }))
+}
+
 export function manifest(caseId: CaseId) {
-  const oracle = scriptDigest(import.meta.url)
   const brief = briefs[caseId]
   const visibleChecks = {
-    unit: digest(
-      canonical({
-        files: [fixtureHashes['test/select.test.mjs'], fixtureHashes['test/summary.test.mjs']],
-        command: visible.unit,
-        oracle,
-      }),
-    ),
-    cli: digest(
-      canonical({
-        files: [fixtureHashes['test/cli.test.mjs']],
-        command: visible.cli,
-        oracle,
-      }),
-    ),
+    unit: visibleDigest('unit', (file) => fixtureHashes[file]),
+    cli: visibleDigest('cli', (file) => fixtureHashes[file]),
   }
   const suite = {
     files,
@@ -186,16 +182,26 @@ export function manifest(caseId: CaseId) {
   return { case: record, brief, suite, environment, fixtureHashes }
 }
 
-type Run =
-  | { status: 'exited'; exitCode: number; stdout: string; stderr: string }
-  | { status: 'timeout' | 'error'; exitCode: number | null; reason: string }
+type Stopped =
+  | Pick<Extract<CheckOutcome, { status: 'timeout' }>, 'status' | 'exitCode' | 'reason'>
+  | Pick<Extract<CheckOutcome, { status: 'error' }>, 'status' | 'exitCode' | 'reason'>
+
+type Run = { status: 'exited'; exitCode: number; stdout: string; stderr: string } | Stopped
 
 // Unlike the shared profile runner, this probe feeds stdin and reports the cause of termination.
-function run(stage: string, args: string[], input: string, timeout: number): Promise<Run> {
+function run(
+  stage: string,
+  args: string[],
+  input: string,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<Run> {
+  if (signal?.aborted)
+    return Promise.resolve({ status: 'error', exitCode: null, reason: 'aborted' })
   if (timeout <= 0)
     return Promise.resolve({ status: 'timeout', exitCode: null, reason: 'suite_timeout' })
   return new Promise((resolve) => {
-    let expired = false
+    let stop: Stopped | undefined
     const child = execFile(
       '/usr/bin/bwrap',
       [
@@ -241,8 +247,9 @@ function run(stage: string, args: string[], input: string, timeout: number): Pro
       },
       (error, stdout, stderr) => {
         clearTimeout(timer)
+        abort?.[Symbol.dispose]()
+        if (stop) return resolve(stop)
         const exitCode = error ? (typeof error.code === 'number' ? error.code : null) : 0
-        if (expired) return resolve({ status: 'timeout', exitCode, reason: 'deadline' })
         if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
           return resolve({ status: 'error', exitCode, reason: 'output_limit' })
         }
@@ -259,9 +266,17 @@ function run(stage: string, args: string[], input: string, timeout: number): Pro
         })
       },
     )
+    const terminate = (outcome: Stopped) => {
+      if (!stop && child.kill('SIGKILL')) stop = outcome
+    }
     const timer = setTimeout(() => {
-      expired = child.kill('SIGKILL')
+      terminate({ status: 'timeout', exitCode: null, reason: 'deadline' })
     }, timeout)
+    const abort =
+      signal &&
+      addAbortListener(signal, () => {
+        terminate({ status: 'error', exitCode: null, reason: 'aborted' })
+      })
     child.stdin?.on('error', () => {
       /* An early child exit is classified by the callback. */
     })
@@ -269,33 +284,22 @@ function run(stage: string, args: string[], input: string, timeout: number): Pro
   })
 }
 
-type Score = Pick<CheckV1, 'status' | 'exitCode' | 'passed' | 'total' | 'reason'>
-type Count = { criterion: string; passed: number | null; total: number }
+type Count = { criterion: string; passed: number | null; total: number; completed: number }
 type Verdict = { receipt: CheckV1; criteria: Count[] }
 
-function counts(passed: number, total: number, exitCode: number): Score {
-  return {
-    status: passed === total ? 'pass' : 'fail',
-    exitCode,
-    passed,
-    total,
-    reason: passed === total ? null : 'assertions_failed',
-  }
+function counts(passed: number, total: number): CheckOutcome {
+  return passed === total
+    ? { status: 'pass', exitCode: 0, passed, total, reason: null }
+    : { status: 'fail', exitCode: 1, passed, total, reason: 'assertions_failed' }
 }
 
-function interrupted(result: Exclude<Run, { status: 'exited' }>, total: number | null): Score {
-  return {
-    status: result.status,
-    exitCode: result.exitCode,
-    passed: null,
-    total,
-    reason: result.reason,
-  }
-}
-
-async function visibleScore(stage: string, check: keyof typeof visible): Promise<Score> {
-  const result = await run(stage, visible[check], '', timeoutMs)
-  if (result.status !== 'exited') return interrupted(result, null)
+async function visibleScore(
+  stage: string,
+  check: keyof typeof visible,
+  signal?: AbortSignal,
+): Promise<CheckOutcome> {
+  const result = await run(stage, visible[check], '', timeoutMs, signal)
+  if (result.status !== 'exited') return { ...result, passed: null, total: null }
   const passed = Number(/^# pass (\d+)$/m.exec(result.stdout)?.[1])
   const total = Number(/^# tests (\d+)$/m.exec(result.stdout)?.[1])
   const failed = Number(/^# fail (\d+)$/m.exec(result.stdout)?.[1])
@@ -316,7 +320,7 @@ async function visibleScore(stage: string, check: keyof typeof visible): Promise
       reason: 'unverified_tap',
     }
   }
-  return counts(passed, total, result.exitCode)
+  return counts(passed, total)
 }
 
 function matches(result: Extract<Run, { status: 'exited' }>, vector: Vector) {
@@ -334,15 +338,20 @@ function matches(result: Extract<Run, { status: 'exited' }>, vector: Vector) {
   }
 }
 
-async function externalScore(stage: string, vectors: Vector[]) {
-  const criteria = new Map<string, { passed: number; total: number }>()
+async function externalScore(stage: string, vectors: Vector[], signal?: AbortSignal) {
+  const criteria = new Map<string, Omit<Count, 'criterion'>>()
   for (const { criterion } of vectors) {
-    const current = criteria.get(criterion) ?? { passed: 0, total: 0 }
+    const current = criteria.get(criterion) ?? { passed: null, total: 0, completed: 0 }
     current.total++
     criteria.set(criterion, current)
   }
+  const tally = (score: CheckOutcome) => ({
+    score,
+    criteria: Array.from(criteria, ([criterion, count]) => ({ criterion, ...count })),
+  })
   const start = performance.now()
   let passed = 0
+  let completed = 0
   for (const vector of vectors) {
     const budget = Math.min(timeoutMs, suiteTimeoutMs - Math.ceil(performance.now() - start))
     const result = await run(
@@ -350,27 +359,20 @@ async function externalScore(stage: string, vectors: Vector[]) {
       ['cli.mjs', ...vector.args],
       JSON.stringify(vector.input),
       budget,
+      signal,
     )
     if (result.status !== 'exited') {
-      return {
-        score: interrupted(result, vectors.length),
-        criteria: Array.from(criteria, ([criterion, { total }]) => ({
-          criterion,
-          total,
-          passed: null,
-        })),
-      }
+      return tally({ ...result, passed: completed ? passed : null, total: vectors.length })
     }
     const current = criteria.get(vector.criterion)
-    if (current && matches(result, vector)) {
-      current.passed++
-      passed++
-    }
+    if (!current) throw new Error('Unexpected criterion')
+    const hit = Number(matches(result, vector))
+    current.completed++
+    current.passed = (current.passed ?? 0) + hit
+    completed++
+    passed += hit
   }
-  return {
-    score: counts(passed, vectors.length, passed === vectors.length ? 0 : 1),
-    criteria: Array.from(criteria, ([criterion, count]) => ({ criterion, ...count })),
-  }
+  return tally(counts(passed, vectors.length))
 }
 
 export type CheckId = keyof typeof visible | 'legacy' | 'sealed'
@@ -380,37 +382,65 @@ export async function check(
   candidateSha: string,
   caseId: CaseId,
   checkId: CheckId,
+  signal?: AbortSignal,
 ): Promise<Verdict> {
   if (!fullSha.test(candidateSha)) throw new Error('Expected full candidate SHA')
   const { suite } = manifest(caseId)
+  const visibleCheck = checkId === 'unit' || checkId === 'cli'
+  // Before staging, no candidate test bytes have been observed.
+  let suiteDigest = visibleCheck
+    ? digest(canonical({ files: null, command: visible[checkId], oracle }))
+    : suite.suites[checkId]
   const start = performance.now()
-  const finish = (score: Score, criteria: Count[] = []): Verdict => ({
+  const finish = (score: CheckOutcome, criteria: Count[] = []): Verdict => ({
     receipt: {
       version: 1,
       caseId,
       candidateSha,
       checkId,
-      suiteDigest: suite.suites[checkId],
-      durationMs: Math.round(performance.now() - start),
+      suiteDigest,
+      durationMs: score.status === 'skipped' ? null : Math.round(performance.now() - start),
       ...score,
     },
     criteria,
   })
+  if (signal?.aborted) {
+    return finish({
+      status: 'skipped',
+      exitCode: null,
+      passed: null,
+      total: null,
+      reason: 'aborted',
+    })
+  }
+  let snapshot: ReturnType<typeof readCommit>
+  try {
+    snapshot = readCommit(repo, candidateSha)
+  } catch {
+    return finish({
+      status: 'error',
+      exitCode: null,
+      passed: null,
+      total: null,
+      reason: 'invalid_snapshot',
+    })
+  }
   const stage = mkdtempSync(join(tmpdir(), 'forgecrade-coda-check-'))
   try {
-    try {
-      stageCommit(repo, candidateSha, stage)
-    } catch {
-      return finish({
-        status: 'error',
-        exitCode: null,
-        passed: null,
-        total: null,
-        reason: 'invalid_snapshot',
-      })
+    for (const [file, body] of snapshot) {
+      const target = join(stage, file)
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, body)
     }
-    if (checkId === 'unit' || checkId === 'cli') return finish(await visibleScore(stage, checkId))
-    const result = await externalScore(stage, checkId === 'legacy' ? legacy : sealed[caseId])
+    if (visibleCheck) {
+      suiteDigest = visibleDigest(checkId, (file) => digest(readFileSync(join(stage, file))))
+      return finish(await visibleScore(stage, checkId, signal))
+    }
+    const result = await externalScore(
+      stage,
+      checkId === 'legacy' ? legacy : sealed[caseId],
+      signal,
+    )
     return finish(result.score, result.criteria)
   } finally {
     rmSync(stage, { recursive: true, force: true })
