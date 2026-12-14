@@ -1,0 +1,681 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test, { type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  CaseV1,
+  PlanV1,
+  PreviewBriefV1,
+  PreviewContextV1,
+  PreviewManifestV1,
+  PreviewResponseV1,
+} from '@forgecrade/contracts'
+import { previewDigest, previewJson, previewPlan } from '@forgecrade/domain'
+import { env } from '@forgecrade/runtime'
+import { PreviewJournal } from '@forgecrade/store'
+import { planPreview, PreviewProjects } from '../preview.js'
+
+const cli = fileURLToPath(new URL('../cli.js', import.meta.url))
+const application = fileURLToPath(new URL('../../../../', import.meta.url))
+const limits = {
+  maxNodes: 3,
+  maxAuthors: 2,
+  maxAttempts: 9,
+  maxCorrections: 2,
+  planningMs: 180_000,
+  executionMs: 720_000,
+}
+const paths = [
+  'cli.mjs',
+  'src/select.mjs',
+  'src/summary.mjs',
+  'test/cli.test.mjs',
+  'test/select.test.mjs',
+  'test/summary.test.mjs',
+]
+const synthetic = {
+  'cli.mjs': 'export const entry = true\n',
+  'src/select.mjs': 'export const select = (jobs) => jobs\n',
+  'src/summary.mjs': 'export const summary = (jobs) => jobs.length\n',
+  'test/cli.test.mjs': 'throw new Error("never execute a check")\n',
+  'test/select.test.mjs': 'throw new Error("never execute a check")\n',
+  'test/summary.test.mjs': 'throw new Error("never execute a check")\n',
+}
+const gitEnv = {
+  ...env,
+  GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+  GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+}
+
+function fixture(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), 'forge-preview-'))
+  t.after(() => rmSync(home, { force: true, recursive: true }))
+  const root = join(home, 'projects')
+  const repo = join(root, 'Coda')
+  const state = join(home, 'private')
+  const database = join(state, 'preview.sqlite')
+  const briefPath = join(home, 'brief.json')
+  const manifestPath = join(home, 'manifest.json')
+  const replyPath = join(home, 'reply.json')
+  mkdirSync(repo, { recursive: true })
+  function git(...args: string[]) {
+    const result = spawnSync(
+      '/usr/bin/git',
+      ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args],
+      { cwd: repo, env: gitEnv, encoding: 'utf8' },
+    )
+    assert.equal(result.status, 0)
+    return result.stdout.trimEnd()
+  }
+  git('init', '-q', '--template=', '--object-format=sha1', '-b', 'main')
+  for (const [file, contents] of Object.entries(synthetic)) {
+    const dest = join(repo, file)
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, contents)
+  }
+  git('add', '.')
+  git('commit', '-qm', 'Fixture')
+  const baseSha = git('rev-parse', 'HEAD')
+  const brief = PreviewBriefV1.parse({
+    version: 1,
+    runId: 'status-filter',
+    revision: 1,
+    caseId: 'coda-status',
+    project: 'Coda',
+    branch: 'main',
+    baseSha,
+    objective: 'Filtrare lavori per stato e sommare i minuti.',
+    constraints: ['Preservare stdout senza opzioni.'],
+    criteria: [
+      { id: 'selection', text: 'Mantenere gli ID in ordine di ingresso.' },
+      { id: 'summary', text: 'Sommare i minuti filtrati.' },
+      { id: 'cli', text: 'Lasciare intatto il comportamento senza opzioni.' },
+    ],
+  })
+  const checkSentinel = join(home, 'check-effect')
+  const manifest = PreviewManifestV1.parse({
+    version: 1,
+    profile: 'm17-preview-v1',
+    caseId: brief.caseId,
+    environmentDigest: previewDigest('synthetic environment'),
+    suites: {
+      visibleDigest: previewDigest('visible suite'),
+      sealedDigest: previewDigest('sealed suite'),
+    },
+    files: paths.map((path) => ({ path, writable: true })),
+    // If executed, either declared command leaves a measurable effect outside Git.
+    checks: [
+      { id: 'unit', argv: ['touch', 'check-effect'], timeoutMs: 1000 },
+      { id: 'cli', argv: ['touch', 'check-effect'], timeoutMs: 2000 },
+    ],
+    limits,
+  })
+  function writeInputs(updatedBrief = brief, updatedManifest = manifest) {
+    writeFileSync(briefPath, JSON.stringify(updatedBrief, null, 2))
+    writeFileSync(manifestPath, JSON.stringify(updatedManifest))
+    return {
+      brief: updatedBrief,
+      manifest: updatedManifest,
+      briefDigest: previewDigest(readFileSync(briefPath)),
+      suiteDigest: previewDigest(readFileSync(manifestPath)),
+    }
+  }
+  const input = writeInputs()
+  function counts() {
+    const db = new DatabaseSync(database, { readOnly: true })
+    try {
+      return db
+        .prepare('SELECT sequence FROM preview_events ORDER BY run,revision,sequence')
+        .all()
+        .map(({ sequence }) => sequence)
+    } finally {
+      db.close()
+    }
+  }
+  function inventory() {
+    return {
+      index: previewDigest(readFileSync(join(repo, '.git', 'index'))),
+      status: git('status', '--porcelain=v1', '-uall'),
+      refs: git('show-ref'),
+      objects: git('count-objects', '-v'),
+      worktrees: git('worktree', 'list', '--porcelain'),
+      files: Object.keys(synthetic).map((path) => previewDigest(readFileSync(join(repo, path)))),
+    }
+  }
+  const before = inventory()
+  function zeroEffects() {
+    assert.deepEqual(inventory(), before)
+    assert.throws(() => readFileSync(checkSentinel), { code: 'ENOENT' })
+    assert.throws(() => readFileSync(join(repo, 'check-effect')), { code: 'ENOENT' })
+  }
+  return {
+    home,
+    root,
+    repo,
+    state,
+    database,
+    briefPath,
+    manifestPath,
+    replyPath,
+    brief,
+    manifest,
+    input,
+    writeInputs,
+    counts,
+    inventory,
+    zeroEffects,
+    git,
+  }
+}
+
+function call(args: string[], status = 0, preload?: string) {
+  const result = spawnSync(
+    process.execPath,
+    ['--no-warnings', ...(preload ? ['--import', preload] : []), cli, ...args],
+    {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    },
+  )
+  assert.equal(result.status, status, result.stderr || result.stdout)
+  assert.equal(result.stderr, '')
+  return result.stdout
+}
+
+function joinPlan(context: PreviewContextV1) {
+  return PlanV1.parse({
+    version: 1,
+    runId: context.runId,
+    revision: context.revision,
+    case: context.case,
+    policyDigest: context.policyDigest,
+    limits: context.limits,
+    nodes: [
+      {
+        id: 'pack-cli',
+        needs: ['choose-status', 'total-minutes'],
+        reads: ['src/select.mjs', 'src/summary.mjs'],
+        writes: ['cli.mjs', 'test/cli.test.mjs'],
+        criteria: ['cli'],
+        checkIds: ['cli'],
+      },
+      {
+        id: 'choose-status',
+        needs: [],
+        reads: [],
+        writes: ['src/select.mjs', 'test/select.test.mjs'],
+        criteria: ['selection'],
+        checkIds: ['unit'],
+      },
+      {
+        id: 'total-minutes',
+        needs: [],
+        reads: [],
+        writes: ['src/summary.mjs', 'test/summary.test.mjs'],
+        criteria: ['summary'],
+        checkIds: ['unit'],
+      },
+    ],
+  })
+}
+
+test('CLI replays identical bytes after restart and confirms only the exact preview digest', (t) => {
+  const f = fixture(t)
+  const { state, root, briefPath, manifestPath, replyPath } = f
+  const guard = join(f.home, 'guard.mjs')
+  const launchLog = join(f.home, 'unexpected-launch')
+  writeFileSync(
+    guard,
+    `
+    import children from 'node:child_process'
+    import threads from 'node:worker_threads'
+    import { writeFileSync } from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    function blocked() {
+      writeFileSync(${JSON.stringify(launchLog)}, 'launch')
+      throw new Error('Unexpected launch')
+    }
+    const original = children.execFile
+    children.execFile = (file, args, ...rest) =>
+      file === '/usr/bin/git' && args.some((arg) =>
+        ['rev-parse', 'remote', 'show-ref', 'ls-tree', 'cat-file'].includes(arg))
+        ? original(file, args, ...rest)
+        : blocked()
+    for (const method of ['exec', 'execSync', 'execFileSync', 'fork', 'spawn', 'spawnSync'])
+      children[method] = blocked
+    threads.Worker = blocked
+    syncBuiltinESMExports()
+  `,
+  )
+  const run = (args: string[], status = 0) => call(args, status, guard)
+  const contextOutput = run(['plan-preview-context', root, briefPath, manifestPath])
+  assert.equal(contextOutput.includes(f.home), false)
+  assert.equal(contextOutput.includes('sealedDigest'), false)
+  assert.equal(contextOutput.includes('never execute a check'), false)
+  const packet = JSON.parse(contextOutput) as { context: unknown; contextDigest: string }
+  const context = PreviewContextV1.parse(packet.context)
+  assert.deepEqual(context.case, {
+    version: 1,
+    caseId: f.brief.caseId,
+    baseSha: f.brief.baseSha,
+    briefDigest: f.input.briefDigest,
+    suiteDigest: f.input.suiteDigest,
+    environmentDigest: f.manifest.environmentDigest,
+  })
+  assert.equal(context.files[0]?.digest, previewDigest(synthetic['cli.mjs']))
+  const plan = joinPlan(context)
+  writeFileSync(
+    replyPath,
+    JSON.stringify({
+      version: 1,
+      kind: 'proposal',
+      contextDigest: packet.contextDigest,
+      plan,
+    }),
+  )
+  const create = ['plan-preview', state, root, briefPath, manifestPath, replyPath]
+  const read = ['plan-preview-read', state, context.runId, '1']
+  const fresh = run(create)
+  const proposed = PreviewResponseV1.parse(JSON.parse(fresh))
+  assert.equal(proposed.kind, 'proposal')
+  assert.deepEqual(proposed.order, ['choose-status', 'total-minutes', 'pack-cli'])
+  assert.match(proposed.planDigest, /^[0-9a-f]{64}$/)
+  unlinkSync(replyPath)
+  assert.equal(run(read), fresh)
+  assert.equal(run(create), fresh)
+  f.zeroEffects()
+  assert.deepEqual(f.counts(), [1, 2])
+  const confirm = ['plan-preview-confirm', state, root, context.runId, '1']
+  assert.equal(JSON.parse(run([...confirm, 'f'.repeat(64)], 2)).reason, 'digest_mismatch')
+  assert.deepEqual(f.counts(), [1, 2])
+  const confirmed = run([...confirm, proposed.planDigest])
+  assert.deepEqual(JSON.parse(confirmed), {
+    kind: 'result',
+    status: 'preview_confirmed',
+    planDigest: proposed.planDigest,
+    receipt: { ...proposed.receipt, sequence: 3 },
+  })
+  assert.equal(run([...confirm, proposed.planDigest]), confirmed)
+  assert.equal(run(read), fresh)
+  assert.deepEqual(f.counts(), [1, 2, 3])
+  f.zeroEffects()
+  assert.throws(() => readFileSync(launchLog), { code: 'ENOENT' })
+  const reopened = PreviewResponseV1.parse(JSON.parse(run(read)))
+  assert.equal(reopened.kind, 'proposal')
+  t.diagnostic(
+    'join=3 nodes; before=' +
+      proposed.planDigest +
+      '; after=' +
+      reopened.planDigest +
+      '; preview byte-identical; work/check/ref effects=0/0/0',
+  )
+})
+
+test('the same planner boundary accepts a linear transfer with different IDs and criteria', async (t) => {
+  const f = fixture(t)
+  const brief = {
+    ...f.brief,
+    caseId: 'coda-owner',
+    runId: 'owner-count',
+    objective: 'Contare i lavori per proprietario.',
+    criteria: [{ id: 'owner-counts', text: 'Contare separatamente i due stati.' }],
+  }
+  const parameters = f.writeInputs(brief, { ...f.manifest, caseId: brief.caseId })
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  t.after(() => records.close())
+  const local = new PreviewProjects(f.root, application)
+  let calls = 0
+  const reply = await planPreview(records, local, parameters, ({ context, contextDigest }) => {
+    calls++
+    const plan = {
+      ...joinPlan(context),
+      nodes: [
+        {
+          id: 'owner-lookup',
+          needs: [],
+          reads: [],
+          writes: ['src/select.mjs'],
+          criteria: ['owner-counts'],
+          checkIds: ['unit'],
+        },
+        {
+          id: 'owner-counts',
+          needs: ['owner-lookup'],
+          reads: ['src/select.mjs'],
+          writes: ['src/summary.mjs', 'cli.mjs'],
+          criteria: ['owner-counts'],
+          checkIds: ['cli'],
+        },
+      ],
+    }
+    return { version: 1, kind: 'proposal', contextDigest, plan }
+  })
+  assert.equal(reply.kind, 'proposal')
+  assert.deepEqual(reply.order, ['owner-lookup', 'owner-counts'])
+  assert.equal(calls, 1)
+  assert.deepEqual(f.counts(), [1, 2])
+  f.zeroEffects()
+  t.diagnostic('linear=2 nodes; work/check/ref effects=0/0/0')
+})
+
+test('ambiguous request suspends with one question and resumes only as a new revision', (t) => {
+  const f = fixture(t)
+  const { state, root, briefPath, manifestPath, replyPath } = f
+  const brief = { ...f.brief, objective: 'Voglio vedere uno stato.' }
+  f.writeInputs(brief)
+  function packet() {
+    const { context, contextDigest } = JSON.parse(
+      call(['plan-preview-context', root, briefPath, manifestPath]),
+    ) as { context: unknown; contextDigest: string }
+    return { context: PreviewContextV1.parse(context), contextDigest }
+  }
+  writeFileSync(
+    replyPath,
+    JSON.stringify({
+      version: 1,
+      kind: 'question',
+      contextDigest: packet().contextDigest,
+      question: 'Quali stati deve mostrare la CLI?',
+    }),
+  )
+  const create = ['plan-preview', state, root, briefPath, manifestPath, replyPath]
+  const read = ['plan-preview-read', state, brief.runId, '1']
+  const question = call(create)
+  const result = PreviewResponseV1.parse(JSON.parse(question))
+  assert.equal(result.kind, 'question')
+  assert.equal(result.status, 'needs_input')
+  assert.equal(result.question, 'Quali stati deve mostrare la CLI?')
+  f.writeInputs({ ...f.brief })
+  assert.equal(JSON.parse(call(create, 2)).reason, 'revision_conflict')
+  assert.equal(call(read), question)
+  f.writeInputs({ ...f.brief, revision: 2 })
+  const { context, contextDigest } = packet()
+  writeFileSync(
+    replyPath,
+    JSON.stringify({ version: 1, kind: 'proposal', contextDigest, plan: joinPlan(context) }),
+  )
+  assert.equal(JSON.parse(call(create)).kind, 'proposal')
+  assert.equal(call(read), question)
+  assert.deepEqual(f.counts(), [1, 2, 1, 2])
+  f.zeroEffects()
+})
+
+test('hostile schema and invalid graph responses leave only intake and refusal events', async (t) => {
+  const cases: { reason: string; alter: (plan: PlanV1) => unknown }[] = [
+    { reason: 'invalid_reply', alter: (p) => ({ ...p, version: 2 }) },
+    { reason: 'invalid_reply', alter: (p) => ({ ...p, command: 'arbitrary' }) },
+    {
+      reason: 'invalid_reply',
+      alter: (p) => ({ ...p, nodes: [...p.nodes.slice(0, 2), p.nodes[1]] }),
+    },
+    {
+      reason: 'invalid_reply',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, reads: ['../outside'] })) }),
+    },
+    {
+      reason: 'invalid_reply',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, reads: ['src/*'] })) }),
+    },
+    {
+      reason: 'file_scope',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, reads: ['outside.mjs'] })) }),
+    },
+    {
+      reason: 'check_scope',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, checkIds: ['shell'] })) }),
+    },
+    {
+      reason: 'missing_predecessor',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, needs: ['unknown'] })) }),
+    },
+    {
+      reason: 'cycle',
+      alter: (p) => ({
+        ...p,
+        nodes: p.nodes.map((n) => (n.id === 'choose-status' ? { ...n, needs: ['pack-cli'] } : n)),
+      }),
+    },
+    {
+      reason: 'unordered_access',
+      alter: (p) => ({
+        ...p,
+        nodes: p.nodes.map((n) =>
+          n.id === 'total-minutes' ? { ...n, writes: ['src/select.mjs'] } : n,
+        ),
+      }),
+    },
+    {
+      reason: 'unordered_access',
+      alter: (p) => ({
+        ...p,
+        nodes: p.nodes.map((n) =>
+          n.id === 'total-minutes' ? { ...n, reads: ['src/select.mjs'] } : n,
+        ),
+      }),
+    },
+    {
+      reason: 'criterion_coverage',
+      alter: (p) => ({ ...p, nodes: p.nodes.map((n) => ({ ...n, criteria: ['cli'] })) }),
+    },
+    { reason: 'budget', alter: (p) => ({ ...p, limits: { ...p.limits, maxAttempts: 4 } }) },
+    { reason: 'budget', alter: (p) => ({ ...p, limits: { ...p.limits, executionMs: 2000 } }) },
+    {
+      reason: 'plan_binding',
+      alter: (p) => ({ ...p, case: { ...p.case, baseSha: '0'.repeat(40) } }),
+    },
+  ]
+  for (const [i, { reason, alter }] of cases.entries()) {
+    await t.test(reason + ' ' + (i + 1), async (t) => {
+      const f = fixture(t)
+      mkdirSync(f.state)
+      const records = new PreviewJournal(f.database, 'create')
+      t.after(() => records.close())
+      let calls = 0
+      const result = await planPreview(
+        records,
+        new PreviewProjects(f.root, application),
+        f.input,
+        ({ context, contextDigest }) => {
+          calls++
+          return { version: 1, kind: 'proposal', contextDigest, plan: alter(joinPlan(context)) }
+        },
+      )
+      assert.equal(result.kind, 'refusal')
+      assert.equal(result.reason, reason)
+      assert.equal(calls, 1)
+      assert.deepEqual(f.counts(), [1, 2])
+      f.zeroEffects()
+      t.diagnostic(
+        'reason=' + reason + '; planner calls=1; journal events=2; work/check/ref effects=0/0/0',
+      )
+    })
+  }
+})
+
+test('strict codec rejects malformed and duplicate bindings and digests exact canonical JSON', () => {
+  assert.equal(CaseV1.safeParse({ version: 2 }).success, false)
+  assert.equal(PreviewBriefV1.shape.runId.safeParse('identifier\n').success, false)
+  assert.equal(previewJson({ z: [9, { z: 2, a: 1 }], a: 0 }), '{"a":0,"z":[9,{"a":1,"z":2}]}')
+  assert.equal(previewJson({ 2: 2, 10: 10 }), '{"10":10,"2":2}')
+  assert.throws(() => previewJson({ estimate: 0.5 }))
+})
+
+test('input with duplicate JSON keys or a tracked symlink is refused before contacting the peer', (t) => {
+  const f = fixture(t)
+  const cmd = ['plan-preview-context', f.root, f.briefPath, f.manifestPath]
+  writeFileSync(
+    f.briefPath,
+    JSON.stringify(f.brief).replace('"version":1', '"version":0,"version":1'),
+  )
+  assert.equal(JSON.parse(call(cmd, 2)).reason, 'invalid_input')
+  const escaped = join(f.repo, 'src', 'external.mjs')
+  symlinkSync(relative(dirname(escaped), join(f.home, 'outside.mjs')), escaped)
+  f.git('add', 'src/external.mjs')
+  f.git('commit', '-qm', 'Symlink fixture')
+  const manifest = {
+    ...f.manifest,
+    files: [...f.manifest.files, { path: 'src/external.mjs', writable: true }],
+  }
+  f.writeInputs({ ...f.brief, baseSha: f.git('rev-parse', 'HEAD') }, manifest)
+  const create = ['plan-preview', f.state, f.root, f.briefPath, f.manifestPath, f.replyPath]
+  assert.equal(JSON.parse(call(create, 2)).reason, 'file_scope')
+  assert.deepEqual(f.counts(), [])
+})
+
+test('stale base blocks new planning and confirmation while the stored preview remains readable', (t) => {
+  const f = fixture(t)
+  const { state, root, briefPath, manifestPath, replyPath } = f
+  const packet = JSON.parse(call(['plan-preview-context', root, briefPath, manifestPath])) as {
+    context: unknown
+    contextDigest: string
+  }
+  const plan = joinPlan(PreviewContextV1.parse(packet.context))
+  writeFileSync(
+    replyPath,
+    JSON.stringify({ version: 1, kind: 'proposal', contextDigest: packet.contextDigest, plan }),
+  )
+  const create = ['plan-preview', state, root, briefPath, manifestPath, replyPath]
+  const fresh = call(create)
+  const response = PreviewResponseV1.parse(JSON.parse(fresh))
+  assert.equal(response.kind, 'proposal')
+  f.git('commit', '--allow-empty', '-qm', 'Advance synthetic branch')
+  const after = f.inventory()
+  unlinkSync(replyPath)
+  assert.equal(JSON.parse(call(create, 2)).reason, 'base_drift')
+  const confirm = ['plan-preview-confirm', state, root, f.brief.runId, '1', response.planDigest]
+  assert.equal(JSON.parse(call(confirm, 2)).reason, 'base_drift')
+  assert.equal(call(['plan-preview-read', state, f.brief.runId, '1']), fresh)
+  assert.deepEqual(f.counts(), [1, 2])
+  assert.deepEqual(f.inventory(), after)
+  t.diagnostic('drift: confirmations=0; new peer calls=0; new work/check/ref effects=0/0/0')
+})
+
+test('restart refuses incompatible journal data without reaching Git or the peer', async (t) => {
+  const f = fixture(t)
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  const intent = await new PreviewProjects(f.root, application).context(
+    f.input,
+    AbortSignal.timeout(10_000),
+  )
+  try {
+    assert.equal(records.reserve(intent), true)
+    const result = previewPlan(joinPlan(intent.context), intent.context)
+    records.finish({ runId: f.brief.runId, revision: f.brief.revision }, result)
+  } finally {
+    records.close()
+  }
+  const db = new DatabaseSync(f.database)
+  try {
+    db.exec('DROP TRIGGER preview_immutable_update')
+    const body = previewJson({ ...intent, version: 2 })
+    db.prepare('UPDATE preview_events SET body=?, hash=? WHERE sequence=1').run(
+      body,
+      previewDigest(body),
+    )
+  } finally {
+    db.close()
+  }
+  const read = ['plan-preview-read', f.state, f.brief.runId, '1']
+  assert.deepEqual(JSON.parse(call(read, 2)), {
+    kind: 'refusal',
+    reason: 'incompatible_replay',
+    receipt: null,
+  })
+  assert.deepEqual(f.counts(), [1, 2])
+  f.zeroEffects()
+})
+
+test('an unfinished intent survives restart and never calls a replacement peer for the same key', async (t) => {
+  const f = fixture(t)
+  const local = new PreviewProjects(f.root, application)
+  mkdirSync(f.state)
+  const first = new PreviewJournal(f.database, 'create')
+  try {
+    const intent = await local.context(f.input, AbortSignal.timeout(10_000))
+    assert.equal(first.reserve(intent), true)
+    const concurrent = new PreviewJournal(f.database, 'create')
+    try {
+      assert.equal(concurrent.reserve(intent), false)
+      assert.equal(concurrent.response({ runId: f.brief.runId, revision: 1 }).kind, 'refusal')
+    } finally {
+      concurrent.close()
+    }
+  } finally {
+    first.close()
+  }
+  const read = ['plan-preview-read', f.state, f.brief.runId, '1']
+  const paused = call(read, 2)
+  assert.equal(JSON.parse(paused).reason, 'planning_pending')
+  const second = new PreviewJournal(f.database, 'create')
+  t.after(() => second.close())
+  const response = await planPreview(second, local, f.input, () => {
+    assert.fail('Unexpected peer retry')
+  })
+  assert.deepEqual(response, JSON.parse(paused))
+  assert.deepEqual(f.counts(), [1])
+  f.zeroEffects()
+})
+
+test('rejects a response to a different context before committing any proposal', async (t) => {
+  const f = fixture(t)
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  t.after(() => records.close())
+  const result = await planPreview(
+    records,
+    new PreviewProjects(f.root, application),
+    f.input,
+    ({ context }) => ({
+      version: 1,
+      kind: 'proposal',
+      contextDigest: 'a'.repeat(64),
+      plan: joinPlan(context),
+    }),
+  )
+  assert.equal(result.kind, 'refusal')
+  assert.equal(result.reason, 'context_mismatch')
+  assert.deepEqual(f.counts(), [1, 2])
+  f.zeroEffects()
+})
+
+test('a peer that never returns reaches the planning deadline and the recorded refusal replays', async (t) => {
+  const f = fixture(t)
+  const parameters = f.writeInputs(f.brief, {
+    ...f.manifest,
+    limits: { ...limits, planningMs: 1200 },
+  })
+  mkdirSync(f.state)
+  const records = new PreviewJournal(f.database, 'create')
+  t.after(() => records.close())
+  let observedSignal: AbortSignal | undefined
+  const result = await planPreview(
+    records,
+    new PreviewProjects(f.root, application),
+    parameters,
+    (_packet, signal) => {
+      observedSignal = signal
+      return new Promise<never>(() => undefined)
+    },
+  )
+  assert.equal(observedSignal?.aborted, true)
+  assert.equal(result.kind, 'refusal')
+  assert.equal(result.reason, 'planning_timeout')
+  assert.deepEqual(result, JSON.parse(call(['plan-preview-read', f.state, f.brief.runId, '1'], 2)))
+  assert.deepEqual(f.counts(), [1, 2])
+  f.zeroEffects()
+})

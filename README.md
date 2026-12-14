@@ -26,6 +26,8 @@ Per registrare più repository locali e avviare richieste con controlli opzional
 
 Per eseguire un piano di sviluppo con due worker, QA, review e consegna su ref locale, segui la [guida Profilo Testo](docs/M8.md).
 
+Per ispezionare un piano proposto su file autorizzati con la CLI, segui la [guida Preview locale M17](docs/M17-PREVIEW.md).
+
 Per recuperare lavori interrotti, creare una copia privata e verificarla in una directory separata, segui la [guida al recupero locale](docs/M9.md).
 
 Per avviare Invoice Toy dalla Dashboard con il provider reale, segui la [guida T3 e Codex](docs/LOCAL-T3.md).
