@@ -14,6 +14,9 @@ import {
   fullSha,
   git,
   gitReadTimeoutMs,
+  graphLimits,
+  prlimit,
+  sandboxResources,
   metadataEntryLimit,
   outputBytes,
   runSandbox,
@@ -28,9 +31,6 @@ import {
 
 const timeoutMs = 2000
 const suiteTimeoutMs = 8000
-const cpuSeconds = 4
-const addressSpaceBytes = 2147483648
-const processLimit = 1024
 const marker = 'coda-node-started\n'
 const node = '/usr/bin/node'
 
@@ -162,10 +162,8 @@ export function manifest(caseId: CaseId) {
       gitReadTimeoutMs,
       metadataEntryLimit,
       outputBytes,
-      cpuSeconds,
-      addressSpaceBytes,
-      processLimit,
-      blobBytes: 8192,
+      ...sandboxResources,
+      graph: graphLimits,
     },
     commands: { ...visible, legacy: ['cli.mjs'], sealed: ['cli.mjs'] },
     suites: {
@@ -213,11 +211,7 @@ async function run(
       '/check',
       '--chdir',
       '/check',
-      '/usr/bin/prlimit',
-      '--cpu=' + cpuSeconds,
-      '--as=' + addressSpaceBytes,
-      '--nproc=' + processLimit,
-      '--',
+      ...prlimit,
       node,
       '--import',
       'data:text/javascript,process.stderr.write(' + JSON.stringify(marker) + ')',
@@ -392,7 +386,7 @@ export async function check(
     return finish({ status: 'error', ...noCounts, reason: 'invalid_snapshot' })
   }
   let stage: string | undefined
-  try {
+  async function checkStage(): Promise<{ score: CheckOutcome; criteria?: Count[] }> {
     try {
       stage = mkdtempSync(join(tmpdir(), 'forgecrade-coda-check-'))
       const tests = visibleCheck ? visible[checkId].slice(1) : []
@@ -407,16 +401,24 @@ export async function check(
         suiteDigest = visibleDigest(checkId, (file) => digest(readFileSync(join(ready, file))))
       }
     } catch {
-      return finish({ status: 'error', ...noCounts, reason: 'staging_io' })
+      return { score: { status: 'error', ...noCounts, reason: 'staging_io' } }
     }
-    if (visibleCheck) return finish(await visibleScore(stage, checkId, signal))
-    const result = await externalScore(
-      stage,
-      checkId === 'legacy' ? legacy : sealed[caseId],
-      signal,
-    )
-    return finish(result.score, result.criteria)
-  } finally {
-    if (stage) rmSync(stage, { recursive: true, force: true })
+    if (visibleCheck) return { score: await visibleScore(stage, checkId, signal) }
+    return externalScore(stage, checkId === 'legacy' ? legacy : sealed[caseId], signal)
   }
+  let result: Awaited<ReturnType<typeof checkStage>>
+  let cleanupFailed = false
+  try {
+    result = await checkStage()
+  } finally {
+    try {
+      if (stage) rmSync(stage, { recursive: true, force: true })
+    } catch {
+      cleanupFailed = true
+    }
+  }
+  const score: CheckOutcome = cleanupFailed
+    ? { ...result.score, status: 'error', reason: 'cleanup_io' }
+    : result.score
+  return finish(score, result.criteria)
 }

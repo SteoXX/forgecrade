@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { lstat, opendir } from 'node:fs/promises'
+import { Writable } from 'node:stream'
 import { dirname, join, relative, resolve } from 'node:path'
 import { env, gitOptions, regular } from '@forgecrade/runtime'
 
@@ -18,7 +19,7 @@ export interface CaseV1 {
   environmentDigest: string
 }
 
-type Progress = { passed: null; total: number | null } | { passed: number; total: number }
+type Progress = { passed: number | null; total: number } | { passed: null; total: null }
 
 export type CheckOutcome =
   | { status: 'pass'; exitCode: 0; passed: number; total: number; reason: null }
@@ -35,6 +36,7 @@ export type CheckOutcome =
         | 'aborted'
         | 'invalid_snapshot'
         | 'staging_io'
+        | 'cleanup_io'
         | 'output_limit'
         | 'sandbox_or_process'
         | 'unverified_tap'
@@ -99,6 +101,20 @@ const sandbox = [
   '/dev',
 ]
 export const outputBytes = 65536
+export const sandboxResources = {
+  cpuSeconds: 4,
+  addressSpaceBytes: 2147483648,
+  processLimit: 1024,
+}
+export const prlimit = [
+  '/usr/bin/prlimit',
+  '--cpu=' + sandboxResources.cpuSeconds,
+  '--as=' + sandboxResources.addressSpaceBytes,
+  '--nproc=' + sandboxResources.processLimit,
+  '--',
+]
+export const graphLimits = { commits: 32, objects: 320, bytes: 2097152, blobBytes: 8192 }
+
 type SandboxStop = 'aborted' | 'output_limit' | 'spawn_error'
 type SandboxResult = {
   code: number | null
@@ -111,13 +127,18 @@ export function runSandbox(
   args: string[],
   input: string,
   signal: AbortSignal,
+  { maxOutput = outputBytes, fd3 }: { maxOutput?: number; fd3?: string } = {},
 ): Promise<SandboxResult> {
   const empty = { code: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
   if (signal.aborted) return Promise.resolve({ ...empty, stopped: 'aborted' })
   return new Promise((resolve) => {
     // The host process starts a new session. Keep Bubblewrap's namespace init in
     // this group so stopping it also closes pipes inherited from an exited launcher.
-    const child = spawn('/usr/bin/bwrap', [...sandbox, ...args], { env, detached: true })
+    const child = spawn('/usr/bin/bwrap', [...sandbox, ...args], {
+      env,
+      detached: true,
+      stdio: fd3 === undefined ? 'pipe' : ['pipe', 'pipe', 'pipe', 'pipe'],
+    })
     let stopped: SandboxStop | null = null
     function stop(reason: SandboxStop) {
       if (stopped) return
@@ -136,7 +157,7 @@ export function runSandbox(
       stream.on('data', (chunk: Buffer) => {
         if (stopped) return
         size += chunk.length
-        if (size > outputBytes) stop('output_limit')
+        if (size > maxOutput) stop('output_limit')
         else chunks.push(chunk)
       })
       return chunks
@@ -153,6 +174,13 @@ export function runSandbox(
       /* An early child exit is classified on close. */
     })
     child.stdin.end(input)
+    const extra = child.stdio[3]
+    if (fd3 !== undefined && extra instanceof Writable) {
+      extra.on('error', () => {
+        /* An early child exit is classified on close. */
+      })
+      extra.end(fd3)
+    }
   })
 }
 
@@ -359,14 +387,14 @@ async function inspectMetadata(metadata: string, signal: AbortSignal) {
   }
 }
 
-async function readGit(objects: string, signal: AbortSignal, args: string[]) {
+async function readGit(objects: string, signal: AbortSignal, args: string[], input?: string) {
   const result = await runSandbox(
     [
       ...Object.entries(localGitEnv).flatMap(([key, value]) => ['--setenv', key, value]),
       '--dir',
       '/repo/.git/refs',
       '--ro-bind-data',
-      '0',
+      '3',
       '/repo/.git/HEAD',
       '--ro-bind',
       objects,
@@ -375,18 +403,127 @@ async function readGit(objects: string, signal: AbortSignal, args: string[]) {
       '/repo/.git/objects/info',
       '--chdir',
       '/repo',
+      ...prlimit,
       '/usr/bin/git',
       '--git-dir=/repo/.git',
       '--work-tree=/repo',
       ...gitOptions,
       ...args,
     ],
-    'ref: refs/heads/main\n',
+    input ?? '',
     signal,
+    {
+      fd3: 'ref: refs/heads/main\n',
+      maxOutput: input === undefined ? outputBytes : graphLimits.bytes,
+    },
   )
   signal.throwIfAborted()
   if (result.code !== 0 || result.stopped) throw new Error('Coda Git read failed')
   return result.stdout
+}
+
+type GitObject = { type: 'commit' | 'tree' | 'blob'; bytes: Buffer }
+type GitGraph = Map<string, GitObject>
+
+function verifyBatch(ids: readonly string[], raw: Buffer): GitGraph {
+  const objects: GitGraph = new Map()
+  let offset = 0
+  for (const id of ids) {
+    const end = raw.indexOf(10, offset)
+    if (end < 0 || end - offset > 80) throw new Error('Invalid Coda object header')
+    const match = /^([a-f0-9]{40}) (commit|tree|blob) (0|[1-9]\d*)$/.exec(
+      raw.toString('latin1', offset, end),
+    )
+    const type = match?.[2]
+    const size = Number(match?.[3])
+    const bodyStart = end + 1
+    const bodyEnd = bodyStart + size
+    if (
+      match?.[1] !== id ||
+      !Number.isSafeInteger(size) ||
+      raw[bodyEnd] !== 10 ||
+      (type !== 'commit' && type !== 'tree' && type !== 'blob') ||
+      (type === 'blob' && size > graphLimits.blobBytes)
+    )
+      throw new Error('Invalid Coda object frame')
+    const bytes = raw.subarray(bodyStart, bodyEnd)
+    const actual = createHash('sha1')
+      .update(type + ' ' + size + '\0')
+      .update(bytes)
+      .digest('hex')
+    if (actual !== id) throw new Error('Invalid Coda object hash')
+    objects.set(id, { type, bytes })
+    offset = bodyEnd + 1
+  }
+  if (offset !== raw.length) throw new Error('Unexpected Coda object data')
+  return objects
+}
+
+function objectBytes(graph: GitGraph, id: string, type: GitObject['type']) {
+  const object = graph.get(id)
+  if (object?.type !== type) throw new Error('Missing Coda object')
+  return object.bytes
+}
+
+function verifyAncestry(graph: GitGraph, tip: string) {
+  const queue = [tip]
+  const visited = new Set<string>()
+  let tipTree: string | undefined
+  for (const id of queue) {
+    if (visited.has(id)) continue
+    visited.add(id)
+    if (visited.size > graphLimits.commits) throw new Error('Coda commit limit exceeded')
+    const headers = objectBytes(graph, id, 'commit')
+      .toString('utf8')
+      .split('\n\n', 1)[0]
+      ?.split('\n')
+    const tree = /^tree ([a-f0-9]{40})$/.exec(headers?.[0] ?? '')?.[1]
+    if (!tree) throw new Error('Invalid Coda commit tree')
+    objectBytes(graph, tree, 'tree')
+    if (id === tip) tipTree = tree
+    const parents = headers?.filter((line) => line.startsWith('parent ')) ?? []
+    if (id === baseSha ? parents.length !== 0 : parents.length === 0) {
+      throw new Error('Invalid Coda ancestry')
+    }
+    for (const parent of parents) {
+      const oid = parent.slice(7)
+      if (!fullSha.test(oid)) throw new Error('Invalid Coda parent')
+      objectBytes(graph, oid, 'commit')
+      queue.push(oid)
+    }
+  }
+  if (!tipTree || !visited.has(baseSha)) throw new Error('Coda base is absent from ancestry')
+  return tipTree
+}
+
+function snapshotFiles(graph: GitGraph, tree: string) {
+  const pending = new Set(files)
+  const directories = new Set(['src', 'test'])
+  const snapshot = new Map<string, Buffer>()
+  const queue = [{ id: tree, path: '' }]
+  for (const { id, path } of queue) {
+    const bytes = objectBytes(graph, id, 'tree')
+    let offset = 0
+    while (offset < bytes.length) {
+      const end = bytes.indexOf(0, offset)
+      if (end < 0 || end + 21 > bytes.length) throw new Error('Invalid Coda tree entry')
+      const entry = /^(100644|40000) ([A-Za-z0-9.-]+)$/.exec(bytes.toString('latin1', offset, end))
+      const mode = entry?.[1]
+      const name = entry?.[2]
+      if (!name) throw new Error('Invalid Coda tree path')
+      const oid = bytes.toString('hex', end + 1, end + 21)
+      if (mode === '40000' && path === '' && directories.delete(name)) {
+        queue.push({ id: oid, path: name + '/' })
+      } else if (mode === '100644' && pending.delete(path + name)) {
+        snapshot.set(path + name, objectBytes(graph, oid, 'blob'))
+      } else {
+        throw new Error('Unexpected Coda tree path')
+      }
+      offset = end + 21
+    }
+  }
+  if (pending.size || directories.size) throw new Error('Incomplete Coda tree')
+  return snapshot
 }
 
 export async function readCommit(path: string, sha: string, signal: AbortSignal) {
@@ -399,30 +536,28 @@ export async function readCommit(path: string, sha: string, signal: AbortSignal)
   regular(join(metadata, 'config'), gitConfig)
   await inspectMetadata(metadata, signal)
 
-  // Git sees only the object store. HEAD is synthetic, and alternates and cache
-  // metadata under objects/info are hidden even if the repository changes during the read.
-  const read = (...args: string[]) => readGit(objects, signal, args)
-  const type = (await read('cat-file', '-t', sha)).toString('utf8')
-  if (type !== 'commit\n') throw new Error('Invalid Coda commit')
-  await read('merge-base', '--is-ancestor', baseSha, sha)
-  const tree = (await read('ls-tree', '-rz', '--full-tree', sha)).toString('utf8').split('\0')
-  if (tree.pop() !== '' || tree.length !== files.length) throw new Error('Invalid Coda tree')
-  const pending = new Set(files)
-  const snapshot = new Map<string, Buffer>()
-  for (const entry of tree) {
-    const match = /^100644 blob ([a-f0-9]{40})\t([^\n]+)$/.exec(entry)
-    const oid = match?.[1]
-    const file = match?.[2]
-    if (!oid || !file || !pending.delete(file)) throw new Error('Invalid Coda path')
-    const body = await read('cat-file', 'blob', oid)
-    const actual = createHash('sha1')
-      .update('blob ' + body.length + '\0')
-      .update(body)
-      .digest('hex')
-    if (body.length > 8192 || actual !== oid) throw new Error('Invalid Coda blob')
-    snapshot.set(file, body)
-  }
-  return snapshot
+  // Git enumerates the bounded graph. Only independently hashed bytes are used
+  // to establish ancestry and construct the snapshot.
+  const listing = await readGit(objects, signal, [
+    'rev-list',
+    '--objects',
+    '--no-object-names',
+    '--missing=error',
+    '--max-count=' + (graphLimits.commits + 1),
+    sha,
+  ])
+  const ids = listing.toString('latin1').split('\n')
+  if (
+    ids.pop() !== '' ||
+    ids.length > graphLimits.objects ||
+    !ids.includes(sha) ||
+    !ids.every((id) => fullSha.test(id)) ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error('Invalid Coda object listing')
+  const raw = await readGit(objects, signal, ['cat-file', '--batch'], ids.join('\n') + '\n')
+  const graph = verifyBatch(ids, raw)
+  return snapshotFiles(graph, verifyAncestry(graph, sha))
 }
 
 export function scriptDigest(url: string) {

@@ -17,7 +17,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { baseSha, canonical, digest, files, generate, git } from './coda/fixture.js'
+import { deflateSync } from 'node:zlib'
+import { baseSha, canonical, digest, files, generate, git, gitBytes } from './coda/fixture.js'
 import { check, manifest, type CheckId } from './coda/oracle.js'
 import { commit, positive } from './coda/controls.js'
 import { aggregate, diffSize } from './coda/measure.js'
@@ -556,5 +557,105 @@ test('Coda aborts a sandbox group even after its launcher has left pipes open', 
     if (worker && liveWorker()) process.kill(worker, 'SIGKILL')
     mock.mock.restore()
     syncBuiltinESMExports()
+  }
+})
+
+test('Coda rejects readable Git objects that disagree with the claimed SHA and ancestry', async (t) => {
+  const root = workspace(t)
+  const receipts = []
+  function substitute(repo: string, type: 'commit' | 'tree', claimed: string, actual: string) {
+    const body = gitBytes(repo, 'cat-file', type, actual)
+    assert.notDeepEqual(gitBytes(repo, 'cat-file', type, claimed), body)
+    const header = Buffer.from(type + ' ' + body.length + '\0')
+    const target = join(repo, '.git/objects', claimed.slice(0, 2), claimed.slice(2))
+    writeFileSync(target + '.synthetic', deflateSync(Buffer.concat([header, body])))
+    renameSync(target + '.synthetic', target)
+    assert.deepEqual(gitBytes(repo, 'cat-file', type, claimed), body)
+  }
+  for (const kind of ['commit', 'tree', 'subtree', 'ancestor'] as const) {
+    const repo = join(root, kind)
+    generate(repo)
+    const source = join(repo, 'src/select.mjs')
+    appendFileSync(source, '\n// synthetic original\n')
+    let claimed = commit(repo)
+    appendFileSync(source, '\n// synthetic alternate\n')
+    const alternate = commit(repo)
+    if (kind === 'commit') {
+      const replacement = git(
+        repo,
+        'commit-tree',
+        git(repo, 'rev-parse', alternate + '^{tree}'),
+        '-p',
+        baseSha,
+        '-m',
+        'Coda alternate',
+      )
+      substitute(repo, 'commit', claimed, replacement)
+    } else if (kind === 'ancestor') {
+      const tree = git(repo, 'rev-parse', baseSha + '^{tree}')
+      const ancestor = git(repo, 'commit-tree', tree, '-m', 'Coda unrelated parent')
+      claimed = git(repo, 'commit-tree', tree, '-p', ancestor, '-m', 'Coda unrelated candidate')
+      assert.equal((await check(repo, claimed, 'q1', 'legacy')).receipt.reason, 'invalid_snapshot')
+      const replacement = git(
+        repo,
+        'commit-tree',
+        tree,
+        '-p',
+        baseSha,
+        '-m',
+        'Coda alternate parent',
+      )
+      substitute(repo, 'commit', ancestor, replacement)
+    } else {
+      const suffix = kind === 'tree' ? '^{tree}' : ':src'
+      substitute(
+        repo,
+        'tree',
+        git(repo, 'rev-parse', claimed + suffix),
+        git(repo, 'rev-parse', alternate + suffix),
+      )
+    }
+    const result = await check(repo, claimed, 'q1', 'legacy')
+    assert.equal(result.receipt.candidateSha, claimed)
+    receipts.push({ kind, ...result })
+  }
+  t.diagnostic(canonical(receipts))
+  for (const { receipt, criteria } of receipts) {
+    assert.equal(receipt.status, 'error')
+    assert.equal(receipt.reason, 'invalid_snapshot')
+    assert.equal(receipt.exitCode, null)
+    assert.equal(receipt.passed, null)
+    assert.deepEqual(criteria, [])
+  }
+})
+
+test('Coda returns a cleanup error without discarding observed results', async (t) => {
+  const repo = join(workspace(t), 'cleanup')
+  generate(repo)
+  const original = fs.rmSync
+  let stage: string | undefined
+  const mock = t.mock.method(fs, 'rmSync', (...args: Parameters<typeof original>) => {
+    const [path] = args
+    if (typeof path === 'string' && /^forgecrade-coda-check-/.test(path.split('/').at(-1) ?? '')) {
+      stage = path
+      throw new Error('injected Coda cleanup error')
+    }
+    return original(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const result = await check(repo, baseSha, 'q1', 'legacy')
+    assert.ok(stage && existsSync(stage))
+    assert.equal(result.receipt.status, 'error')
+    assert.equal(result.receipt.reason, 'cleanup_io')
+    assert.equal(result.receipt.exitCode, 0)
+    assert.equal(result.receipt.passed, 2)
+    assert.equal(result.receipt.total, 2)
+    assert.deepEqual(result.criteria, [{ criterion: 'legacy', completed: 2, passed: 2, total: 2 }])
+    t.diagnostic(canonical(result))
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+    if (stage) original(stage, { recursive: true, force: true })
   }
 })
