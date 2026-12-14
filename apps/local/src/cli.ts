@@ -22,6 +22,21 @@ import { FixtureService, project, seed } from './service.js'
 
 async function main() {
   const command = process.argv[2]
+  if (command === 'observe-worker') {
+    process.umask(0o077)
+    const { observeWorker } = await import('./worker-observer.js')
+    const state = canonical(
+      join(fileURLToPath(new URL('../../../.forgecrade/t3-plan/', import.meta.url)), '.'),
+    )
+    const projects = new LocalProjects(
+      process.env.FORGECRADE_PROJECT_ROOT ?? join(state, 'projects'),
+      fileURLToPath(new URL('../../../', import.meta.url)),
+    )
+    const report = await observeWorker(state, projects, process.argv.slice(3))
+    console.log(JSON.stringify(report))
+    if (report.reason !== 'evidence_verified') process.exitCode = 2
+    return
+  }
   if (command === 'snapshot' || command === 'restore') {
     process.umask(0o077)
     const mode = process.argv[3]

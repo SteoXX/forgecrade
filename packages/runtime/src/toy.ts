@@ -44,7 +44,7 @@ export function regular(path: string, content: string) {
     info.isFile() &&
       info.nlink === 1 &&
       info.size === Buffer.byteLength(content) &&
-      readFileSync(path, 'utf8') === content,
+      readFileSync(path).equals(Buffer.from(content, 'utf8')),
   )
 }
 

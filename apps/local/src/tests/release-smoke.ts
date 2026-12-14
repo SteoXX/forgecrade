@@ -10,7 +10,8 @@ import { cases, criterion, score, seedText, type ReleaseCase } from './release-f
 
 const origin = 'http://127.0.0.1:4317'
 let phase = 'setup'
-async function qualify(example: ReleaseCase) {
+async function qualify(example: ReleaseCase, repair: boolean) {
+  const dispatches: string[] = []
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-release-'))
   const build = join(root, 'build')
   const home = join(root, 'profile')
@@ -25,6 +26,7 @@ async function qualify(example: ReleaseCase) {
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_TERMINAL_PROMPT: '0',
     FORGECRADE_PROJECT_ROOT: projects,
+    RELEASE_TEST_DISAGREEMENT: repair ? '1' : '0',
   }
   const cli = 'apps/local/dist/cli.js'
   let child: ChildProcess | undefined
@@ -43,11 +45,16 @@ async function qualify(example: ReleaseCase) {
   }
   async function start() {
     phase = 'loopback'
-    const service = spawn(process.execPath, [cli, 'serve'], {
-      cwd: build,
-      env,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
+    const service = spawn(
+      process.execPath,
+      ['--import', './apps/local/dist/tests/release-peer.js', cli, 'serve'],
+      {
+        cwd: build,
+        env,
+        stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+      },
+    )
+    service.on('message', (value) => dispatches.push(String(value)))
     child = service
     await new Promise<void>((ready, fail) => {
       const timer = setTimeout(() => fail(new Error('timeout')), 25000)
@@ -60,7 +67,7 @@ async function qualify(example: ReleaseCase) {
         fail(new Error('exit'))
       })
       let banner = ''
-      service.stdout.on('data', (data) => {
+      service.stdout?.on('data', (data) => {
         banner = (banner + data).slice(-4096)
         if (banner.includes(origin + '/beta')) {
           clearTimeout(timer)
@@ -146,6 +153,8 @@ async function qualify(example: ReleaseCase) {
     await expect(work).toContainText('Piano proposto')
     const digest = work.getByText(/Digest della proposta/).locator('code')
     await expect(digest).toHaveText(/^[0-9a-f]{64}$/)
+    const confirmedDigest = await digest.textContent()
+    assert.ok(confirmedDigest)
     await expect(work).toContainText('index.test.mjs')
     await expect(work).toContainText(
       { trim: 'Solo spazi esterni', lower: 'Minuscole', upper: 'Maiuscole' }[example.task],
@@ -161,8 +170,16 @@ async function qualify(example: ReleaseCase) {
     const elapsed = Math.round(performance.now() - started)
     phase = 'review'
     const timeline = work.locator('.timeline li')
-    await expect(timeline).toHaveCount(4)
-    await expect(work).toContainText('QA · Tentativo 1 · Test superati')
+    const count = repair ? 6 : 4
+    await expect(timeline).toHaveCount(count)
+    const attemptIds = () => timeline.locator('.attempt-info p:first-child code').allTextContents()
+    const ids = await attemptIds()
+    assert.equal(new Set(ids).size, count)
+    for (const id of ids) assert.match(id, /^[a-f0-9-]{36}$/)
+    const verifyDispatches = () => assert.deepEqual([...dispatches].sort(), [...ids].sort())
+    verifyDispatches()
+    if (repair) await expect(work).toContainText('Criteri superati · errore nel test generato')
+    await expect(work).toContainText('QA · Tentativo ' + (repair ? 2 : 1) + ' · Test superati')
     await expect(work).toContainText('Review · Tentativo 1 · Approvato')
     const candidate = work.getByText(/SHA esaminato/).locator('code')
     const sha = (await candidate.textContent()) ?? ''
@@ -179,8 +196,15 @@ async function qualify(example: ReleaseCase) {
     const inspect = (...args: string[]) => git('-C', privateRepo, ...args)
     assert.equal(inspect('rev-parse', 'main').trim(), base)
     const trees = inspect('worktree', 'list', '--porcelain')
-    assert.equal(trees.split('\n').filter((line) => line.startsWith('worktree ')).length, 5)
+    assert.equal(trees.split('\n').filter((line) => line.startsWith('worktree ')).length, count + 1)
     assert.equal(inspect('diff', '--name-only', base, sha), 'index.mjs\nindex.test.mjs\n')
+    if (repair) {
+      assert.equal(inspect('diff', '--name-only', sha + '^', sha), 'index.test.mjs\n')
+      assert.equal(inspect('show', '-s', '--format=%s', sha).trim(), 'examples 2 ' + ids[3])
+      for (const row of [timeline.nth(4), timeline.nth(5)]) {
+        await expect(row.locator('.attempt-info p').nth(1).locator('code')).toHaveText(sha)
+      }
+    }
     await button('Diff del candidato').press('Enter')
     const dialog = page.getByRole('dialog')
     await expect(dialog).toContainText(sha)
@@ -201,7 +225,10 @@ async function qualify(example: ReleaseCase) {
     await page.goto(origin + '/beta#projects')
     await expect(gate).toBeVisible()
     await expect(candidate).toHaveText(sha)
-    await expect(timeline).toHaveCount(4)
+    await expect(digest).toHaveText(confirmedDigest)
+    await expect(timeline).toHaveCount(count)
+    assert.deepEqual(await attemptIds(), ids)
+    verifyDispatches()
     assert.equal(inspect('worktree', 'list', '--porcelain'), trees)
     phase = 'decision'
     await button('Integra nella ref locale').press('Enter')
@@ -209,6 +236,7 @@ async function qualify(example: ReleaseCase) {
     await page.reload()
     await expect(work).toContainText('Integrato nella ref locale')
     await expect(button('Integra nella ref locale')).toHaveCount(0)
+    await expect(digest).toHaveText(confirmedDigest)
     await button('Apri registro e audit').press('Enter')
     const audit = panel.locator('#project-audit')
     await expect(audit.getByText('Decisione registrata', { exact: true })).toHaveCount(1)
@@ -219,7 +247,18 @@ async function qualify(example: ReleaseCase) {
     assert.equal(snapshot(), before)
     assert.equal(git('remote'), '')
     assert.deepEqual(errors, [])
-    return { name: example.name, base, sha, gateMs: elapsed, ...result }
+    assert.deepEqual(await attemptIds(), ids)
+    await page.goto('about:blank')
+    await stop()
+    verifyDispatches()
+    return {
+      name: example.name,
+      base,
+      sha,
+      gateMs: elapsed,
+      dispatches: dispatches.length,
+      ...result,
+    }
   } finally {
     try {
       await browser?.close()
@@ -235,8 +274,9 @@ async function qualify(example: ReleaseCase) {
 
 async function main() {
   process.umask(0o077)
-  for (const sample of cases) {
-    const row = await qualify(sample)
+  const repair = process.argv[2] === '--repair'
+  for (const sample of repair ? [cases[1]] : cases) {
+    const row = await qualify(sample, repair)
     console.log(JSON.stringify({ profile: 'peer', ...row }))
   }
 }

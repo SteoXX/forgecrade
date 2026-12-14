@@ -13,6 +13,7 @@ import {
   type WorkAttempt,
   type Workflow,
 } from '@forgecrade/contracts'
+import { correctedSuite } from './test-finding.js'
 import { selectedFiles } from '@forgecrade/domain'
 import { directory, env, gitOptions, ensure, regular } from '@forgecrade/runtime'
 
@@ -213,12 +214,16 @@ export class WorkGit {
     )
   }
   async record(path: string, a: WorkAttempt) {
-    await this.inspect(path, a)
+    const [, previous] = await this.inspect(path, a)
     const name = outputFile(a.task, this.names)
     if (!name) throw new Error('Read-only task')
     const file = join(path, name)
     const bytes = readFileSync(file)
     ensure(!bytes.includes(0) && Buffer.from(bytes.toString()).equals(bytes))
+    if (a.task === 'examples' && a.number > 1) {
+      const selection = this.run.proposal?.binding?.selection
+      ensure(!!selection && !!previous && correctedSuite(selection, previous, bytes.toString()))
+    }
     const blob = sha.parse(
       (await execute(this.repo, ['hash-object', '-w', '--stdin'], bytes)).toString().trim(),
     )
@@ -251,6 +256,28 @@ export class WorkGit {
     await this.inspect(path, a, commit)
     // Keep evidence reachable even when an interrupted run never creates a delivery ref.
     await git(this.repo, 'update-ref', 'refs/forgecrade/attempts/' + a.id, commit, '')
+    return commit
+  }
+  // Observation never hashes with -w, merges, checks out or creates refs.
+  async observedCommit(path: string, a: WorkAttempt) {
+    const role = a.task === 'examples' ? 'examples' : 'module'
+    await this.verifyBranch(path, a, 'factory/' + a.id + '/' + role)
+    ensure((await git(this.repo, 'rev-parse', 'refs/heads/main')) === this.run.sha)
+    ensure((await git(this.source, 'for-each-ref', workRef(this.run.id))) === '')
+    const ref = 'refs/forgecrade/attempts/' + a.id
+    const row = await git(this.repo, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
+    if (!row) return undefined
+    const commit = sha.parse(row.split(' ')[1])
+    ensure(row === ref + ' ' + commit)
+    await this.inspect(path, a, commit)
+    ensure(
+      (await git(this.repo, 'show', '-s', '--format=%P%n%s', commit)) ===
+        a.input + '\n' + a.task + ' ' + a.number + ' ' + a.id,
+    )
+    ensure(
+      (await git(this.repo, 'diff', '--name-only', a.input, commit)) ===
+        outputFile(a.task, this.names),
+    )
     return commit
   }
   async validate(flow: Workflow) {

@@ -64,7 +64,19 @@ export type WorkAttempt = z.infer<typeof attempt>
 const outcome = z.strictObject({
   id: z.uuid(),
   commit: sha,
-  verdict: z.enum(['written', 'passed', 'logic', 'approved', 'rejected']),
+  // Absent on pre-M11b journals. A test-only repair requires all three observations.
+  checks: z
+    .union([
+      z.strictObject({ independent: z.literal(1), generated: z.null() }),
+      z.strictObject({ independent: z.literal(0), generated: z.literal(0) }),
+      z.strictObject({
+        independent: z.literal(0),
+        generated: z.literal(1),
+        disputed: z.literal(0),
+      }),
+    ])
+    .optional(),
+  verdict: z.enum(['written', 'passed', 'logic', 'test_fault', 'approved', 'rejected']),
   turn: PlanTurn.optional(),
   exit: z.int().min(0).max(255).optional(),
   durationMs: z.int().nonnegative().optional(),
@@ -89,6 +101,8 @@ const reason = z.enum([
   'expired',
   'rejected',
   'qa',
+  'qa_acceptance',
+  'qa_generated',
 ])
 export const WorkStep = z.strictObject({
   action: z.literal('step'),

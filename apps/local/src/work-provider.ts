@@ -10,6 +10,7 @@ import {
 } from '@forgecrade/contracts'
 import { formatExample } from '@forgecrade/domain'
 import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
+import { disputedInputs } from './test-finding.js'
 import { t3Session } from './t3-session.js'
 import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 
@@ -29,13 +30,13 @@ function expressions(run: IntakeRun) {
   const format = (value: string) => formatExample(ops, value)
   return { ops, format, spec }
 }
-function tests(run: IntakeRun, inputs: string[]) {
+function tests(run: IntakeRun, inputs: string[], mode: 'acceptance' | 'replay' = 'acceptance') {
   const { format, spec } = expressions(run)
   return (
     "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {format} from './" +
     namesFor(run)[0] +
     "'\n" +
-    [spec.input, ...inputs]
+    (mode === 'acceptance' ? [spec.input, ...inputs] : inputs)
       .map(
         (value, i) =>
           "test('case " +
@@ -43,7 +44,7 @@ function tests(run: IntakeRun, inputs: string[]) {
           "',()=>assert.equal(format(" +
           JSON.stringify(value) +
           '),' +
-          JSON.stringify(i === 0 ? spec.expected : format(value)) +
+          JSON.stringify(mode === 'acceptance' && i === 0 ? spec.expected : format(value)) +
           '))\n',
       )
       .join('')
@@ -66,7 +67,7 @@ function sample(run: IntakeRun, a: WorkAttempt) {
 function role(a: WorkAttempt) {
   return a.task === 'review' ? 'audit' : a.task === 'examples' ? 'examples' : 'module'
 }
-function binding(a: WorkAttempt) {
+export function binding(a: WorkAttempt) {
   return {
     version: 1,
     key: a.id + '-' + role(a),
@@ -108,11 +109,18 @@ function prompt(run: IntakeRun, a: WorkAttempt) {
   return [
     ...goal,
     a.task === 'examples'
-      ? 'Write regression tests using node:test and node:assert/strict for the requested final behavior. The implementation is being written independently, so the baseline still returns its input.'
+      ? a.number > 1
+        ? 'Correct only the wrong expected string literals in the existing tests. Keep all cases, inputs, assertions and syntax. Use JavaScript string semantics, including accented letters.'
+        : [
+            'Write 1 to 16 simple regression tests for the final behavior, including accented letters with JavaScript string semantics. The baseline still returns its input.',
+            "Use exactly these imports in order: import test from 'node:test'; import assert from 'node:assert/strict'; import { format } from './index.mjs';",
+            "Then only test('name', () => { assert.equal(format('input'), 'expected'); }); with one assertion per case. You may instead declare const value = 'input'; inside the block and use format(value).",
+            'Use single or double quoted literals with up to 256 source characters each. Only newline, tab and carriage return escapes are supported. No comments, helpers, or other statements.',
+          ].join(' ')
       : a.task === 'qa'
         ? 'Read only.'
         : 'Implement this step only, preserving earlier changes. ' + instructions[a.task],
-    ...(a.number > 1
+    ...(a.number > 1 && a.task !== 'examples'
       ? [
           'A verified acceptance example failed. Correct the full requested behavior in the same file.',
         ]
@@ -174,6 +182,11 @@ export async function verifyReceipts(git: WorkGit, run: IntakeRun) {
     await git.verifyBranch(git.path(a), a, 'factory/' + a.id + '/' + role(a))
   }
 }
+export class InconclusiveQA extends Error {
+  constructor(readonly stage: 'qa_acceptance' | 'qa_generated') {
+    super('Inconclusive QA')
+  }
+}
 async function check(
   run: IntakeRun,
   module: string,
@@ -181,6 +194,7 @@ async function check(
   signal: AbortSignal,
   until: number,
   slot: CheckSlot,
+  expectedCount?: number,
 ) {
   const { stage, dispose } = checkStage(slot, [
     { name: namesFor(run)[0], bytes: module },
@@ -194,7 +208,17 @@ async function check(
     ensure(result.started && performance.now() <= until)
     const pass = /^# pass [1-9]\d*$/m.test(result.stdout)
     const fail = /^# fail [1-9]\d*$/m.test(result.stdout)
-    if (result.status === 0 && pass && !fail) return 0
+    if (result.status === 0 && pass && !fail) {
+      if (expectedCount !== undefined) {
+        const lines = result.stdout.split('\n')
+        for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo']) {
+          const matches = lines.filter((line) => line.startsWith('# ' + key + ' '))
+          const count = key === 'tests' || key === 'pass' ? expectedCount : 0
+          ensure(matches.length === 1 && matches[0] === '# ' + key + ' ' + count)
+        }
+      }
+      return 0
+    }
     if (result.status === 1 && fail && result.stdout.includes('ERR_ASSERTION')) return 1
     throw new Error('Inconclusive QA')
   } finally {
@@ -215,16 +239,56 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
     const start = performance.now(),
       until = start + run.seconds * 1000
     if (a.task === 'qa') {
-      const exit = await check(run, module, tests(run, examples), signal, until, slot)
-      if (!exit) ensure((await check(run, module, suite, signal, until, slot)) === 0)
-      const durationMs = Math.ceil(performance.now() - start)
+      let stage: InconclusiveQA['stage'] = 'qa_acceptance'
+      let verdict: WorkOutcome['verdict'] = 'passed'
+      let durationMs: number
+      try {
+        const verify = (source: string) => check(run, module, source, signal, until, slot)
+        if (await verify(tests(run, examples))) verdict = 'logic'
+        else {
+          stage = 'qa_generated'
+          if (await verify(suite)) {
+            // Prove the expected value contradicts the selected operation AND
+            // that this module satisfies independent checks on every test input.
+            const { spec } = expressions(run)
+            const inputs = disputedInputs(spec, suite)
+            // A new runner must see the exact call sequence, including repeats.
+            // Prepending the intake example changes the state of some modules.
+            if (
+              !inputs ||
+              (await check(
+                run,
+                module,
+                tests(run, inputs, 'replay'),
+                signal,
+                until,
+                slot,
+                inputs.length,
+              ))
+            )
+              throw new InconclusiveQA(stage)
+            verdict = 'test_fault'
+          }
+        }
+        durationMs = Math.ceil(performance.now() - start)
+        ensure(durationMs <= run.seconds * 1000)
+      } catch {
+        signal.throwIfAborted()
+        throw new InconclusiveQA(stage)
+      }
       await git.inspect(path, a, a.input)
       return {
         id,
         commit: a.input,
-        verdict: exit ? 'logic' : 'passed',
-        exit,
+        verdict,
+        exit: verdict === 'passed' ? 0 : 1,
         durationMs,
+        checks:
+          verdict === 'logic'
+            ? { independent: 1, generated: null }
+            : verdict === 'test_fault'
+              ? { independent: 0, generated: 1, disputed: 0 }
+              : { independent: 0, generated: 0 },
       }
     }
     if (result) {

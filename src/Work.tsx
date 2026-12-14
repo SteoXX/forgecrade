@@ -48,6 +48,7 @@ export const workStates = {
 const verdicts = {
   written: 'Commit verificato',
   logic: 'Requisito non soddisfatto',
+  test_fault: 'Criteri superati · errore nel test generato',
   approved: 'Approvato',
   rejected: 'Rifiutato',
   passed: 'Test superati',
@@ -66,6 +67,8 @@ const causes = {
   expired: 'Approvazione scaduta.',
   rejected: 'Veto della review.',
   qa: 'QA non confermata.',
+  qa_acceptance: 'Verifica indipendente non confermata. Nessuna correzione autorizzata.',
+  qa_generated: 'Criteri superati. Test generato non confermato, correzione sospesa.',
 }
 function Composer({ run, scope, send, disabled }: Omit<WorkProps, 'live'>) {
   const [invalid, setInvalid] = useState(false)
@@ -321,7 +324,8 @@ function Timeline({ flow }: { flow: Flow }) {
       <ol>
         {attempts.map((a) => {
           const out = a.outcome
-          const failure = out?.verdict === 'logic' || out?.verdict === 'rejected'
+          const failure =
+            out?.verdict === 'logic' || out?.verdict === 'test_fault' || out?.verdict === 'rejected'
           const Icon = !out ? CircleDashed : failure ? CircleAlert : Check
           return (
             <li key={a.id}>
@@ -354,12 +358,39 @@ function Timeline({ flow }: { flow: Flow }) {
                   <p>
                     Ingresso · <code>{a.input}</code>
                   </p>
+                  {!out &&
+                    flow.mode === 't3' &&
+                    flow.status === 'paused' &&
+                    !flow.gate &&
+                    flow.plan.binding &&
+                    a.task !== 'review' &&
+                    a.task !== 'qa' && (
+                      <p>
+                        Con servizio fermo, verifica il turno in sola lettura. Il piano resterà
+                        sospeso.{' '}
+                        <code>
+                          node apps/local/dist/cli.js observe-worker {flow.plan.binding.project}{' '}
+                          {flow.plan.binding.run} {a.id}
+                        </code>
+                      </p>
+                    )}
                   {a.parents.length > 1 &&
                     a.parents.map((id) => (
                       <p key={id}>
                         Genitore · <code>{id}</code>
                       </p>
                     ))}
+                  {out?.checks && (
+                    <p>
+                      Verifica indipendente ·{' '}
+                      {out.checks.independent === 0 ? 'superata' : 'fallita'} · Test generato ·{' '}
+                      {out.checks.generated === null
+                        ? 'non eseguito'
+                        : out.checks.generated === 0
+                          ? 'superato'
+                          : 'fallito'}
+                    </p>
+                  )}
                   {out && (
                     <p>
                       Commit · <code>{out.commit}</code>
@@ -687,9 +718,10 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
 
           <p>
             Verifica che piano ed esempio corrispondano alla richiesta e ai criteri. Autorizza il
-            piano su copie private della base, fino a due correzioni e i controlli isolati con{' '}
-            <code>node --test index.test.mjs</code>. La QA usa anche casi indipendenti. Il runner
-            prepara il test con il nome index.test.mjs. La consegna richiede una decisione separata.
+            piano su copie private della base, fino a due correzioni complessive del modulo o dei
+            test e i controlli isolati con <code>node --test index.test.mjs</code>. La QA usa anche
+            casi indipendenti. Il runner prepara il test con il nome index.test.mjs. La consegna
+            richiede una decisione separata.
           </p>
           {confirmation && (
             <label className="scope-check">
