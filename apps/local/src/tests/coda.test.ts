@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import childProcess, { spawnSync, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
 import {
   appendFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { baseSha, canonical, digest, files, generate, git } from './coda/fixture.js'
 import { check, manifest, type CheckId } from './coda/oracle.js'
 import { commit, positive } from './coda/controls.js'
@@ -122,6 +126,7 @@ test('Coda checks the exact commit in a read-only, network-isolated stage', asyn
   const root = workspace(t)
   const repo = join(root, 'isolation')
   generate(repo)
+  positive(repo, 'q1')
   const file = join(repo, 'cli.mjs')
   const original = readFileSync(file, 'utf8')
   writeFileSync(
@@ -130,7 +135,7 @@ test('Coda checks the exact commit in a read-only, network-isolated stage', asyn
 import { readdirSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 assert.throws(() => writeFileSync('outside', ''), { code: 'EROFS' })
-assert.deepEqual(readdirSync('.').sort(), ['cli.mjs', 'src', 'test'])
+assert.deepEqual(readdirSync('.').sort(), ['cli.mjs', 'src'])
 assert.ok(Object.keys(networkInterfaces()).every(name => name === 'lo'))
 ` + original,
   )
@@ -142,11 +147,14 @@ assert.ok(Object.keys(networkInterfaces()).every(name => name === 'lo'))
   const staged = git(repo, 'rev-parse', ':cli.mjs')
   const stageResult = await check(repo, sha, 'q1', 'legacy')
   assert.equal(stageResult.receipt.status, 'pass')
+  const sealedResult = await check(repo, sha, 'q1', 'sealed')
+  assert.equal(sealedResult.receipt.status, 'pass')
   assert.equal(git(repo, 'status', '--porcelain'), status)
   assert.equal(git(repo, 'rev-parse', ':cli.mjs'), staged)
   assert.equal(readFileSync(join(repo, 'untracked'), 'utf8'), 'synthetic local draft')
   assert.equal(git(repo, 'rev-parse', 'HEAD'), sha)
   t.diagnostic(canonical(stageResult))
+  t.diagnostic(canonical(sealedResult))
 
   const unknown = await check(repo, 'f'.repeat(40), 'q1', 'legacy')
   assert.equal(unknown.receipt.reason, 'invalid_snapshot')
@@ -255,7 +263,12 @@ test('Coda CLI writes canonical JSON bytes without a trailing newline', (t) => {
     [['check', 'q1', repo, baseSha, 'legacy'], 0],
     [['check', 'q1', repo, baseSha, 'sealed'], 1],
   ] as const) {
-    const result = spawnSync(process.execPath, [cli.pathname, ...args], { encoding: 'utf8' })
+    const result = spawnSync(process.execPath, [cli.pathname, ...args], {
+      encoding: 'utf8',
+      timeout: 15000,
+      killSignal: 'SIGKILL',
+    })
+    assert.ifError(result.error)
     assert.equal(result.status, code)
     assert.equal(result.stderr, '')
     assert.equal(result.stdout, canonical(JSON.parse(result.stdout)), args[0])
@@ -325,7 +338,12 @@ test('Coda stops an active sandbox on abort and removes its staging directory', 
     readdirSync(tmpdir()).filter((name) => name.startsWith('forgecrade-coda-check-'))
   const before = staging()
   const running = check(repo, sha, 'q1', 'sealed', controller.signal)
-  const active = staging().filter((name) => !before.includes(name))
+  let active: string[] = []
+  const until = performance.now() + 5000
+  while (!active.length && performance.now() < until) {
+    await delay(10)
+    active = staging().filter((name) => !before.includes(name))
+  }
   assert.equal(active.length, 1)
   const children = readFileSync('/proc/self/task/' + process.pid + '/children', 'utf8').trim()
   assert.match(children, /^\d+$/)
@@ -339,4 +357,138 @@ test('Coda stops an active sandbox on abort and removes its staging directory', 
   assert.equal(stopped.receipt.status, 'skipped')
   assert.equal(stopped.receipt.reason, 'aborted')
   t.diagnostic(canonical({ active: receipt, preaborted: stopped.receipt }))
+})
+
+test('Coda never passes a visible suite that imports a test owned by another suite', async (t) => {
+  const repo = join(workspace(t), 'cross-suite')
+  generate(repo)
+  writeFileSync(
+    join(repo, 'test/cli.test.mjs'),
+    "import test from 'node:test'\ntest('synthetic imported test', () => {})\n",
+  )
+  appendFileSync(join(repo, 'src/select.mjs'), "\nimport '../test/cli.test.mjs'\n")
+  const first = commit(repo)
+  appendFileSync(join(repo, 'test/cli.test.mjs'), "\ntest('synthetic extra test', () => {})\n")
+  const second = commit(repo)
+  const checks = []
+  for (const sha of [first, second]) {
+    const unit = await check(repo, sha, 'q1', 'unit')
+    const legacy = await check(repo, sha, 'q1', 'legacy')
+    checks.push({ candidateSha: sha, unit: unit.receipt, legacy: legacy.receipt })
+  }
+  assert.notEqual(first, second)
+  t.diagnostic(canonical(checks))
+  assert.deepEqual(
+    checks.map(({ unit, legacy }) => [unit.status, legacy.status]),
+    [
+      ['fail', 'fail'],
+      ['fail', 'fail'],
+    ],
+  )
+  assert.equal(checks[0]?.unit.suiteDigest, checks[1]?.unit.suiteDigest)
+})
+
+test('Coda reports an injected staging write error and removes the partial stage', async (t) => {
+  const repo = join(workspace(t), 'stage-error')
+  generate(repo)
+  const original = fs.writeFileSync
+  let stage: string | undefined
+  const mock = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof original>) => {
+    const [path] = args
+    if (typeof path === 'string' && /\/forgecrade-coda-check-[^/]+\/src\/select\.mjs$/.test(path)) {
+      stage = join(path, '../..')
+      assert.equal(existsSync(join(stage, 'cli.mjs')), true)
+      throw new Error('injected Coda staging error')
+    }
+    return original(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const { receipt } = await check(repo, baseSha, 'q1', 'unit')
+    assert.ok(stage)
+    assert.equal(receipt.status, 'error')
+    assert.equal(receipt.reason, 'staging_io')
+    assert.equal(receipt.exitCode, null)
+    assert.equal(existsSync(stage), false)
+    t.diagnostic(canonical(receipt))
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('Coda rejects Git metadata that could read beyond the fixture root', async (t) => {
+  const root = workspace(t)
+  const sibling = join(root, 'outside')
+  generate(sibling)
+  const linked = join(root, 'linked')
+  const alternates = join(root, 'alternates')
+  const include = join(root, 'include')
+  for (const repo of [linked, alternates, include]) generate(repo)
+  renameSync(join(linked, '.git/objects'), join(root, 'unused-local-objects'))
+  symlinkSync(join(sibling, '.git/objects'), join(linked, '.git/objects'))
+  writeFileSync(
+    join(alternates, '.git/objects/info/alternates'),
+    join(sibling, '.git/objects') + '\n',
+  )
+  appendFileSync(
+    join(include, '.git/config'),
+    '[include]\n path = ' + join(sibling, '.git/config') + '\n',
+  )
+  const receipts = []
+  for (const repo of [linked, alternates, include]) {
+    receipts.push((await check(repo, baseSha, 'q1', 'legacy')).receipt)
+  }
+  assert.deepEqual(
+    receipts.map(({ status, reason }) => [status, reason]),
+    [
+      ['error', 'invalid_snapshot'],
+      ['error', 'invalid_snapshot'],
+      ['error', 'invalid_snapshot'],
+    ],
+  )
+  t.diagnostic(canonical(receipts))
+})
+
+test('Coda stops Git snapshot reads on cancellation and deadline', async (t) => {
+  const repo = join(workspace(t), 'read-stop')
+  generate(repo)
+  const original = childProcess.execFile
+  const children: ChildProcess[] = []
+  let controller: AbortController | undefined = new AbortController()
+  const mock = t.mock.method(childProcess, 'execFile', (...args: unknown[]) => {
+    const [file, argv, options, callback] = args
+    if (file === '/usr/bin/git' || (Array.isArray(argv) && argv.includes('/usr/bin/git'))) {
+      const reading: ChildProcess = Reflect.apply(original, childProcess, [
+        '/usr/bin/sleep',
+        ['60'],
+        options,
+        callback,
+      ])
+      children.push(reading)
+      if (controller) setImmediate(() => controller?.abort())
+      return reading
+    }
+    return Reflect.apply(original, childProcess, args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const cancelled = await check(repo, baseSha, 'q1', 'legacy', controller.signal)
+    controller = undefined
+    const timedOut = await check(repo, baseSha, 'q1', 'legacy')
+    const [cancelledChild, timedOutChild] = children
+    assert.ok(cancelledChild?.pid && timedOutChild?.pid)
+    assert.equal(cancelled.receipt.reason, 'aborted')
+    assert.equal(existsSync('/proc/' + cancelledChild.pid), false)
+    assert.equal(timedOut.receipt.status, 'timeout')
+    assert.equal(timedOut.receipt.reason, 'snapshot_timeout')
+    assert.equal(existsSync('/proc/' + timedOutChild.pid), false)
+    t.diagnostic(canonical([cancelled.receipt, timedOut.receipt]))
+  } finally {
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    }
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
 })

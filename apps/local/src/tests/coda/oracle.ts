@@ -14,6 +14,9 @@ import {
   fixtureHashes,
   fullSha,
   git,
+  gitReadTimeoutMs,
+  metadataEntryLimit,
+  sandbox,
   scriptDigest,
   readCommit,
   visible,
@@ -157,6 +160,8 @@ export function manifest(caseId: CaseId) {
     limits: {
       timeoutMs,
       suiteTimeoutMs,
+      gitReadTimeoutMs,
+      metadataEntryLimit,
       outputBytes,
       cpuSeconds,
       addressSpaceBytes,
@@ -205,24 +210,7 @@ function run(
     const child = execFile(
       '/usr/bin/bwrap',
       [
-        '--die-with-parent',
-        '--unshare-all',
-        '--new-session',
-        '--clearenv',
-        '--ro-bind',
-        '/usr',
-        '/usr',
-        '--symlink',
-        'usr/bin',
-        '/bin',
-        '--symlink',
-        'usr/lib',
-        '/lib',
-        '--symlink',
-        'usr/lib64',
-        '/lib64',
-        '--dev',
-        '/dev',
+        ...sandbox,
         '--proc',
         '/proc',
         '--ro-bind',
@@ -413,29 +401,38 @@ export async function check(
       reason: 'aborted',
     })
   }
-  let snapshot: ReturnType<typeof readCommit>
+  let snapshot: Awaited<ReturnType<typeof readCommit>>
+  const deadline = AbortSignal.timeout(gitReadTimeoutMs)
+  const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+  const noCounts = { exitCode: null, passed: null, total: null }
   try {
-    snapshot = readCommit(repo, candidateSha)
+    snapshot = await readCommit(repo, candidateSha, readSignal)
+    readSignal.throwIfAborted()
   } catch {
-    return finish({
-      status: 'error',
-      exitCode: null,
-      passed: null,
-      total: null,
-      reason: 'invalid_snapshot',
-    })
+    if (signal?.aborted) return finish({ status: 'error', ...noCounts, reason: 'aborted' })
+    if (deadline.aborted)
+      return finish({ status: 'timeout', ...noCounts, reason: 'snapshot_timeout' })
+    return finish({ status: 'error', ...noCounts, reason: 'invalid_snapshot' })
   }
-  const stage = mkdtempSync(join(tmpdir(), 'forgecrade-coda-check-'))
+  let stage: string | undefined
   try {
-    for (const [file, body] of snapshot) {
-      const target = join(stage, file)
-      mkdirSync(dirname(target), { recursive: true })
-      writeFileSync(target, body)
+    try {
+      stage = mkdtempSync(join(tmpdir(), 'forgecrade-coda-check-'))
+      const tests = visibleCheck ? visible[checkId].slice(1) : []
+      for (const [file, body] of snapshot) {
+        if (file.startsWith('test/') && !tests.includes(file)) continue
+        const target = join(stage, file)
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, body)
+      }
+      if (visibleCheck) {
+        const ready = stage
+        suiteDigest = visibleDigest(checkId, (file) => digest(readFileSync(join(ready, file))))
+      }
+    } catch {
+      return finish({ status: 'error', ...noCounts, reason: 'staging_io' })
     }
-    if (visibleCheck) {
-      suiteDigest = visibleDigest(checkId, (file) => digest(readFileSync(join(stage, file))))
-      return finish(await visibleScore(stage, checkId, signal))
-    }
+    if (visibleCheck) return finish(await visibleScore(stage, checkId, signal))
     const result = await externalScore(
       stage,
       checkId === 'legacy' ? legacy : sealed[caseId],
@@ -443,6 +440,6 @@ export async function check(
     )
     return finish(result.score, result.criteria)
   } finally {
-    rmSync(stage, { recursive: true, force: true })
+    if (stage) rmSync(stage, { recursive: true, force: true })
   }
 }
