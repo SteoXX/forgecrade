@@ -78,6 +78,11 @@ export const WorkGate = z.strictObject({
 })
 const reason = z.enum([
   'ambiguous',
+  'rate_limit',
+  'quota',
+  'timeout',
+  'auth',
+  'provider',
   'conflict',
   'stopped',
   'exhausted',
@@ -114,6 +119,7 @@ export const Workflow = z.strictObject({
     )
     .max(9),
   // Computed on read from the exact candidate, never accepted in a decision.
+  pendingDelivery: z.literal(true).optional(),
   diff: z.string().max(65536).optional(),
   gate: WorkGate.optional(),
   reason: reason.optional(),

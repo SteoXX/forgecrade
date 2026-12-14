@@ -193,12 +193,21 @@ export function openPlanning(
   run.status = 'planning'
 }
 const problems = {
+  cancelled:
+    'Tentativo annullato. Verifica in sola lettura se il provider ha già ricevuto la richiesta.',
+  rate_limit:
+    'Limite di frequenza raggiunto. Verifica lo stato del turno originale prima di procedere.',
+  quota: 'Quota esaurita. Controlla il piano e il turno originale senza cambiare provider.',
+  timeout: 'Tempo scaduto. Verifica il turno originale e la ricevuta locale.',
+  provider: 'Modello o provider non disponibile. Conserva il profilo autorizzato.',
+  auth: 'Autenticazione non confermata. Verifica la sessione autorizzata.',
   scope: 'Richiesta fuori dal profilo di formattazione.',
   unclear: 'Operazione non univoca.',
   example: 'Il criterio deve mostrare tutte le trasformazioni con un esempio coerente.',
   source: 'La base standard o i due file autorizzati non sono confermati.',
   mismatch: 'Il suggerimento non corrisponde alla richiesta e al criterio.',
-  unconfirmed: 'Esito del planner non confermato. Tentativo sospeso.',
+  unconfirmed:
+    'Esito incerto. Confronta il turno originale con la ricevuta e la base. Tentativo sospeso.',
 }
 export function finishPlanning(run: IntakeRun, data: SuggestionResult, at: number) {
   const p = run.planning

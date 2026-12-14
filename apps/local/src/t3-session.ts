@@ -16,7 +16,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import type { T3PlanPort } from '@forgecrade/runtime'
+import { ProviderStop, type T3PlanPort } from '@forgecrade/runtime'
 import { z } from 'zod'
 
 const exec = promisify(execFile)
@@ -53,9 +53,14 @@ export function t3Session(
   const t3 = file(process.env.FORGECRADE_T3_BINARY, true)
   const codex = file(process.env.FORGECRADE_CODEX_BINARY, true)
   file(join(dirname(codex), 'codex-code-mode-host'), true)
-  const auth = file(process.env.FORGECRADE_CODEX_AUTH ?? join(homedir(), '.codex/auth.json'))
-  const identity = z.object({ auth_mode: z.literal('chatgpt') })
-  identity.parse(JSON.parse(readFileSync(auth, 'utf8')))
+  let auth: string
+  try {
+    auth = file(process.env.FORGECRADE_CODEX_AUTH ?? join(homedir(), '.codex/auth.json'))
+    const identity = z.object({ auth_mode: z.literal('chatgpt') })
+    identity.parse(JSON.parse(readFileSync(auth, 'utf8')))
+  } catch {
+    throw new ProviderStop('auth')
+  }
   file(wrapper, true)
   const home = join(directory, 't3-home')
   const runtime = join(directory, 't3-runtime')

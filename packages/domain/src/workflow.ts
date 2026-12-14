@@ -244,12 +244,18 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
   check(flow)
   if (step.kind === 'hold') {
     check(['running', 'gate', 'approved'].includes(flow.status))
+    if (flow.status === 'approved' && step.reason === 'ambiguous') flow.pendingDelivery = true
     flow.status = 'paused'
     flow.reason = step.reason
     return
   }
   if (step.kind === 'delivered') {
-    check(flow.status === 'approved' && flow.gate?.candidate === step.candidate)
+    check(
+      (flow.status === 'approved' || (flow.status === 'paused' && flow.pendingDelivery)) &&
+        flow.gate?.candidate === step.candidate,
+    )
+    delete flow.pendingDelivery
+    delete flow.reason
     flow.status = 'delivered'
     return
   }

@@ -1,10 +1,15 @@
+import { execFile } from 'node:child_process'
+import { promisify, isDeepStrictEqual } from 'node:util'
+import { fileURLToPath } from 'node:url'
+import { dirname } from 'node:path'
 import { busy } from './planner-receipts.js'
 import type { PeerSuggestion } from './suggestion.js'
 import { Workflows } from './workflow.js'
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
 import {
+  RestoreReport,
+  SnapshotRequest,
   IntakeCommand,
   ProjectView,
   Registration,
@@ -14,13 +19,14 @@ import {
   type IntakeRun,
 } from '@forgecrade/contracts'
 import { Conflict } from '@forgecrade/domain'
-import { durable, type LocalProjects } from '@forgecrade/runtime'
+import { durable, env, retireCheck, type LocalProjects } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 
 const interrupted = { exit: -1, durationMs: 0, outcome: 'interrupted' } as const
 const receipt = ProjectResult.extend({ root: Registration.shape.root, sha: LocalBranch.shape.sha })
 type Inputs = Awaited<ReturnType<LocalProjects['inputs']>>
 export class Projects {
+  private restoring = false
   private readonly active = new Set<Promise<void>>()
   private readonly failed = new Set<string>()
   private readonly workflows: Workflows
@@ -38,6 +44,30 @@ export class Projects {
   }
   list() {
     return { root: this.git.scope, projects: this.journal.list(this.git.scope) }
+  }
+  async restore(input: unknown) {
+    const { digest } = SnapshotRequest.parse(input)
+    if (this.restoring) throw new Conflict('Restore in progress')
+    this.restoring = true
+    try {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [fileURLToPath(new URL('./archive-reader.js', import.meta.url)), digest, this.git.scope],
+        {
+          cwd: dirname(this.journal.databasePath),
+          env,
+          timeout: 30000,
+          maxBuffer: 16384,
+          killSignal: 'SIGKILL',
+          signal: this.signal,
+        },
+      )
+      const report = RestoreReport.parse(JSON.parse(stdout))
+      if (report.digest !== digest) throw new Conflict('Snapshot changed')
+      return report
+    } finally {
+      this.restoring = false
+    }
   }
   async register(input: Registration) {
     const cmd = Registration.parse(input)
@@ -66,7 +96,12 @@ export class Projects {
     return { repo, branches, validate, state }
   }
   async read(id: string) {
-    const { state, branches } = await this.open(id, this.deadline())
+    const opened = await this.open(id, this.deadline())
+    const { branches } = opened
+    let state = opened.state
+    const uncertain = state.runs.filter((r) => r.workflow?.pendingDelivery)
+    for (const run of uncertain) await this.workflows.reconcileDelivery(id, run)
+    if (uncertain.length) state = this.journal.read(this.git.scope, id).state
     const gated = state.runs.find((run) => run.workflow?.status === 'gate')
     const diff = gated ? await this.workflows.observe(id, gated) : undefined
     const preview = state.runs.filter((run) => run.status === 'ready' && run.planning?.digest)
@@ -121,6 +156,8 @@ export class Projects {
       cmd,
       () => {
         validate()
+        if (cmd.action === 'authorize' && this.active.size >= 2)
+          throw new Conflict('Local runner capacity')
         this.workflows.guard(cmd)
       },
       resolution,
@@ -159,7 +196,12 @@ export class Projects {
   private async perform(id: string, run: IntakeRun, key: string, inputs: Inputs) {
     let result: CheckResult
     try {
-      result = CheckResult.parse(await this.git.check(inputs, run, this.signal))
+      result = CheckResult.parse(
+        await this.git.check(inputs, run, this.signal, {
+          root: dirname(this.journal.databasePath),
+          id: key,
+        }),
+      )
     } catch {
       result = this.signal.aborted ? interrupted : { ...interrupted, outcome: 'unavailable' }
     }
@@ -184,8 +226,12 @@ export class Projects {
     for (const { id } of this.list().projects) {
       for (const run of this.journal.read(this.git.scope, id).state.runs) {
         this.workflows.recover(id, run)
+        for (const a of run.workflow?.attempts ?? [])
+          if (a.task === 'qa' || a.task === 'review')
+            retireCheck({ root: dirname(this.journal.databasePath), id: a.id })
         const key = run.authorization
         if (!key) continue
+        retireCheck({ root: dirname(this.journal.databasePath), id: key })
         const path = this.file(key)
         const info = lstatSync(path, { throwIfNoEntry: false })
         if (!info) {

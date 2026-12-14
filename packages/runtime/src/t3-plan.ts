@@ -1,3 +1,4 @@
+import { checkProvider, ProviderStop } from './provider-stop.js'
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import {
@@ -66,7 +67,7 @@ const detail = z.object({
   ),
   error: z.unknown(),
 })
-const intent = z.strictObject({
+export const intent = z.strictObject({
   version: z.literal(1),
   key: z
     .string()
@@ -79,7 +80,7 @@ const intent = z.strictObject({
 })
 type Intent = z.infer<typeof intent>
 const preflight = intent.extend({ branch: z.string() })
-const receipt = z.strictObject({
+export const receipt = z.strictObject({
   output: z.string().max(64),
   turn: PlanTurn,
 })
@@ -139,7 +140,7 @@ const producers = {
 
 export class T3Turns {
   readonly #receipts: string
-  #availability: Promise<void> | undefined
+  #availability: Promise<Set<string>> | undefined
   constructor(
     private readonly root: string,
     private readonly port: T3PlanPort,
@@ -164,16 +165,18 @@ export class T3Turns {
     return result
   }
 
-  async #verifyProject() {
+  async #verifyProject(title: string) {
     this.#availability ??= (async () => {
       const probe = ['thread', 'list', '--project', join(this.root, 'repo'), '--json']
-      threadList.parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
+      const { rows } = threadList.parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
+      return new Set(rows.map((r) => r.title))
     })()
+    const pending = this.#availability
     try {
-      await this.#availability
-    } catch (error) {
-      this.#availability = undefined
-      throw error
+      // Share a concurrent probe, never reuse stale absence on recovery.
+      ensure(!(await pending).has(title))
+    } finally {
+      if (this.#availability === pending) this.#availability = undefined
     }
   }
 
@@ -183,6 +186,7 @@ export class T3Turns {
     signal: AbortSignal,
     recovering: boolean,
     check?: () => void,
+    onStop?: (error: ProviderStop) => void,
   ) {
     intent.parse(binding)
     const path = join(this.#receipts, binding.key)
@@ -219,7 +223,7 @@ export class T3Turns {
           branch,
         }),
       )
-      await this.#verifyProject()
+      await this.#verifyProject(title)
       signal.throwIfAborted()
       check?.()
       const authorize = () => {
@@ -291,8 +295,7 @@ export class T3Turns {
             thread.providerInstanceId === 'codex' &&
             thread.model === binding.model &&
             thread.runCount <= 1 &&
-            thread.pendingRequestCount === 0 &&
-            error === null,
+            thread.pendingRequestCount === 0,
         )
         // List and detail may straddle the start of a turn. A newly visible run
         // must not already belong to a different thread in this same snapshot.
@@ -303,6 +306,7 @@ export class T3Turns {
               (found.latestRunId === null || found.latestRunId === thread.latestRunId),
           )
         }
+        checkProvider(error, onStop)
         if (thread.status === 'completed') {
           ensure(thread.runCount === 1 && thread.branch === branch)
           const runId = PlanTurn.shape.runId.parse(thread.latestRunId)
@@ -352,7 +356,7 @@ export class T3Turns {
       }
       await setTimeout(1000, undefined, { signal: deadline })
     }
-    throw new Error('Unconfirmed T3 result')
+    throw new ProviderStop('timeout')
   }
 }
 export class T3InvoiceRepository extends InvoiceRepository {

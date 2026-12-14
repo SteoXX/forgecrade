@@ -221,27 +221,34 @@ function object(repo: string, kind: 'commit' | 'tree' | 'blob', id: string) {
   return bytes
 }
 
+export function deliveryProof(run: string, commit: string) {
+  return { ref: formatRef, candidate: commit, attribution: 'Minutes ' + run } as const
+}
+
 export function withStableDeliveryRef(
   repo: string,
   run: string,
   commit: string,
   readObjects: () => void,
 ) {
+  const proof = deliveryProof(run, commit)
   const checkRef = () =>
     ensure(
       git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', formatRef]) ===
         formatRef + ' ' + commit &&
-        git(repo, ['reflog', 'show', '--format=%H %gs', formatRef]) === commit + ' Minutes ' + run,
+        git(repo, ['reflog', 'show', '--format=%H %gs', formatRef]) ===
+          commit + ' ' + proof.attribution,
     )
 
   checkRef()
   readObjects()
   // The ref or its attribution could have changed while we read the objects.
   checkRef()
+  return proof
 }
 
 export function confirm(repo: string, run: string, commit: string, base: string) {
-  withStableDeliveryRef(repo, run, commit, () => {
+  return withStableDeliveryRef(repo, run, commit, () => {
     const header = object(repo, 'commit', commit).toString('utf8').split('\n')
     ensure(header[1] === 'parent ' + base && header[2]?.startsWith('author ') === true)
     const tree = sha.parse(/^tree ([0-9a-f]{40})$/.exec(header[0] ?? '')?.[1])

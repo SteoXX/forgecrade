@@ -1,7 +1,9 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { restore, snapshot } from '../archive.js'
+import { histories, records } from '../archive-inventory.js'
 import { tmpdir } from 'node:os'
 import {
   existsSync,
@@ -15,7 +17,7 @@ import {
 } from 'node:fs'
 import { FormatCommand, formatBrief, formatRef } from '@forgecrade/contracts'
 import { Planner } from '../plan.js'
-import { Store } from '@forgecrade/store'
+import { inventory, Store } from '@forgecrade/store'
 import { InvoiceRepository, env, gitOptions, type T3PlanPort } from '@forgecrade/runtime'
 import { FormatService } from '../format.js'
 import { runTests, withStableDeliveryRef } from '../format-git.js'
@@ -43,8 +45,10 @@ async function fixture(
   runner: typeof runTests = async () => ({ exit: 0, output: 'synthetic', accepted: true }),
   testSource = spec,
 ) {
-  const root = mkdtempSync(join(tmpdir(), 'minutes-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = mkdtempSync(join(tmpdir(), 'minutes-'))
+  const root = join(parent, 'minutes')
+  mkdirSync(root)
+  t.after(() => rmSync(parent, { recursive: true, force: true }))
   const repo = join(root, 'repo')
   const git = (...args: string[]) =>
     execFileSync('git', [...gitOptions, ...args], { cwd: repo, env, encoding: 'utf8' }).trim()
@@ -477,3 +481,244 @@ test('Minutes distinguishes a later draft from the delivered commit', async (t) 
   assert.equal(view.evidence?.candidate, gate.candidate)
   assert.equal(git('rev-parse', formatRef), gate.candidate)
 })
+
+test('offline history verifies Invoice, Minutes receipts and the isolated toy together', async (t) => {
+  const { snapshot, restore } = await import('../archive.js')
+  const { dirname } = await import('node:path')
+  const { ToyRepository, ToyPeer } = await import('@forgecrade/runtime')
+  const { taskScope, destination } = await import('@forgecrade/contracts')
+  const { TaskService } = await import('../task.js')
+  const { root, current, start, project, calls } = await fixture(t)
+  const parent = dirname(root)
+  const state = new Store(join(parent, 'state.sqlite'))
+  const toy = join(parent, 'toy'),
+    invoice = join(parent, 'invoice')
+  mkdirSync(toy)
+  mkdirSync(invoice)
+  const git = new ToyRepository(toy)
+  const task = new TaskService(state.journal, git, new ToyPeer(git))
+  const planner = new Planner(state.plans, new InvoiceRepository(invoice))
+  let integrated: string | undefined
+  try {
+    task.command({ ...taskScope, key: 'register-history', op: 'register' })
+    task.command({ ...taskScope, key: 'start-history', op: 'start', baseSha: git.original() })
+    assert.equal(task.recover().events.at(-1)?.status, 'awaiting_approval')
+    const plan = await planner.run()
+    assert.ok(plan.gate)
+    integrated = planner.decide({ gate: plan.gate, choice: 'approve' }).integratedSha
+    assert.ok(integrated)
+  } finally {
+    state.close()
+  }
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  assert.equal((await current.command({ ...gate, action: 'approve' })).status, 'delivered')
+  const copy = snapshot(parent)
+  assert.equal(copy.repositories, 3)
+  unlinkSync(join(root, 't3-receipts', project.run + '-inspect.receipt'))
+  assert.throws(() => snapshot(parent))
+  const report = restore(parent, copy.digest)
+  assert.equal(report.receipts, 2)
+  const rootCopy = join(parent, 'restored', report.folder)
+  for (const [area, ref, sha] of [
+    ['invoice', destination, integrated],
+    ['minutes', formatRef, gate.candidate],
+    ['toy', 'refs/heads/' + taskScope.branch, git.original()],
+  ] as const) {
+    const found = execFileSync('git', ['rev-parse', ref], {
+      cwd: join(rootCopy, area, 'repo.git'),
+      env,
+      encoding: 'utf8',
+    }).trim()
+    assert.equal(found, sha)
+  }
+  assert.deepEqual(calls, ['minutes', 'inspect'])
+})
+
+function minutesCopy(root: string) {
+  const parent = dirname(root)
+  new Store(join(parent, 'state.sqlite')).close()
+  const report = restore(parent, snapshot(parent).digest)
+  const target = join(parent, 'restored', report.folder)
+  const bare = join(target, 'minutes', 'repo.git')
+  const git = (...args: string[]) =>
+    execFileSync('git', [...gitOptions, ...args], { cwd: bare, env, encoding: 'utf8' }).trim()
+  const data = records.parse(JSON.parse(readFileSync(join(target, 'records.json'), 'utf8')))
+  return { report, target, git, bare, data }
+}
+
+for (const action of ['approve', 'reject'] as const)
+  test('Minutes archives only the historical draft after ' + action, async (t) => {
+    const { root, repo, project, current, start, git } = await fixture(t)
+    await current.command(start)
+    await current.wait()
+    const gate = current.view().gate
+    assert.ok(gate)
+    await current.command({ ...gate, action })
+    const draft = join(repo, 'format.mjs')
+    writeFileSync(draft, '// next local draft\n')
+    git('add', 'format.mjs')
+    git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '-qm',
+      'New local draft',
+    )
+    const later = git('rev-parse', 'HEAD')
+    writeFileSync(draft, '// unsaved changes\n')
+    const original = () => [
+      git('show-ref'),
+      git('status', '--porcelain'),
+      git('ls-files', '--stage'),
+      readFileSync(draft, 'utf8'),
+    ]
+    const before = original()
+    assert.equal(current.view().draftChanged, true)
+    assert.equal(current.view().status, action === 'approve' ? 'delivered' : 'rejected')
+    const copy = minutesCopy(root)
+    assert.equal(copy.report.unresolved, 0)
+    assert.equal(copy.git('rev-parse', 'main'), project.base)
+    assert.equal(
+      copy.git('for-each-ref', '--format=%(objectname)', formatRef),
+      action === 'approve' ? gate.candidate : '',
+    )
+    assert.equal(copy.git('cat-file', '-t', gate.candidate), 'commit')
+    assert.notEqual(
+      spawnSync('git', [...gitOptions, 'cat-file', '-e', later], { cwd: copy.bare, env }).status,
+      0,
+    )
+    assert.deepEqual(original(), before)
+    if (action === 'approve') {
+      const m = copy.data.minutes
+      assert.ok(m?.publication)
+      assert.equal(m.publication.attribution, 'Minutes ' + project.run)
+      delete m.publication
+      const old = histories(inventory(join(copy.target, 'state.sqlite')), copy.data)
+      assert.equal(old.unresolved, 1)
+      assert.equal(old.list[0]?.refs[formatRef], undefined)
+    }
+  })
+
+for (const fault of [
+  'unpublished',
+  'unattributed',
+  'missing log',
+  'late',
+  'changed lifetime',
+] as const)
+  test('Minutes keeps an approval uncertain without publication evidence: ' + fault, async (t) => {
+    const { root, repo, current, start, git, calls } = await fixture(t)
+    await current.command(start)
+    await current.wait()
+    const gate = current.view().gate
+    assert.ok(gate)
+    const choice = { ...gate, action: 'approve' as const }
+    if (fault === 'unpublished' || fault === 'unattributed') {
+      writeFileSync(join(root, 'decision.json'), JSON.stringify({ ...choice, at: Date.now() }))
+      if (fault === 'unattributed')
+        git('update-ref', '--create-reflog', '-m', 'Local draft', formatRef, gate.candidate)
+    } else {
+      assert.equal((await current.command(choice)).status, 'delivered')
+      if (fault === 'missing log') {
+        const log = join(repo, '.git', 'logs', formatRef)
+        renameSync(log, log + '.held')
+      } else {
+        const expiresAt = gate.expiresAt + Number(fault === 'changed lifetime')
+        writeFileSync(join(root, 'gate.json'), JSON.stringify({ ...gate, expiresAt }))
+        writeFileSync(
+          join(root, 'decision.json'),
+          JSON.stringify({ ...choice, expiresAt, at: fault === 'late' ? expiresAt : Date.now() }),
+        )
+      }
+    }
+    const refs = git('show-ref')
+    assert.equal(current.view().status, 'uncertain')
+    const copy = minutesCopy(root)
+    assert.equal(copy.report.unresolved, 1)
+    assert.equal(copy.data.minutes?.decision?.candidate, gate.candidate)
+    assert.equal(copy.data.minutes?.publication, undefined)
+    assert.equal(copy.git('cat-file', '-t', gate.candidate), 'commit')
+    assert.equal(copy.git('for-each-ref', formatRef), '')
+    assert.equal(git('show-ref'), refs)
+    assert.deepEqual(calls, ['minutes', 'inspect'])
+  })
+
+for (const format of ['legacy', 'veto'] as const)
+  test(
+    'Minutes archives a verified ' + format + ' veto even before the failure marker',
+    async (t) => {
+      const { root, project, current, start, service, git, calls } = await fixture(t, format)
+      await current.command(start)
+      await current.wait()
+      unlinkSync(join(root, 'failed.json'))
+      const restarted = service()
+      const view = restarted.view()
+      assert.equal(view.status, 'failed')
+      assert.equal(view.reason, format === 'veto' ? 'TESTS' : undefined)
+      await assert.rejects(restarted.command({ ...project, action: 'reconcile' }))
+      const copy = minutesCopy(root)
+      assert.equal(copy.report.unresolved, 0)
+      assert.equal(copy.report.receipts, 2)
+      assert.equal(copy.data.minutes?.review?.pass, false)
+      assert.equal(copy.data.minutes?.failed, undefined)
+      assert.equal(copy.git('for-each-ref', formatRef), '')
+      assert.equal(git('for-each-ref', formatRef), '')
+      assert.deepEqual(calls, ['minutes', 'inspect'])
+      const db = inventory(join(copy.target, 'state.sqlite'))
+      const proof = copy.data.receipts.at(-1)
+      assert.ok(proof)
+      proof.receipt.output = 'REJECT ' + project.base
+      assert.equal(histories(db, copy.data).unresolved, 1)
+      copy.data.receipts.pop()
+      assert.equal(histories(db, copy.data).unresolved, 1)
+    },
+  )
+
+for (const fault of ['missing', 'sha', 'turn', 'reason', 'intent', 'review'])
+  test('Minutes leaves an unverified veto suspended: ' + fault, async (t) => {
+    const { root, project, current, start, service, git, calls } = await fixture(t, 'veto')
+    await current.command(start)
+    await current.wait()
+    if (fault !== 'intent') unlinkSync(join(root, 'failed.json'))
+    const prefix = join(root, 't3-receipts', project.run + '-inspect')
+    const file = prefix + '.receipt'
+    const proof = records.shape.receipts.element.parse({
+      intent: JSON.parse(readFileSync(prefix + '.intent', 'utf8')),
+      receipt: JSON.parse(readFileSync(file, 'utf8')),
+    })
+    if (fault === 'missing') unlinkSync(file)
+    else if (fault === 'intent') unlinkSync(prefix + '.intent')
+    else if (fault === 'review') {
+      const path = join(root, 'review.json')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          turn: { ...proof.receipt.turn, inputSha: project.base },
+          pass: false,
+          reason: 'TESTS',
+        }),
+      )
+    } else {
+      if (fault === 'sha') proof.receipt.output = 'REJECT ' + project.base + ' TESTS'
+      if (fault === 'turn') proof.receipt.turn.runId = 'other'
+      if (fault === 'reason')
+        proof.receipt.output = 'REJECT ' + proof.receipt.turn.inputSha + ' LOGIC'
+      writeFileSync(file, JSON.stringify(proof.receipt))
+    }
+    const view = service().view()
+    assert.equal(view.status, 'paused')
+    assert.equal(view.reason, undefined)
+    assert.equal(view.gate, undefined)
+    const copy = minutesCopy(root)
+    assert.equal(copy.report.unresolved, 1)
+    assert.equal(copy.report.receipts, 1)
+    assert.equal(copy.data.minutes?.review?.pass, false)
+    assert.equal(copy.git('for-each-ref', formatRef), '')
+    assert.equal(git('for-each-ref', formatRef), '')
+    assert.deepEqual(calls, ['minutes', 'inspect'])
+  })

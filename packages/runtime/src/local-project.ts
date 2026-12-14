@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { existsSync, statSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { join, sep, resolve, isAbsolute } from 'node:path'
-import { tmpdir } from 'node:os'
+import { checkStage, type CheckSlot } from './check-stage.js'
 import { LocalBranch, Registration, type IntakeRun, type CheckResult } from '@forgecrade/contracts'
 import { directory, env, gitOptions, ensure } from './toy.js'
 import { runNode } from './node-check.js'
@@ -129,18 +129,22 @@ export class LocalProjects {
     return inputs
   }
   protected readonly run = runNode
-  async check(inputs: CheckInputs, run: IntakeRun, signal: AbortSignal): Promise<CheckResult> {
+  async check(
+    inputs: CheckInputs,
+    run: IntakeRun,
+    signal: AbortSignal,
+    slot: CheckSlot,
+  ): Promise<CheckResult> {
     const start = performance.now()
-    const stage = mkdtempSync(join(tmpdir(), 'forgecrade-check-'))
+
+    ensure(
+      run.profile !== 'intake' &&
+        inputs.length === 2 &&
+        inputs[0]?.name === 'index.mjs' &&
+        inputs[1]?.name === scripts[run.profile],
+    )
+    const { stage, dispose } = checkStage(slot, inputs)
     try {
-      ensure(
-        run.profile !== 'intake' &&
-          inputs.length === 2 &&
-          inputs[0]?.name === 'index.mjs' &&
-          inputs[1]?.name === scripts[run.profile],
-      )
-      for (const { name, bytes } of inputs)
-        writeFileSync(join(stage, name), bytes, { flag: 'wx', mode: 0o400 })
       const build = run.profile === 'build'
       const remaining = Math.floor(run.seconds * 1000 - (performance.now() - start))
       ensure(remaining > 0)
@@ -162,7 +166,7 @@ export class LocalProjects {
         outcome: exit === 0 ? 'passed' : exit < 0 ? 'interrupted' : 'failed',
       }
     } finally {
-      rmSync(stage, { recursive: true, force: true })
+      dispose()
     }
   }
 }

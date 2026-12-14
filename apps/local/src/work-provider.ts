@@ -1,6 +1,6 @@
-import { join } from 'node:path'
-import { writeFileSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { join, dirname } from 'node:path'
+import { writeFileSync, readFileSync } from 'node:fs'
+import { checkStage, type CheckSlot, type ProviderStop } from '@forgecrade/runtime'
 import {
   parseMinutesVerdict,
   workFiles,
@@ -13,7 +13,14 @@ import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
 import { t3Session } from './t3-session.js'
 import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 
-type Job = { git: WorkGit; run: IntakeRun; a: WorkAttempt; signal: AbortSignal; guard: () => void }
+type Job = {
+  git: WorkGit
+  run: IntakeRun
+  a: WorkAttempt
+  signal: AbortSignal
+  guard: () => void
+  onStop: (error: ProviderStop) => void
+}
 const examples = ['  Alba  ', '', 'notte', 'un  due', '  a\tb\nc ', 'città', '   ']
 function expressions(run: IntakeRun) {
   const spec = run.proposal?.binding?.selection
@@ -115,7 +122,7 @@ function prompt(run: IntakeRun, a: WorkAttempt) {
       ' in place by direct shell redirection. The directory is read-only. No temporary files or renames. The coordinator runs the tests separately. Reply only DONE.',
   ].join('\n')
 }
-async function live({ run, git, a, signal, guard }: Job) {
+async function live({ run, git, a, signal, guard, onStop }: Job) {
   const lifetime = new AbortController()
   const cancel = () => lifetime.abort()
   signal.addEventListener('abort', cancel, { once: true })
@@ -130,10 +137,17 @@ async function live({ run, git, a, signal, guard }: Job) {
       )
     })
     const intent = binding(a)
-    const result = await turns.result(intent, prompt(run, a), signal, false, () => {
-      guard()
-      return { token: 1, expiresAt: Date.now() + 8000 }
-    })
+    const result = await turns.result(
+      intent,
+      prompt(run, a),
+      signal,
+      false,
+      () => {
+        guard()
+        return { token: 1, expiresAt: Date.now() + 8000 }
+      },
+      onStop,
+    )
     ensure(JSON.stringify(turns.stored(intent)) === JSON.stringify(result))
     const path = join(port.worktrees, result.turn.worktree)
     await git.verifyBranch(path, a, 'factory/' + a.id + '/' + role(a))
@@ -166,11 +180,13 @@ async function check(
   suite: string,
   signal: AbortSignal,
   until: number,
+  slot: CheckSlot,
 ) {
-  const stage = mkdtempSync(join(tmpdir(), 'forgecrade-qa-'))
+  const { stage, dispose } = checkStage(slot, [
+    { name: namesFor(run)[0], bytes: module },
+    { name: workFiles[1], bytes: suite },
+  ])
   try {
-    writeFileSync(join(stage, namesFor(run)[0]), module, { mode: 0o400, flag: 'wx' })
-    writeFileSync(join(stage, workFiles[1]), suite, { mode: 0o400, flag: 'wx' })
     const remaining = Math.floor(until - performance.now())
     ensure(remaining > 0)
     const result = await runNode(stage, ['--test', workFiles[1]], signal, remaining, false, true)
@@ -182,7 +198,7 @@ async function check(
     if (result.status === 1 && fail && result.stdout.includes('ERR_ASSERTION')) return 1
     throw new Error('Inconclusive QA')
   } finally {
-    rmSync(stage, { recursive: true, force: true })
+    dispose()
   }
 }
 export async function performWork(job: Job): Promise<WorkOutcome> {
@@ -195,11 +211,12 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
   if (a.task === 'qa' || a.task === 'review') {
     const [module, suite] = await git.inspect(path, a, a.input)
     if (!module || !suite) throw new Error('Missing candidate')
+    const slot = { root: dirname(dirname(git.root)), id: a.id }
     const start = performance.now(),
       until = start + run.seconds * 1000
     if (a.task === 'qa') {
-      const exit = await check(run, module, tests(run, examples), signal, until)
-      if (!exit) ensure((await check(run, module, suite, signal, until)) === 0)
+      const exit = await check(run, module, tests(run, examples), signal, until, slot)
+      if (!exit) ensure((await check(run, module, suite, signal, until, slot)) === 0)
       const durationMs = Math.ceil(performance.now() - start)
       await git.inspect(path, a, a.input)
       return {
@@ -225,7 +242,7 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
     // An independent read-only reviewer requires the regression to fail on the original code.
     const [original] = await checkSource(git.source, run)
     if (!original) throw new Error('Missing base')
-    const red = await check(run, original, suite, signal, until)
+    const red = await check(run, original, suite, signal, until, slot)
     return red
       ? { id, commit: a.input, verdict: 'approved' }
       : { id, commit: a.input, verdict: 'rejected', reason: 'TESTS' }

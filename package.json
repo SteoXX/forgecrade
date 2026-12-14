@@ -19,6 +19,8 @@
     "compile:node": "pnpm -r run compile",
     "lint": "biome lint --error-on-warnings src tests packages apps m0 *.ts",
     "test:local": "python3 scripts/test-t3-bridge.py && node --test apps/local/dist/tests/*.test.js",
+    "snapshot": "pnpm compile:node && node apps/local/dist/cli.js snapshot",
+    "restore": "pnpm compile:node && node apps/local/dist/cli.js restore",
     "benchmark": "pnpm compile:node && node apps/local/dist/benchmark.js",
     "migrate": "pnpm compile:node && node apps/local/dist/cli.js migrate",
     "fixture": "pnpm compile:node && node apps/local/dist/cli.js seed",

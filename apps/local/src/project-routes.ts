@@ -7,6 +7,8 @@ import {
   ProjectList,
   ProjectView,
   RegistryEntry,
+  RestoreReport,
+  SnapshotRequest,
 } from '@forgecrade/contracts'
 import type { Projects } from './projects.js'
 
@@ -32,6 +34,19 @@ export function projectRoutes(app: FastifyInstance, service: Projects, cookie: s
       return reply.code(409).send({ code: 'registration_failed' })
     }
   })
+  app.post(
+    projectsPath + '/history/restore',
+    { schema: schema(RestoreReport), bodyLimit: 256 },
+    async (req, reply) => {
+      const cmd = SnapshotRequest.safeParse(req.body)
+      if (!cmd.success) return reply.code(400).send({ code: 'invalid_digest' })
+      try {
+        return await service.restore(cmd.data)
+      } catch {
+        return reply.code(409).send({ code: 'restore_unconfirmed' })
+      }
+    },
+  )
   const path = projectsPath + '/:id'
   const detail = schema(ProjectView)
   app.get<{ Params: { id: string } }>(path, { schema: detail }, async (req, reply) => {

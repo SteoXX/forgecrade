@@ -1,3 +1,7 @@
+import { checkProvider } from '@forgecrade/runtime'
+import { peerSuggestion } from '../suggestion.js'
+import { appendFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import { InvoiceRepository, LocalProjects, ToyPeer, ToyRepository } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
@@ -18,6 +22,18 @@ const projects = new Projects(
   store.projects,
   new LocalProjects(join(root, 'projects'), root),
   lifetime.signal,
+  false,
+  process.argv[4] === 'controlled'
+    ? async (text, signal) => {
+        appendFileSync(join(root, 'peer.log'), 'start\n')
+        if (text === 'converti il testo in minuscolo')
+          checkProvider({ code: 'rate_limit_exceeded' })
+        if (text === 'converti il testo in maiuscolo')
+          checkProvider({ code: 'usage_limit_reached' })
+        if (text === 'togli gli spazi esterni') await delay(60000, undefined, { signal })
+        return peerSuggestion(text)
+      }
+    : undefined,
 )
 const app = createServer(
   (id) => store.project(id),

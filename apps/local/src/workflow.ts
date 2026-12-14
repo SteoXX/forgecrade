@@ -1,4 +1,4 @@
-import { PlannerReceipts } from './planner-receipts.js'
+import { busy, PlannerReceipts } from './planner-receipts.js'
 import { suggest, verifySuggestion, peerSuggestion, type PeerSuggestion } from './suggestion.js'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -18,7 +18,13 @@ import {
   selectionIssue,
   verifyConfirmation,
 } from '@forgecrade/domain'
-import { directory, ensure, type LocalProjects } from '@forgecrade/runtime'
+import {
+  directory,
+  ensure,
+  ProviderStop,
+  stopReason,
+  type LocalProjects,
+} from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 import { WorkGit, checkSource, inspectSource } from './work-git.js'
 import { performWork, verifyReceipts } from './work-provider.js'
@@ -34,6 +40,7 @@ export class Workflows {
     private lifetime: AbortSignal,
     readonly live: boolean,
     private peer: PeerSuggestion = peerSuggestion,
+    private readonly perform: typeof performWork = performWork,
   ) {
     this.receipts = new PlannerReceipts(journal, local.scope, lifetime)
     this.root = join(dirname(journal.databasePath), 'workflows')
@@ -65,6 +72,22 @@ export class Workflows {
       .state.runs.find((r) => r.id === run.id)?.workflow
     if (current?.status === 'gate' && sameWork(current.gate, run.workflow?.gate))
       this.step(project, run.id, { kind: 'hold', reason })
+  }
+  // A committed decision is consumed. Only inspect the exact private ref,
+  // reflog, receipts and objects, never repeat publication.
+  async reconcileDelivery(project: string, run: IntakeRun) {
+    const flow = run.workflow,
+      gate = flow?.gate
+    if (!flow?.pendingDelivery || !gate) return
+    try {
+      const { git, identify } = this.context(project, run.id)
+      await this.verify(git, run)
+      await git.confirm(gate.candidate, gate.id)
+      identify()
+      this.step(project, run.id, { kind: 'delivered', candidate: gate.candidate })
+    } catch {
+      // Any doubt keeps the original approval and its evidence on hold.
+    }
   }
   async observe(project: string, run: IntakeRun) {
     const gate = run.workflow?.gate
@@ -128,13 +151,15 @@ export class Workflows {
     identify()
   }
   guard(cmd: IntakeCommand) {
+    if (cmd.action === 'cancelPlanner') ensure(!this.receipts.saving(cmd.attempt))
     if (cmd.action === 'suggest') ensure(!this.active && (cmd.mode === 'local' || this.live))
     if (cmd.action === 'launch' || (cmd.action === 'decide' && cmd.choice === 'approve'))
       ensure(!this.active)
     this.lifetime.throwIfAborted()
   }
   start(cmd: IntakeCommand) {
-    if (cmd.action === 'pause' && this.active?.run === cmd.run) this.active.controller.abort()
+    if ((cmd.action === 'pause' || cmd.action === 'cancelPlanner') && this.active?.run === cmd.run)
+      this.active.controller.abort()
     if (
       cmd.action !== 'suggest' &&
       cmd.action !== 'launch' &&
@@ -165,7 +190,8 @@ export class Workflows {
           this.step(project, run, { kind: 'delivered', candidate: cmd.gate.candidate })
         }
       })
-      .catch(async () => {
+      .catch(async (error: unknown) => {
+        const reason = stopReason(error, signal)
         controller.abort()
         if (cmd.action === 'suggest') {
           try {
@@ -173,30 +199,34 @@ export class Workflows {
               .read(this.local.scope, project)
               .state.runs.find((r) => r.id === run)
             if (request?.status === 'planning')
-              this.receipts.reconcile(project, request, { issue: 'unconfirmed' })
+              this.receipts.reconcile(project, request, { issue: reason ?? 'unconfirmed' })
           } catch {
             // Preserve any existing evidence. Observation can retry without dispatch.
           }
           return
         }
-        for (let n = 0; n < 12; n++) {
-          try {
-            const request = this.journal
-              .read(this.local.scope, project)
-              .state.runs.find((r) => r.id === run)
-            const current = request?.workflow
-            if (current && ['running', 'approved'].includes(current.status))
-              this.step(project, run, { kind: 'hold', reason: 'ambiguous' })
-            return
-          } catch {
-            await delay(100)
-          }
-        }
+        await this.hold(project, run, reason)
       })
       .finally(() => {
         if (this.active?.run === run) this.active = undefined
       })
     this.active = { run, controller, work }
+  }
+  private async hold(project: string, run: string, reason: ReturnType<typeof stopReason>) {
+    for (let n = 0; ; n++) {
+      try {
+        const request = this.journal
+          .read(this.local.scope, project)
+          .state.runs.find((r) => r.id === run)
+        const current = request?.workflow
+        if (current && ['running', 'approved'].includes(current.status))
+          this.step(project, run, { kind: 'hold', reason: reason ?? 'ambiguous' })
+        return
+      } catch (err) {
+        if (this.lifetime.aborted || (!busy(err) && n >= 2)) return
+        await delay(Math.min(500, 25 * (n + 1)))
+      }
+    }
   }
   observePlanning(project: string, run: IntakeRun) {
     if (run.planning && this.journal.now() >= run.planning.expiresAt && this.active?.run === run.id)
@@ -267,23 +297,47 @@ export class Workflows {
         this.step(project, id, { kind: 'reserve', attempt })
         batch.push(attempt)
       }
+      const fence = new AbortController()
+      const wave = AbortSignal.any([signal, fence.signal])
+      let cause: ProviderStop | undefined
+      let holding: Promise<void> | undefined
+      const onStop = (error: ProviderStop) => {
+        // Keep the first provider reason ahead of secondary aborts and
+        // inconclusive peers. Quota takes precedence only among observed reports.
+        if (cause && (cause.reason === 'quota' || error.reason !== 'quota')) return
+        cause = error
+        fence.abort(error)
+        if (error.reason === 'quota') holding = this.hold(project, id, error.reason)
+      }
+      // Drain workers only for cleanup. Authorization closes synchronously,
+      // including while a sibling is waiting for its dispatch handshake.
       const results = await Promise.allSettled(
         batch.map(async (a) => {
           const guard = () => {
+            wave.throwIfAborted()
             const { flow } = current()
             ensure(flow.attempts.some((r) => r.id === a.id && !r.outcome && r.input === a.input))
           }
-          guard()
-          const outcome = await performWork({ git, run, a, signal, guard })
-          guard()
-          this.step(project, id, { kind: 'finish', outcome })
+          try {
+            guard()
+            const outcome = await this.perform({ git, run, a, signal: wave, guard, onStop })
+            guard()
+            this.step(project, id, { kind: 'finish', outcome })
+          } catch (error) {
+            if (error instanceof ProviderStop) onStop(error)
+            throw error
+          }
         }),
       )
-      if (results.some((r) => r.status === 'rejected')) throw new Error('Unconfirmed attempt')
+      if (holding) await holding
+      if (cause) throw cause
+      const failed = results.find((r) => r.status === 'rejected')
+      if (failed?.status === 'rejected') throw failed.reason
     }
   }
   recover(project: string, run: IntakeRun) {
-    if (this.active?.run !== run.id) this.receipts.reconcile(project, run, { issue: 'unconfirmed' })
+    if (this.active?.run === run.id) return
+    this.receipts.reconcile(project, run, { issue: 'unconfirmed' })
     const flow = run.workflow
     if (!flow) return
     // No automatic re-dispatch after process loss, including an uncertain publication.

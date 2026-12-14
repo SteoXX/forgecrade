@@ -27,7 +27,20 @@ export function parseSuggestion(value: string) {
     throw new Error('Unconfirmed suggestion')
   return output
 }
-const problem = z.enum(['unclear', 'scope', 'example', 'source', 'unconfirmed', 'mismatch'])
+const problem = z.enum([
+  'unclear',
+  'scope',
+  'example',
+  'source',
+  'unconfirmed',
+  'mismatch',
+  'rate_limit',
+  'quota',
+  'timeout',
+  'auth',
+  'provider',
+  'cancelled',
+])
 export const Planning = z.strictObject({
   ...fields,
   mode: WorkMode,

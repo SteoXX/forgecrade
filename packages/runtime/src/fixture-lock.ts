@@ -4,11 +4,11 @@ import { directory, env, ensure } from './toy.js'
 
 // An inherited open file description keeps the directory lock alive even if the
 // coordinator dies while its synchronous child is still using the checkout.
-function acquire(root: string, signal?: AbortSignal) {
+export function acquire(root: string, signal?: AbortSignal, shared = false) {
   const fd = openSync(directory(root), 'r')
   try {
     signal?.throwIfAborted()
-    const lock = spawnSync('flock', ['--nonblock', '3'], {
+    const lock = spawnSync('flock', ['--nonblock', ...(shared ? ['--shared'] : []), '3'], {
       env,
       timeout: 5000,
       stdio: ['ignore', 'ignore', 'ignore', fd],
