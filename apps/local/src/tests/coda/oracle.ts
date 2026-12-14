@@ -330,7 +330,12 @@ function matches(result: Extract<Run, { status: 'exited' }>, vector: Vector) {
   }
 }
 
-async function externalScore(stage: string, vectors: Vector[], signal?: AbortSignal) {
+async function externalScore(
+  stage: string,
+  vectors: Vector[],
+  signal?: AbortSignal,
+  beforeLaunch?: () => Promise<void>,
+) {
   const criteria = new Map<string, Omit<Count, 'criterion'>>()
   for (const { criterion } of vectors) {
     const current = criteria.get(criterion) ?? { passed: null, total: 0, completed: 0 }
@@ -345,6 +350,7 @@ async function externalScore(stage: string, vectors: Vector[], signal?: AbortSig
   let passed = 0
   let completed = 0
   for (const vector of vectors) {
+    await beforeLaunch?.()
     const budget = Math.min(timeoutMs, suiteTimeoutMs - Math.ceil(performance.now() - start))
     const result = await run(
       stage,
@@ -369,12 +375,23 @@ async function externalScore(stage: string, vectors: Vector[], signal?: AbortSig
 
 export type CheckId = keyof typeof visible | 'legacy' | 'sealed'
 
+export function expectedSuiteDigest(
+  caseId: CaseId,
+  checkId: CheckId,
+  hash: (file: string) => string | undefined,
+) {
+  return checkId === 'unit' || checkId === 'cli'
+    ? visibleDigest(checkId, hash)
+    : manifest(caseId).suite.suites[checkId]
+}
+
 export async function check(
   repo: string,
   candidateSha: string,
   caseId: CaseId,
   checkId: CheckId,
   signal?: AbortSignal,
+  beforeLaunch?: () => Promise<void>,
 ): Promise<Verdict> {
   if (!fullSha.test(candidateSha)) throw new Error('Expected full candidate SHA')
   const { suite } = manifest(caseId)
@@ -436,8 +453,16 @@ export async function check(
     } catch {
       return { score: { status: 'error', ...noCounts, reason: 'staging_io' } }
     }
-    if (visibleCheck) return { score: await visibleScore(stage, checkId, signal) }
-    return externalScore(stage, checkId === 'legacy' ? legacy : sealed[caseId], signal)
+    if (visibleCheck) {
+      await beforeLaunch?.()
+      return { score: await visibleScore(stage, checkId, signal) }
+    }
+    return externalScore(
+      stage,
+      checkId === 'legacy' ? legacy : sealed[caseId],
+      signal,
+      beforeLaunch,
+    )
   }
   let result: Awaited<ReturnType<typeof checkStage>>
   let cleanupFailed = false

@@ -40,6 +40,7 @@ export class PreviewProjects extends LocalProjects {
       throw new PreviewError('repository_unavailable')
     })
     await this.verifyRef(repo, branch, context.case.baseSha, signal)
+    return repo
   }
 
   private async verifyRef(repo: string, branch: string, baseSha: string, signal: AbortSignal) {

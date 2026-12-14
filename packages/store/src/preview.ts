@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import {
+  ExecutionEvent,
   PreviewConfirmationV1,
   PreviewId,
   PreviewIntentV1,
@@ -15,6 +16,7 @@ import {
   previewJson,
   previewPlan,
   previewPolicyDigest,
+  validateExecution,
 } from '@forgecrade/domain'
 import { transaction } from './migrations.js'
 
@@ -34,6 +36,19 @@ const schema = [
   `CREATE TRIGGER preview_immutable_delete BEFORE DELETE ON preview_events
     BEGIN SELECT RAISE(ABORT,'preview journal is append only'); END`,
 ]
+const executionSchema = [
+  `CREATE TABLE execution_events (
+    run TEXT NOT NULL, revision INTEGER NOT NULL,
+    sequence INTEGER NOT NULL CHECK(sequence BETWEEN 1 AND 512),
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    hash TEXT NOT NULL CHECK(length(hash)=64),
+    PRIMARY KEY(run,revision,sequence)
+  ) STRICT`,
+  `CREATE TRIGGER execution_immutable_update BEFORE UPDATE ON execution_events
+    BEGIN SELECT RAISE(ABORT,'execution journal is append only'); END`,
+  `CREATE TRIGGER execution_immutable_delete BEFORE DELETE ON execution_events
+    BEGIN SELECT RAISE(ABORT,'execution journal is append only'); END`,
+]
 
 function journalError(error: unknown): never {
   if (error instanceof Error && 'errcode' in error && typeof error.errcode === 'number') {
@@ -46,10 +61,11 @@ function journalError(error: unknown): never {
 
 export class PreviewJournal {
   readonly #db: DatabaseSync
+  #execution = false
 
   constructor(
     path: string,
-    mode: 'create' | 'read' | 'confirm',
+    mode: 'create' | 'read' | 'confirm' | 'execute',
     private readonly clock: () => number = Date.now,
   ) {
     let db: DatabaseSync | undefined
@@ -74,14 +90,31 @@ export class PreviewJournal {
       const objects = this.#db
         .prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
         .all()
+      const matches = (expected: string[]) =>
+        objects.length === expected.length &&
+        expected.every((sql) => objects.some((object) => object.sql === sql))
+      this.#execution = matches([...schema, ...executionSchema])
       if (
         this.#db.prepare('PRAGMA application_id').get()?.application_id !== applicationId ||
         this.#db.prepare('PRAGMA user_version').get()?.user_version !== schemaVersion ||
-        objects.length !== schema.length ||
-        schema.some((sql) => !objects.some((object) => object.sql === sql))
+        (!this.#execution && !matches(schema))
       )
         throw new PreviewError('incompatible_replay')
       if (mode !== 'read') this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL')
+      if (mode === 'execute' && !this.#execution) {
+        transaction(this.#db, 'IMMEDIATE', () => {
+          const present = this.#db
+            .prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'execution_*'")
+            .all()
+          if (!present.length) this.#db.exec(executionSchema.join(';\n'))
+          else if (
+            present.length !== executionSchema.length ||
+            executionSchema.some((sql) => !present.some((object) => object.sql === sql))
+          )
+            throw new PreviewError('incompatible_replay')
+        })
+        this.#execution = true
+      }
     } catch (error) {
       db?.close()
       journalError(error)
@@ -195,6 +228,86 @@ export class PreviewJournal {
   lookup(raw: PreviewKey) {
     const key = PreviewKey.parse(raw)
     return this.#runTransaction(key.runId, 'DEFERRED', () => this.#read(key))
+  }
+
+  #history(key: PreviewKey) {
+    if (!this.#execution) return []
+    try {
+      const history = this.#db
+        .prepare(
+          'SELECT sequence,body,hash FROM execution_events WHERE run=? AND revision=? ORDER BY sequence',
+        )
+        .all(key.runId, key.revision)
+        .map(({ sequence, body, hash }, index) => {
+          if (sequence !== index + 1 || typeof body !== 'string' || previewDigest(body) !== hash)
+            throw new Error('Invalid execution event')
+          const event = ExecutionEvent.parse(JSON.parse(body))
+          if (previewJson(event) !== body) throw new Error('Invalid event encoding')
+          return event
+        })
+      if (history.length) this.#validateHistory(key, history)
+      return history
+    } catch (error) {
+      if (error instanceof Error && 'errcode' in error) journalError(error)
+      throw new PreviewError('incompatible_replay')
+    }
+  }
+
+  #validateHistory(key: PreviewKey, history: ExecutionEvent[]) {
+    const outcome = this.#read(key)?.outcome
+    if (outcome?.kind !== 'proposal') throw new PreviewError('incompatible_replay')
+    validateExecution(history, outcome.plan)
+  }
+
+  #executionPreview(key: PreviewKey, latest: number | null, expectedPlan: string) {
+    const prior = this.#read(key)
+    if (!prior) throw new PreviewError('unknown_preview')
+    if (latest !== key.revision || prior.outcome?.kind !== 'proposal')
+      throw new PreviewError('revision_conflict')
+    if (prior.outcome.planDigest !== expectedPlan) throw new PreviewError('digest_mismatch')
+    if (!prior.confirmation) throw new PreviewError('preview_unconfirmed')
+  }
+
+  execution(key: PreviewKey, expectedPlan?: string) {
+    return this.#runTransaction(key.runId, 'DEFERRED', (latest) => {
+      if (expectedPlan !== undefined) this.#executionPreview(key, latest, expectedPlan)
+      return this.#history(key)
+    })
+  }
+
+  executionChange(
+    key: PreviewKey,
+    change: (history: ExecutionEvent[]) => ExecutionEvent | undefined,
+    expectedPlan?: string,
+  ) {
+    return this.#runTransaction(key.runId, 'IMMEDIATE', (latest) => {
+      const history = this.#history(key)
+      if (expectedPlan !== undefined) this.#executionPreview(key, latest, expectedPlan)
+      const next = change(history)
+      if (!next) return history
+      const parsed = ExecutionEvent.parse(next)
+      if (parsed.kind === 'authorize') {
+        const other = this.#db
+          .prepare('SELECT 1 FROM execution_events WHERE run=? LIMIT 1')
+          .get(key.runId)
+        if (other) throw new PreviewError('revision_conflict')
+        const planning = this.#db
+          .prepare("SELECT count(*) AS attempts FROM preview_events WHERE run=? AND phase='intent'")
+          .get(key.runId)?.attempts
+        const outcome = this.#read(key)?.outcome
+        if (typeof planning !== 'number' || outcome?.kind !== 'proposal')
+          throw new PreviewError('incompatible_replay')
+        if (planning + outcome.plan.nodes.length + 1 > outcome.plan.limits.maxAttempts)
+          throw new PreviewError('budget')
+      }
+      const events = [...history, parsed]
+      this.#validateHistory(key, events)
+      const body = previewJson(parsed)
+      this.#db
+        .prepare('INSERT INTO execution_events VALUES (?,?,?,?,?)')
+        .run(key.runId, key.revision, history.length + 1, body, previewDigest(body))
+      return events
+    })
   }
 
   reserve(raw: PreviewIntentV1) {

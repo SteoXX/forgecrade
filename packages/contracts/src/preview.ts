@@ -10,14 +10,14 @@ const version = z.literal(1)
 const text = (max: number) => z.string().min(1).max(max).regex(/\S/u)
 const unique = <T>(values: readonly T[]) => new Set(values).size === values.length
 const ids = z.array(PreviewId).max(64).refine(unique)
-const relativeFile = z
+export const PreviewFile = z
   .string()
   .max(240)
   .regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*(?![\s\S])/)
   .refine((path) =>
     path.split('/').every((part) => !['.', '..', '.git'].includes(part.toLowerCase())),
   )
-const files = z.array(relativeFile).max(64).refine(unique)
+const files = z.array(PreviewFile).max(64).refine(unique)
 export const PreviewKey = z.strictObject({ runId: PreviewId, revision: z.int().positive() })
 export type PreviewKey = z.infer<typeof PreviewKey>
 
@@ -59,8 +59,9 @@ export const PreviewManifestV1 = z.strictObject({
   profile: z.literal('m17-preview-v1'),
   environmentDigest: PreviewDigest,
   suites: z.strictObject({ visibleDigest: PreviewDigest, sealedDigest: PreviewDigest }),
+  source: z.strictObject({ briefDigest: PreviewDigest, suiteDigest: PreviewDigest }).optional(),
   files: z
-    .array(z.strictObject({ path: relativeFile, writable: z.boolean() }))
+    .array(z.strictObject({ path: PreviewFile, writable: z.boolean() }))
     .min(1)
     .max(64)
     .refine((items) => unique(items.map(({ path }) => path))),
@@ -145,7 +146,7 @@ export const PreviewContextV1 = PreviewKey.extend({
   constraints: PreviewBriefV1.shape.constraints,
   criteria,
   files: z
-    .array(z.strictObject({ path: relativeFile, writable: z.boolean(), digest: PreviewDigest }))
+    .array(z.strictObject({ path: PreviewFile, writable: z.boolean(), digest: PreviewDigest }))
     .min(1)
     .max(64)
     .refine((items) => unique(items.map(({ path }) => path))),
@@ -195,6 +196,9 @@ export const PreviewRefusal = z.enum([
   'planning_timeout',
   'peer_unavailable',
   'digest_mismatch',
+  'execution_busy',
+  'execution_unavailable',
+  'preview_unconfirmed',
 ])
 export type PreviewRefusal = z.infer<typeof PreviewRefusal>
 export const PreviewOutcomeV1 = z.discriminatedUnion('kind', [

@@ -33,23 +33,68 @@ export function outputFile(task: Inspection['task'], names: Names) {
   if (task === 'review' || task === 'qa' || task === 'suggest') return
   return task === 'examples' ? names[1] : names[0]
 }
-function execute(repo: string, args: string[], input?: Buffer | string, script = false) {
+export class WorkGitError extends Error {
+  constructor(readonly exit: number | string | null) {
+    super('Unconfirmed Git operation')
+  }
+}
+function execute(
+  repo: string,
+  args: string[],
+  input?: Buffer | string,
+  script = false,
+  signal?: AbortSignal,
+) {
   return new Promise<Buffer>((resolve, reject) => {
     const child = execFile(
       script ? '/usr/bin/python3' : '/usr/bin/git',
       script ? [publishScript] : [...options, ...args],
       {
         cwd: directory(repo),
-        env: { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+        env: {
+          ...env,
+          GIT_NO_REPLACE_OBJECTS: '1',
+          GIT_NO_LAZY_FETCH: '1',
+          ...(signal
+            ? {
+                GIT_AUTHOR_DATE: '2001-01-01T00:00:00Z',
+                GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z',
+              }
+            : {}),
+        },
+        signal,
         encoding: 'buffer',
         timeout: 5000,
         killSignal: 'SIGKILL',
         maxBuffer: args[0] === 'cat-file' && args[1] === '--batch' ? 2097152 : 524288,
       },
-      (error, stdout) => (error ? reject(new Error('Unconfirmed Git operation')) : resolve(stdout)),
+      (error, stdout) => {
+        if (!error) {
+          resolve(stdout)
+          return
+        }
+        const failed = () => reject(new WorkGitError(error.code ?? null))
+        // execFile can report an abort before the killed process has exited.
+        // The DAG keeps its owner until the Git effect has actually stopped.
+        if (
+          signal &&
+          child.pid !== undefined &&
+          child.exitCode === null &&
+          child.signalCode === null
+        )
+          child.once('close', failed)
+        else failed()
+      },
     )
-    child.stdin?.on('error', reject).end(input)
+    child.stdin
+      ?.on('error', (error) => {
+        if (!signal) reject(error)
+      })
+      .end(input)
   })
+}
+export function dagGitCommand(repo: string, args: string[], signal: AbortSignal) {
+  return execute(repo, args, undefined, false, signal)
 }
 async function git(repo: string, ...args: string[]) {
   return (await execute(repo, args)).toString().trimEnd()

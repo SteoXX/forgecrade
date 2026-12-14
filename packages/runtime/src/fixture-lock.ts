@@ -4,15 +4,23 @@ import { directory, env, ensure } from './toy.js'
 
 // An inherited open file description keeps the directory lock alive even if the
 // coordinator dies while its synchronous child is still using the checkout.
-export function acquire(root: string, signal?: AbortSignal, shared = false) {
+export function tryAcquire(root: string, signal?: AbortSignal, shared = false) {
   const fd = openSync(directory(root), 'r')
   try {
     signal?.throwIfAborted()
-    const lock = spawnSync('flock', ['--nonblock', ...(shared ? ['--shared'] : []), '3'], {
-      env,
-      timeout: 5000,
-      stdio: ['ignore', 'ignore', 'ignore', fd],
-    })
+    const lock = spawnSync(
+      'flock',
+      ['--nonblock', '--conflict-exit-code', '75', ...(shared ? ['--shared'] : []), '3'],
+      {
+        env,
+        timeout: 5000,
+        stdio: ['ignore', 'ignore', 'ignore', fd],
+      },
+    )
+    if (lock.status === 75) {
+      closeSync(fd)
+      return null
+    }
     ensure(!lock.error && lock.status === 0)
     signal?.throwIfAborted()
     return fd
@@ -20,6 +28,11 @@ export function acquire(root: string, signal?: AbortSignal, shared = false) {
     closeSync(fd)
     throw error
   }
+}
+export function acquire(root: string, signal?: AbortSignal, shared = false) {
+  const fd = tryAcquire(root, signal, shared)
+  if (fd === null) throw new Error('Unverified synthetic checkout')
+  return fd
 }
 
 export function withFixtureLock<T>(root: string, run: (fd: number) => T, signal?: AbortSignal) {
