@@ -24,17 +24,19 @@ Con Node 22, pnpm 11, Chrome, Git, Python 3 e Bubblewrap funzionanti in Linux x6
 
 Usare solo con autorizzazione per **un tentativo Minutes**, un implementer e un reviewer indipendente in sola lettura, entrambi su GPT-6 Luna low. Richiede il profilo ChatGPT esistente e i binari locali [T3 0.1.16 e Codex 0.177.1](LOCAL-T3.md) con helper. Nessuna chiave, nuovo login, spesa aggiuntiva o cambio di permessi. Fermarsi in caso di quota, errore di accesso, veto o prova insufficiente. Non riaprire tentativi precedenti.
 
-Il controllo di versione di Codex usa una directory temporanea dedicata. I collegamenti degli strumenti creati dal binario durante questa verifica sono effimeri. La verifica di avvio continua a rifiutare i collegamenti nello stato persistente. Se una vecchia installazione resta bloccata, conservare le prove e verificare separatamente provenienza e titolarità dei residui a servizio fermo. Nessuna cancellazione automatica.
+Le richieste di versione e di guida di Codex, dirette o tramite il ponte T3, usano una directory temporanea dedicata per cartella di lavoro e HOME. I collegamenti degli strumenti creati dal binario durante questa verifica sono effimeri. La verifica di avvio continua a rifiutare i collegamenti nello stato persistente. Se una vecchia installazione resta bloccata, conservare le prove e verificare separatamente provenienza e titolarità dei residui a servizio fermo. Nessuna cancellazione automatica.
 
 1. Preparare una nuova estrazione privata del commit verificato senza directory `.forgecrade`, con cache delle dipendenze già disponibile. Impostare solo i percorsi dei binari come nella guida T3. Non avviare un altro servizio.
-2. Dalla radice della copia eseguire
+2. Dalla radice della copia eseguire il blocco intero. Al primo errore la sequenza si interrompe.
 
 ```sh
-umask 077
-node scripts/release-doctor.mjs --binaries
-pnpm install --offline --frozen-lockfile --ignore-scripts
-pnpm build
-node apps/local/dist/tests/minutes-canary.js --live-minutes
+(
+  umask 077 &&
+  node scripts/release-doctor.mjs --binaries &&
+  pnpm install --offline --frozen-lockfile --ignore-scripts &&
+  pnpm build &&
+  node apps/local/dist/tests/minutes-canary.js --live-minutes
+)
 ```
 
 3. Il collaudo avvia la CLI `serve-t3` su loopback e usa Chrome per registrare Minutes e avviare i due ruoli. Il repository è nuovo, senza remoti e con una bozza locale. Un modulo caricato nel solo processo di prova trattiene la prima risposta conclusiva di `thread show` dell’implementer. Registra un'impronta SHA-256 di progetto, thread, esecuzione, SHA e risposta finale normalizzata. Non modifica il provider, il trasporto o la cronologia T3.
