@@ -3,6 +3,7 @@ import { join, resolve, sep } from 'node:path'
 import {
   PreviewBriefV1,
   PreviewDigest,
+  PreviewId,
   PreviewKey,
   PreviewManifestV1,
   PreviewResponseV1,
@@ -16,6 +17,8 @@ export const previewCommands = [
   'plan-preview-context',
   'plan-preview',
   'plan-preview-read',
+  'plan-preview-status',
+  'plan-preview-events',
   'plan-preview-confirm',
 ] as const
 type Command = (typeof previewCommands)[number]
@@ -137,10 +140,28 @@ export async function previewCli(command: Command, args: string[], application: 
       } finally {
         records.close()
       }
-    } else if (command === 'plan-preview-read' && args.length === 3 && a && b && c) {
+    } else if (
+      (command === 'plan-preview-read' ||
+        command === 'plan-preview-status' ||
+        command === 'plan-preview-events') &&
+      args.length === 3 &&
+      a &&
+      b &&
+      c
+    ) {
       const records = journal(a, 'read')
       try {
-        response = records.response(key(b, c))
+        if (command === 'plan-preview-events') {
+          const after = Number(c)
+          if (
+            !Number.isSafeInteger(after) ||
+            after < 0 ||
+            String(after) !== c ||
+            !PreviewId.safeParse(b).success
+          )
+            throw new PreviewError('invalid_input')
+          response = records.events(b, after)
+        } else response = records.response(key(b, c), command === 'plan-preview-status')
       } finally {
         records.close()
       }

@@ -108,10 +108,36 @@ export const PlanV1 = PreviewKey.extend({
 })
 export type PlanV1 = z.infer<typeof PlanV1>
 
+export const previewProvenanceV1 = Object.freeze({
+  agent: 'file-peer-v1',
+  template: 'preview-context-v1',
+  runtime: 'local-json-v1',
+  document: 'm17-preview-v1',
+  prompt: 'n/a',
+  modelRequested: 'n/a',
+  modelObserved: 'n/a',
+  reasoningRequested: 'n/a',
+  reasoningObserved: 'n/a',
+  skill: 'n/a',
+} as const)
+const provenance = z.strictObject({
+  agent: z.literal(previewProvenanceV1.agent),
+  template: z.literal(previewProvenanceV1.template),
+  runtime: z.literal(previewProvenanceV1.runtime),
+  document: z.literal(previewProvenanceV1.document),
+  prompt: z.literal(previewProvenanceV1.prompt),
+  modelRequested: z.literal(previewProvenanceV1.modelRequested),
+  modelObserved: z.literal(previewProvenanceV1.modelObserved),
+  reasoningRequested: z.literal(previewProvenanceV1.reasoningRequested),
+  reasoningObserved: z.literal(previewProvenanceV1.reasoningObserved),
+  skill: z.literal(previewProvenanceV1.skill),
+})
+
 export const PreviewContextV1 = PreviewKey.extend({
   version,
   role: z.literal('planner'),
   profile: PreviewManifestV1.shape.profile,
+  provenance,
   case: CaseV1,
   policyDigest: PreviewDigest,
   limits: PreviewLimits,
@@ -181,11 +207,14 @@ export const PreviewOutcomeV1 = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('refusal'), reason: PreviewRefusal }),
 ])
 export type PreviewOutcomeV1 = z.infer<typeof PreviewOutcomeV1>
+export const previewPhases = ['intent', 'outcome', 'confirmation'] as const
 export const PreviewReceiptV1 = PreviewKey.extend({
   version,
   contextDigest: PreviewDigest,
-  sequence: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  sequence: z.int().positive(),
+  phase: z.enum(previewPhases),
 })
+export type PreviewReceiptV1 = z.infer<typeof PreviewReceiptV1>
 export const PreviewIntentV1 = z.strictObject({
   version,
   context: PreviewContextV1,
@@ -209,12 +238,20 @@ export const PreviewResponseV1 = z.discriminatedUnion('kind', [
     receipt: PreviewReceiptV1,
   }),
   PreviewOutcomeV1.options[2].extend({ receipt: PreviewReceiptV1.nullable() }),
-  z.strictObject({
-    kind: z.literal('result'),
-    status: z.literal('preview_confirmed'),
-    planDigest: PreviewDigest,
-    receipt: PreviewReceiptV1,
-  }),
+  z.discriminatedUnion('status', [
+    z.strictObject({
+      kind: z.literal('result'),
+      status: z.literal('preview_confirmed'),
+      planDigest: PreviewDigest,
+      confirmedAt: PreviewConfirmationV1.shape.at,
+      receipt: PreviewReceiptV1.extend({ phase: z.literal('confirmation') }),
+    }),
+    z.strictObject({
+      kind: z.literal('result'),
+      status: z.literal('preview_events'),
+      receipts: z.array(PreviewReceiptV1).max(100),
+    }),
+  ]),
 ])
 export type PreviewConfirmationV1 = z.infer<typeof PreviewConfirmationV1>
 export type PreviewResponseV1 = z.infer<typeof PreviewResponseV1>

@@ -155,7 +155,7 @@ function fixture(t: TestContext) {
     }
   }
   const before = inventory()
-  function zeroEffects() {
+  function unchangedGitAndChecks() {
     assert.deepEqual(inventory(), before)
     assert.throws(() => readFileSync(checkSentinel), { code: 'ENOENT' })
     assert.throws(() => readFileSync(join(repo, 'check-effect')), { code: 'ENOENT' })
@@ -175,7 +175,7 @@ function fixture(t: TestContext) {
     writeInputs,
     counts,
     inventory,
-    zeroEffects,
+    unchangedGitAndChecks,
     git,
   }
 }
@@ -276,6 +276,41 @@ test('CLI replays identical bytes after restart and confirms only the exact prev
     environmentDigest: f.manifest.environmentDigest,
   })
   assert.equal(context.files[0]?.digest, previewDigest(synthetic['cli.mjs']))
+  const digests = {
+    base: f.brief.baseSha,
+    tree: f.git('rev-parse', 'HEAD^{tree}'),
+    brief: context.case.briefDigest,
+    suite: context.case.suiteDigest,
+    environment: context.case.environmentDigest,
+    policy: context.policyDigest,
+    context: packet.contextDigest,
+    plan: previewDigest(previewJson(joinPlan(context))),
+  }
+  t.diagnostic('digest-inputs=' + JSON.stringify(digests))
+  // Cross-checked by hashing the synthetic Git objects and v1 byte encodings in Python.
+  assert.deepEqual(digests, {
+    base: 'e5526ef7a866657510a9e389bdab19b5e1766c90',
+    tree: '95f9efa179642e41b1c959c4a953f0a89e28e976',
+    brief: '6161d067ba5949fa209a1ca21e638f937e29213dfba12a906d51095dae2eb2de',
+    suite: '88d7f07121b3ad2befb48c3902def084702a6bf44186140b0293a6ece9af7d02',
+    environment: '01d64f3716b528ff5dc044bd616758f8ea92d96fcdbde2120185afccc6a73e71',
+    policy: '2266d44229fb2e1da2b0b85a9f896781d9178424d64955748bac94befef8ea0e',
+    context: '1572be8ba24c1734c5364cf2af6ef27b88b9e8d6cc76bb75349c4b594dd730ee',
+    plan: '37a36167f8ee2577738cd6fddf37102559b6c6fdfa9ff600986f08619dc7ea15',
+  })
+  assert.deepEqual(context.provenance, {
+    agent: 'file-peer-v1',
+    template: 'preview-context-v1',
+    runtime: 'local-json-v1',
+    document: 'm17-preview-v1',
+    prompt: 'n/a',
+    modelRequested: 'n/a',
+    modelObserved: 'n/a',
+    reasoningRequested: 'n/a',
+    reasoningObserved: 'n/a',
+    skill: 'n/a',
+  })
+
   const plan = joinPlan(context)
   writeFileSync(
     replyPath,
@@ -296,22 +331,26 @@ test('CLI replays identical bytes after restart and confirms only the exact prev
   unlinkSync(replyPath)
   assert.equal(run(read), fresh)
   assert.equal(run(create), fresh)
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
   assert.deepEqual(f.counts(), [1, 2])
   const confirm = ['plan-preview-confirm', state, root, context.runId, '1']
   assert.equal(JSON.parse(run([...confirm, 'f'.repeat(64)], 2)).reason, 'digest_mismatch')
   assert.deepEqual(f.counts(), [1, 2])
   const confirmed = run([...confirm, proposed.planDigest])
+  const confirmation = PreviewResponseV1.parse(JSON.parse(confirmed))
+  assert.equal(confirmation.kind, 'result')
+  assert.equal(confirmation.status, 'preview_confirmed')
   assert.deepEqual(JSON.parse(confirmed), {
     kind: 'result',
     status: 'preview_confirmed',
     planDigest: proposed.planDigest,
-    receipt: { ...proposed.receipt, sequence: 3 },
+    confirmedAt: confirmation.confirmedAt,
+    receipt: { ...proposed.receipt, sequence: 3, phase: 'confirmation' },
   })
   assert.equal(run([...confirm, proposed.planDigest]), confirmed)
   assert.equal(run(read), fresh)
   assert.deepEqual(f.counts(), [1, 2, 3])
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
   assert.throws(() => readFileSync(launchLog), { code: 'ENOENT' })
   const reopened = PreviewResponseV1.parse(JSON.parse(run(read)))
   assert.equal(reopened.kind, 'proposal')
@@ -320,7 +359,7 @@ test('CLI replays identical bytes after restart and confirms only the exact prev
       proposed.planDigest +
       '; after=' +
       reopened.planDigest +
-      '; preview byte-identical; work/check/ref effects=0/0/0',
+      '; preview byte-identical; forbidden launch attempts=0; check sentinel absent; Git inventory unchanged',
   )
 })
 
@@ -335,7 +374,11 @@ test('the same planner boundary accepts a linear transfer with different IDs and
   }
   const parameters = f.writeInputs(brief, { ...f.manifest, caseId: brief.caseId })
   mkdirSync(f.state)
-  const records = new PreviewJournal(f.database, 'create')
+  let clockReads = 0
+  const records = new PreviewJournal(f.database, 'create', () => {
+    clockReads++
+    return 17
+  })
   t.after(() => records.close())
   const local = new PreviewProjects(f.root, application)
   let calls = 0
@@ -368,8 +411,16 @@ test('the same planner boundary accepts a linear transfer with different IDs and
   assert.deepEqual(reply.order, ['owner-lookup', 'owner-counts'])
   assert.equal(calls, 1)
   assert.deepEqual(f.counts(), [1, 2])
-  f.zeroEffects()
-  t.diagnostic('linear=2 nodes; work/check/ref effects=0/0/0')
+  const key = { runId: brief.runId, revision: brief.revision }
+  const confirmed = records.confirm(key, reply.planDigest)
+  assert.equal(confirmed.kind, 'result')
+  assert.equal(confirmed.status, 'preview_confirmed')
+  assert.equal(confirmed.confirmedAt, 17)
+  assert.deepEqual(records.confirm(key, reply.planDigest), confirmed)
+  assert.equal(clockReads, 1)
+  assert.deepEqual(f.counts(), [1, 2, 3])
+  f.unchangedGitAndChecks()
+  t.diagnostic('linear=2 nodes; check sentinels absent; Git inventory unchanged')
 })
 
 test('ambiguous request suspends with one question and resumes only as a new revision', (t) => {
@@ -410,8 +461,25 @@ test('ambiguous request suspends with one question and resumes only as a new rev
   )
   assert.equal(JSON.parse(call(create)).kind, 'proposal')
   assert.equal(call(read), question)
-  assert.deepEqual(f.counts(), [1, 2, 1, 2])
-  f.zeroEffects()
+  assert.deepEqual(f.counts(), [1, 2, 3, 4])
+  const next = PreviewResponseV1.parse(
+    JSON.parse(call(['plan-preview-read', state, brief.runId, '2'])),
+  )
+  assert.equal(next.kind, 'proposal')
+  assert.equal(next.receipt.sequence, 4)
+  const { receipts } = JSON.parse(call(['plan-preview-events', state, brief.runId, '2'])) as {
+    receipts: { sequence: number; revision: number; phase: string }[]
+  }
+  assert.deepEqual(
+    receipts.map(({ sequence, revision, phase }) => [sequence, revision, phase]),
+    [
+      [3, 2, 'intent'],
+      [4, 2, 'outcome'],
+    ],
+  )
+  assert.deepEqual(JSON.parse(call(['plan-preview-events', state, brief.runId, '4'])).receipts, [])
+
+  f.unchangedGitAndChecks()
 })
 
 test('hostile schema and invalid graph responses leave only intake and refusal events', async (t) => {
@@ -498,9 +566,11 @@ test('hostile schema and invalid graph responses leave only intake and refusal e
       assert.equal(result.reason, reason)
       assert.equal(calls, 1)
       assert.deepEqual(f.counts(), [1, 2])
-      f.zeroEffects()
+      f.unchangedGitAndChecks()
       t.diagnostic(
-        'reason=' + reason + '; planner calls=1; journal events=2; work/check/ref effects=0/0/0',
+        'reason=' +
+          reason +
+          '; planner calls=1; journal events=2; check sentinels absent; Git inventory unchanged',
       )
     })
   }
@@ -539,29 +609,48 @@ test('input with duplicate JSON keys or a tracked symlink is refused before cont
 test('stale base blocks new planning and confirmation while the stored preview remains readable', (t) => {
   const f = fixture(t)
   const { state, root, briefPath, manifestPath, replyPath } = f
-  const packet = JSON.parse(call(['plan-preview-context', root, briefPath, manifestPath])) as {
-    context: unknown
-    contextDigest: string
+  function writeProposal() {
+    const packet = JSON.parse(call(['plan-preview-context', root, briefPath, manifestPath])) as {
+      context: unknown
+      contextDigest: string
+    }
+    const plan = joinPlan(PreviewContextV1.parse(packet.context))
+    writeFileSync(
+      replyPath,
+      JSON.stringify({
+        version: 1,
+        kind: 'proposal',
+        contextDigest: packet.contextDigest,
+        plan,
+      }),
+    )
   }
-  const plan = joinPlan(PreviewContextV1.parse(packet.context))
-  writeFileSync(
-    replyPath,
-    JSON.stringify({ version: 1, kind: 'proposal', contextDigest: packet.contextDigest, plan }),
-  )
+  writeProposal()
   const create = ['plan-preview', state, root, briefPath, manifestPath, replyPath]
+  const read = ['plan-preview-read', state, f.brief.runId, '1']
+  const status = ['plan-preview-status', state, f.brief.runId, '1']
   const fresh = call(create)
   const response = PreviewResponseV1.parse(JSON.parse(fresh))
   assert.equal(response.kind, 'proposal')
+  const confirm = ['plan-preview-confirm', state, root, f.brief.runId, '1', response.planDigest]
+  const proof = call(confirm)
   f.git('commit', '--allow-empty', '-qm', 'Advance synthetic branch')
   const after = f.inventory()
   unlinkSync(replyPath)
   assert.equal(JSON.parse(call(create, 2)).reason, 'base_drift')
-  const confirm = ['plan-preview-confirm', state, root, f.brief.runId, '1', response.planDigest]
   assert.equal(JSON.parse(call(confirm, 2)).reason, 'base_drift')
-  assert.equal(call(['plan-preview-read', state, f.brief.runId, '1']), fresh)
-  assert.deepEqual(f.counts(), [1, 2])
+  assert.equal(call(status), proof)
+  assert.equal(call(read), fresh)
+  f.writeInputs({ ...f.brief, revision: 2, baseSha: f.git('rev-parse', 'HEAD') })
+  writeProposal()
+  assert.equal(JSON.parse(call(create)).receipt.sequence, 5)
+  assert.equal(call(status), proof)
+  assert.equal(call(read), fresh)
+  assert.deepEqual(f.counts(), [1, 2, 3, 4, 5])
   assert.deepEqual(f.inventory(), after)
-  t.diagnostic('drift: confirmations=0; new peer calls=0; new work/check/ref effects=0/0/0')
+  t.diagnostic(
+    'drift: historical confirmation and preview preserved; fresh confirmation refused; Git inventory unchanged by CLI',
+  )
 })
 
 test('restart refuses incompatible journal data without reaching Git or the peer', async (t) => {
@@ -581,12 +670,17 @@ test('restart refuses incompatible journal data without reaching Git or the peer
   }
   const db = new DatabaseSync(f.database)
   try {
+    const trigger = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name='preview_immutable_update'")
+      .get()?.sql
+    assert.ok(typeof trigger === 'string')
     db.exec('DROP TRIGGER preview_immutable_update')
     const body = previewJson({ ...intent, version: 2 })
     db.prepare('UPDATE preview_events SET body=?, hash=? WHERE sequence=1').run(
       body,
       previewDigest(body),
     )
+    db.exec(trigger)
   } finally {
     db.close()
   }
@@ -597,7 +691,7 @@ test('restart refuses incompatible journal data without reaching Git or the peer
     receipt: null,
   })
   assert.deepEqual(f.counts(), [1, 2])
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
 })
 
 test('an unfinished intent survives restart and never calls a replacement peer for the same key', async (t) => {
@@ -608,13 +702,6 @@ test('an unfinished intent survives restart and never calls a replacement peer f
   try {
     const intent = await local.context(f.input, AbortSignal.timeout(10_000))
     assert.equal(first.reserve(intent), true)
-    const concurrent = new PreviewJournal(f.database, 'create')
-    try {
-      assert.equal(concurrent.reserve(intent), false)
-      assert.equal(concurrent.response({ runId: f.brief.runId, revision: 1 }).kind, 'refusal')
-    } finally {
-      concurrent.close()
-    }
   } finally {
     first.close()
   }
@@ -628,7 +715,7 @@ test('an unfinished intent survives restart and never calls a replacement peer f
   })
   assert.deepEqual(response, JSON.parse(paused))
   assert.deepEqual(f.counts(), [1])
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
 })
 
 test('rejects a response to a different context before committing any proposal', async (t) => {
@@ -650,7 +737,7 @@ test('rejects a response to a different context before committing any proposal',
   assert.equal(result.kind, 'refusal')
   assert.equal(result.reason, 'context_mismatch')
   assert.deepEqual(f.counts(), [1, 2])
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
 })
 
 test('a peer that never returns reaches the planning deadline and the recorded refusal replays', async (t) => {
@@ -663,19 +750,109 @@ test('a peer that never returns reaches the planning deadline and the recorded r
   const records = new PreviewJournal(f.database, 'create')
   t.after(() => records.close())
   let observedSignal: AbortSignal | undefined
+  let cancelled = false
+  const deadline = new AbortController()
   const result = await planPreview(
     records,
     new PreviewProjects(f.root, application),
     parameters,
     (_packet, signal) => {
       observedSignal = signal
+      queueMicrotask(() => deadline.abort())
       return new Promise<never>(() => undefined)
     },
+    {
+      now: () => 0,
+      deadline(ms) {
+        assert.equal(ms, 1200)
+        return {
+          signal: deadline.signal,
+          cancel: () => {
+            cancelled = true
+          },
+        }
+      },
+    },
   )
+  assert.equal(observedSignal, deadline.signal)
   assert.equal(observedSignal?.aborted, true)
+  assert.equal(cancelled, true)
   assert.equal(result.kind, 'refusal')
   assert.equal(result.reason, 'planning_timeout')
   assert.deepEqual(result, JSON.parse(call(['plan-preview-read', f.state, f.brief.runId, '1'], 2)))
   assert.deepEqual(f.counts(), [1, 2])
-  f.zeroEffects()
+  f.unchangedGitAndChecks()
+})
+
+test('missing or altered preview table is an incompatible JSON replay in every CLI mode', (t) => {
+  const f = fixture(t)
+  mkdirSync(f.state)
+  new PreviewJournal(f.database, 'create').close()
+  const db = new DatabaseSync(f.database)
+  try {
+    const expected = { kind: 'refusal', reason: 'incompatible_replay', receipt: null }
+    const read = ['plan-preview-read', f.state, f.brief.runId, '1']
+    db.exec('PRAGMA user_version=1')
+    assert.deepEqual(JSON.parse(call(read, 2)), expected)
+    db.exec('PRAGMA user_version=2')
+    db.exec('ALTER TABLE preview_events ADD COLUMN incompatible TEXT')
+    assert.deepEqual(JSON.parse(call(read, 2)), expected)
+    db.exec('DROP TABLE preview_events')
+    for (const command of [
+      ['plan-preview-read', f.state, f.brief.runId, '1'],
+      ['plan-preview-status', f.state, f.brief.runId, '1'],
+      ['plan-preview-events', f.state, f.brief.runId, '0'],
+      ['plan-preview-confirm', f.state, f.root, f.brief.runId, '1', 'a'.repeat(64)],
+      ['plan-preview', f.state, f.root, f.briefPath, f.manifestPath, f.replyPath],
+    ])
+      assert.deepEqual(JSON.parse(call(command, 2)), expected)
+  } finally {
+    db.close()
+  }
+  f.unchangedGitAndChecks()
+})
+
+test('two overlapping intakes on real SQLite invoke one held peer and append one event pair', async (t) => {
+  const f = fixture(t)
+  mkdirSync(f.state)
+  const first = new PreviewJournal(f.database, 'create')
+  const second = new PreviewJournal(f.database, 'create')
+  t.after(() => {
+    second.close()
+    first.close()
+  })
+  const local = new PreviewProjects(f.root, application)
+  let enter = () => {}
+  let release = () => {}
+  const started = new Promise<void>((resolve) => {
+    enter = resolve
+  })
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let calls = 0
+  const winner = planPreview(first, local, f.input, async ({ context, contextDigest }) => {
+    calls++
+    enter()
+    await held
+    return { version: 1, kind: 'proposal', contextDigest, plan: joinPlan(context) }
+  })
+  try {
+    await Promise.race([started, winner.then(() => assert.fail('Peer never entered'))])
+    const duplicate = await planPreview(second, local, f.input, () => {
+      calls++
+      assert.fail('Duplicate invoked a peer')
+    })
+    assert.deepEqual(f.counts(), [1])
+    assert.equal(duplicate.kind, 'refusal')
+    assert.equal(duplicate.reason, 'planning_pending')
+    assert.equal(duplicate.receipt?.sequence, 1)
+  } finally {
+    release()
+    await winner
+  }
+  assert.equal(calls, 1)
+  assert.equal((await winner).kind, 'proposal')
+  assert.deepEqual(f.counts(), [1, 2])
+  f.unchangedGitAndChecks()
 })

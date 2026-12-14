@@ -3,12 +3,19 @@ import { addAbortListener } from 'node:events'
 import {
   PreviewContextV1,
   PreviewPeerV1,
+  previewProvenanceV1,
   type PreviewBriefV1,
   type PreviewIntentV1,
   type PreviewManifestV1,
   type PreviewOutcomeV1,
 } from '@forgecrade/contracts'
-import { PreviewError, previewDigest, previewJson, previewPlan } from '@forgecrade/domain'
+import {
+  PreviewError,
+  previewDigest,
+  previewJson,
+  previewPlan,
+  previewPolicyDigest,
+} from '@forgecrade/domain'
 import { LocalProjects } from '@forgecrade/runtime'
 import type { PreviewJournal } from '@forgecrade/store'
 
@@ -92,6 +99,7 @@ export class PreviewProjects extends LocalProjects {
         version: 1,
         role: 'planner',
         profile: manifest.profile,
+        provenance: previewProvenanceV1,
         case: {
           version: 1,
           caseId: brief.caseId,
@@ -102,7 +110,7 @@ export class PreviewProjects extends LocalProjects {
         },
         runId: brief.runId,
         revision: brief.revision,
-        policyDigest: previewDigest(previewJson(manifest)),
+        policyDigest: previewPolicyDigest(manifest, previewProvenanceV1),
         limits: manifest.limits,
         objective: brief.objective,
         constraints: brief.constraints,
@@ -129,29 +137,46 @@ export class PreviewProjects extends LocalProjects {
   }
 }
 
+type PreviewRecords = Pick<PreviewJournal, 'reserve' | 'response' | 'finish'>
+type PreviewRepository = Pick<PreviewProjects, 'context' | 'current'>
+type PreviewTime = {
+  now: () => number
+  deadline: (ms: number) => { signal: AbortSignal; cancel: () => void }
+}
+
+const systemPreviewTime: PreviewTime = {
+  now: () => performance.now(),
+  deadline(ms) {
+    const deadline = new AbortController()
+    const timer = setTimeout(() => deadline.abort(), ms)
+    return { signal: deadline.signal, cancel: () => clearTimeout(timer) }
+  },
+}
+
 export async function planPreview(
-  journal: PreviewJournal,
-  projects: PreviewProjects,
+  journal: PreviewRecords,
+  projects: PreviewRepository,
   input: Input,
   peer: PreviewPeer,
+  time: PreviewTime = systemPreviewTime,
 ) {
-  const deadline = new AbortController()
-  const timer = setTimeout(() => deadline.abort(), input.manifest.limits.planningMs)
+  const deadline = time.deadline(input.manifest.limits.planningMs)
   try {
-    return await recordPreview(journal, projects, input, peer, deadline.signal)
+    return await recordPreview(journal, projects, input, peer, deadline.signal, time.now)
   } finally {
-    clearTimeout(timer)
+    deadline.cancel()
   }
 }
 
 async function recordPreview(
-  journal: PreviewJournal,
-  projects: PreviewProjects,
+  journal: PreviewRecords,
+  projects: PreviewRepository,
   input: Input,
   peer: PreviewPeer,
   signal: AbortSignal,
+  now: () => number,
 ) {
-  const started = performance.now()
+  const started = now()
   const intent = await projects.context(input, signal)
   const key = { runId: intent.context.runId, revision: intent.context.revision }
   if (!journal.reserve(intent)) return journal.response(key)
@@ -162,7 +187,7 @@ async function recordPreview(
     const reply = PreviewPeerV1.safeParse(
       await receivePeer(peer, { context, contextDigest }, signal),
     )
-    if (signal.aborted || performance.now() - started >= input.manifest.limits.planningMs)
+    if (signal.aborted || now() - started >= input.manifest.limits.planningMs)
       throw new PreviewError('planning_timeout')
     if (!reply.success) throw new PreviewError('invalid_reply')
     const answer = reply.data
@@ -170,8 +195,7 @@ async function recordPreview(
     switch (answer.kind) {
       case 'proposal':
         outcome = previewPlan(answer.plan, context)
-        if (performance.now() - started >= answer.plan.limits.planningMs)
-          throw new PreviewError('budget')
+        if (now() - started >= answer.plan.limits.planningMs) throw new PreviewError('budget')
         break
       case 'question':
         outcome = { kind: 'question', question: answer.question }

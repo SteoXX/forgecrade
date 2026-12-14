@@ -2,12 +2,20 @@ import { createHash } from 'node:crypto'
 import type {
   PlanV1,
   PreviewContextV1,
+  PreviewManifestV1,
   PreviewOutcomeV1,
   PreviewRefusal,
 } from '@forgecrade/contracts'
 
 export function previewDigest(value: Buffer | string) {
   return createHash('sha256').update(value).digest('hex')
+}
+
+export function previewPolicyDigest(
+  manifest: PreviewManifestV1,
+  provenance: PreviewContextV1['provenance'],
+) {
+  return previewDigest(previewJson({ manifest, provenance }))
 }
 
 // The v1 format uses ASCII field names, preserves array order and rejects
