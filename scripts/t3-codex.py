@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 import time
 
 ALLOWED_HOSTS = {b"chatgpt.com:443", b"auth.openai.com:443"}
@@ -359,7 +359,16 @@ def isolated_codex():
     args = sys.argv[1:]
     if args in (["--version"], ["-V"], ["app-server", "--help"]):
         binary = os.environ["FORGECRADE_CODEX_BINARY"]
-        os.execve(binary, [binary, *args], {"PATH": "/usr/bin:/bin"})
+        # Like the direct version check, discovery must not leave helpers in T3 state.
+        with TemporaryDirectory(prefix="forgecrade-version-") as probe:
+            try:
+                return subprocess.run(
+                    [binary, *args], cwd=probe, stdin=subprocess.DEVNULL,
+                    env={"PATH": "/usr/bin:/bin", "HOME": probe, "LANG": "C.UTF-8"},
+                    timeout=5,
+                ).returncode
+            except subprocess.TimeoutExpired:
+                return 124
     if "app-server" not in args:
         return 2
 

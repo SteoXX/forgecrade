@@ -13,6 +13,42 @@ bridge = runpy.run_path(str(Path(__file__).with_name("t3-codex.py")))
 
 
 class BridgeTests(unittest.TestCase):
+    def test_discovery_uses_disposable_home_and_cwd(self):
+        script = Path(__file__).resolve().with_name("t3-codex.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            peer = root / "peer"
+            peer.write_text("""#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+assert Path.cwd() == Path.home()
+assert "FORGECRADE_CODEX_AUTH" not in os.environ
+Path(".codex").mkdir()
+Path(".codex/helper").write_text("synthetic")
+print(json.dumps([str(Path.cwd()), sys.argv[1:]]))
+sys.exit(3 if sys.argv[1:] == ["-V"] else 0)
+""")
+            peer.chmod(0o700)
+            seen = set()
+            for args in (["--version"], ["-V"], ["app-server", "--help"]):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        ["/usr/bin/python3", str(script), *args], cwd=state,
+                        env={"HOME": str(state), "FORGECRADE_CODEX_BINARY": str(peer),
+                             "FORGECRADE_CODEX_AUTH": "synthetic"},
+                        capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 3 if args == ["-V"] else 0)
+                    probe, forwarded = json.loads(result.stdout)
+                    self.assertEqual(forwarded, args)
+                    self.assertNotEqual(Path(probe), state)
+                    self.assertFalse(Path(probe).exists())
+                    self.assertEqual(list(state.iterdir()), [])
+                    seen.add(probe)
+            self.assertEqual(len(seen), 3)
+
     def test_application_grants(self):
         grants = bridge["file_grants"]
         self.assertEqual(grants("module"), {"index.mjs": True, "index.test.mjs": False})
