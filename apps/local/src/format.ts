@@ -38,12 +38,12 @@ import {
 import { t3Session } from './t3-session.js'
 
 type Role = 'minutes' | 'inspect'
-const registry = FormatProject.extend({ repo: z.string(), inode: z.string() })
-const review = z.discriminatedUnion('pass', [
+export const registry = FormatProject.extend({ repo: z.string(), inode: z.string() })
+export const review = z.discriminatedUnion('pass', [
   z.strictObject({ turn: PlanTurn, pass: z.literal(true) }),
   z.strictObject({ turn: PlanTurn, pass: z.literal(false), reason: MinutesReason.optional() }),
 ])
-const decision = FormatGate.extend({
+export const decision = FormatGate.extend({
   action: z.enum(['approve', 'reject']),
   at: z.int().positive(),
 })

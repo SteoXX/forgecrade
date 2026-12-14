@@ -104,3 +104,21 @@ export function temporaryBackup(db: DatabaseSync, path: string) {
     throw error
   }
 }
+
+// Reopen the independent SQLite copy, including semantic replay of each journal.
+export function inventory(file: string) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const summary = inspect(db)
+    const registry = StoredProject.extend({ root: Registration.shape.root })
+      .array()
+      .parse(db.prepare('SELECT id,name,identity,at,root FROM project_registry ORDER BY id').all())
+    const projects = registry.map(({ id, root }) => ({ root, ...readProject(db, root, id).state }))
+    const task = new Journal(db, Date.now).read()
+    const events = new PlanJournal(db, Date.now).events()
+    const invoice = events.length ? replayPlan(events) : undefined
+    return { summary, projects, task, invoice }
+  } finally {
+    db.close()
+  }
+}

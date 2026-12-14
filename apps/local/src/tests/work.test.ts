@@ -489,3 +489,139 @@ test('unversioned historical launches replay from their recorded graph only', as
   assert.equal(projectState(entry, oldData.slice(0, 2)).runs[0]?.proposal, undefined)
   await assert.rejects(service.command(project, { ...launch, plan: oldPlan }))
 })
+
+test('lost publication acknowledgement is reconciled from the exact ref only once', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { service, store, project, launch, scoped, flow, run, git, sample } = await setup(t, 1)
+  const { WorkGit } = await import('../work-git.js')
+  const original = WorkGit.prototype.publish
+  let publishes = 0
+  t.mock.method(
+    WorkGit.prototype,
+    'publish',
+    async function (this: InstanceType<typeof WorkGit>, ...args: Parameters<typeof original>) {
+      publishes++
+      await original.apply(this, args)
+      throw new Error('Controlled confirmation loss after ref transaction')
+    },
+  )
+  await service.command(project, launch)
+  await service.wait()
+  const gate = flow()?.gate
+  assert.ok(gate)
+  const cmd = { ...scoped(), action: 'decide', run, choice: 'approve', gate } as const
+  await service.command(project, cmd)
+  await service.wait()
+  assert.equal(flow()?.pendingDelivery, true)
+  assert.equal(flow()?.status, 'paused')
+  const next = new Projects(store.projects, git, new AbortController().signal)
+  next.recover()
+  await Promise.all([next.read(project), next.read(project)])
+  assert.equal(flow()?.status, 'delivered')
+  await next.command(project, cmd)
+  assert.equal(publishes, 1)
+  assert.equal(sample.git('rev-parse', workRef(run)), gate.candidate)
+  assert.equal(
+    store.projects
+      .read(git.scope, project)
+      .events.filter((e) => e.data.action === 'step' && e.data.step.kind === 'delivered').length,
+    1,
+  )
+})
+
+test('verified archive includes detached inputs, review, branch and private history without the project checkout', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { root, service, project, launch, scoped, flow, run, git, sample } = await setup(t, 2)
+  const { snapshot, restore } = await import('../archive.js')
+  const { execFileSync } = await import('node:child_process')
+  const { readFileSync, readdirSync, unlinkSync, mkdirSync, renameSync } = await import('node:fs')
+  const { acquireDirectory } = await import('@forgecrade/runtime')
+  const { closeSync } = await import('node:fs')
+  await service.command(project, launch)
+  await service.wait()
+  const gate = flow()?.gate
+  assert.ok(gate)
+  await service.command(project, { ...scoped(), action: 'decide', run, choice: 'approve', gate })
+  await service.wait()
+  assert.equal(flow()?.status, 'delivered')
+  const before = sample.snapshot()
+  const fd = acquireDirectory(root, undefined, true)
+  try {
+    assert.throws(() => snapshot(root))
+  } finally {
+    closeSync(fd)
+  }
+  const unrelated = join(root, 'workflows', run, 't3-home')
+  mkdirSync(unrelated)
+  writeFileSync(join(unrelated, 'ignore-me.txt'), 'excluded fixture')
+  const first = snapshot(root)
+  const second = snapshot(root)
+  assert.notEqual(first.digest, second.digest)
+  assert.equal(first.repositories, 1)
+  assert.throws(() => restore(root, first.digest, '0'.repeat(64)))
+  const restored = restore(root, first.digest, git.scope)
+  const target = join(root, 'restored', restored.folder)
+  const repo = join(target, 'workflows', run, 'repo.git')
+  assert.equal(
+    execFileSync('git', ['rev-parse', workRef(run)], { cwd: repo, encoding: 'utf8' }).trim(),
+    gate.candidate,
+  )
+  for (const a of flow()?.attempts ?? []) {
+    assert.ok(a.outcome)
+    execFileSync('git', ['cat-file', '-e', a.outcome.commit], { cwd: repo })
+  }
+  assert.ok(!readdirSync(target, { recursive: true }).some((p) => String(p).includes('ignore-me')))
+  const history = readFileSync(join(target, 'HISTORY.json'))
+  assert.deepEqual(sample.snapshot(), before)
+  renameSync(sample.repo, join(root, 'OfflineLetters'))
+  const archive = join(root, 'snapshots', second.digest)
+  const file = join(archive, 'objects-0.pack')
+  const original = readFileSync(file)
+  unlinkSync(file)
+  assert.throws(() => restore(root, second.digest, git.scope))
+  writeFileSync(file, original.subarray(1))
+  assert.throws(() => restore(root, second.digest, git.scope))
+  assert.deepEqual(readdirSync(join(root, 'restored')), [restored.folder])
+  assert.notEqual(restore(root, first.digest).folder, restored.folder)
+  assert.deepEqual(readFileSync(join(target, 'HISTORY.json')), history)
+})
+
+test('a committed attempt without a recorded outcome stays uncertain in private history', async (t) => {
+  const { WorkGit } = await import('../work-git.js')
+  const { snapshot, restore } = await import('../archive.js')
+  const { execFileSync } = await import('node:child_process')
+  const { root, project, service, launch, flow, run, git, sample } = await setup(t, 1)
+  const before = sample.snapshot()
+  const record = WorkGit.prototype.record
+  let saved: string | undefined
+  t.mock.method(
+    WorkGit.prototype,
+    'record',
+    async function (this: InstanceType<typeof WorkGit>, ...args: Parameters<typeof record>) {
+      const sha = await record.apply(this, args)
+      if (args[1].task === 'upper') {
+        saved = sha
+        throw new Error('Controlled interruption after local commit')
+      }
+      return sha
+    },
+  )
+  await service.command(project, launch)
+  await service.wait()
+  const attempt = flow()?.attempts.find((a) => a.task === 'upper')
+  assert.ok(attempt && saved)
+  assert.equal(attempt.outcome, undefined)
+  assert.equal(flow()?.status, 'paused')
+  const backup = snapshot(root)
+  const restored = restore(root, backup.digest, git.scope)
+  assert.equal(restored.unresolved, 1)
+  assert.equal(
+    execFileSync('git', ['rev-parse', 'refs/forgecrade/attempts/' + attempt.id], {
+      cwd: join(root, 'restored', restored.folder, 'workflows', run, 'repo.git'),
+      encoding: 'utf8',
+    }).trim(),
+    saved,
+  )
+  assert.equal((await service.read(project)).runs[0]?.workflow?.status, 'paused')
+  assert.deepEqual(sample.snapshot(), before)
+})

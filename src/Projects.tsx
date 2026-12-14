@@ -1,3 +1,4 @@
+import { RestoreHistory } from './RestoreHistory'
 import { Work } from './Work'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { FolderGit2, GitBranch, Plus, RefreshCw } from 'lucide-react'
@@ -30,6 +31,7 @@ const statuses = {
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
 const events = {
   compose: 'Proposta valutata',
+  cancelPlanner: 'Tentativo annullato',
   suggest: 'Tentativo del planner riservato',
   suggested: 'Esito del planner',
   launch: 'Piano autorizzato',
@@ -231,6 +233,7 @@ export default function Projects() {
               <Plus /> Registra progetto
             </Button>
           </form>
+          <RestoreHistory />
         </aside>
         {project ? (
           <Project
@@ -390,7 +393,10 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           send={send}
           scope={scope}
           live={!!data.liveWork}
-          disabled={disabled || (!run.workflow && (running || proposed !== data.profile))}
+          disabled={
+            disabled ||
+            (!run.workflow && run.status !== 'planning' && (running || proposed !== data.profile))
+          }
         />
       ) : (
         <form onSubmit={start}>

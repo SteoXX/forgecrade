@@ -17,8 +17,8 @@ import { directory, ensure, T3Turns } from '@forgecrade/runtime'
 import { WorkGit, checkSource } from './work-git.js'
 import { t3Session } from './t3-session.js'
 
-export type PeerSuggestion = (text: string) => string
-export const peerSuggestion: PeerSuggestion = (text) => {
+export type PeerSuggestion = (text: string, signal: AbortSignal) => string | Promise<string>
+export const peerSuggestion = (text: string) => {
   const ops = []
   if (/\b(compatta|normalizza|riduci|comprimi)\b/.test(text)) ops.push('spaces')
   else if (/\b(togli|taglia|elimina|rimuovi)\b/.test(text)) ops.push('trim')
@@ -125,7 +125,7 @@ export async function suggest(
   const observed =
     p.mode === 't3'
       ? await live(plannerGit(git, p), p, input.text, signal, guard)
-      : { output: peer(input.text), turn: undefined }
+      : { output: await peer(input.text, signal), turn: undefined }
   guard()
   const suggestion = parseSuggestion(observed.output)
   if ('issue' in suggestion) return { issue: 'unclear' }

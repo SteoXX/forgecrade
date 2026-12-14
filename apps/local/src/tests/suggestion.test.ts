@@ -32,13 +32,13 @@ async function setup(
   const controller = new AbortController()
   const signal = controller.signal
   const calls: string[] = []
-  const service: Projects = new Projects(store.projects, git, signal, false, (value) => {
+  const service: Projects = new Projects(store.projects, git, signal, false, (value, signal) => {
     const p = current()?.planning
     assert.equal(current()?.status, 'planning')
     assert.equal(p?.turns, 1)
     assert.ok(p?.token && p.role === 'suggest')
     calls.push(value)
-    return peer(value)
+    return peer(value, signal)
   })
   t.after(async () => {
     await service.wait()
@@ -477,4 +477,61 @@ test('recovery requires the same intent and verification strictly before expiry'
     projectState({ ...entry, root: git.scope }, events).runs[0]?.planning?.digest,
     p.digest,
   )
+})
+
+for (const [code, issue] of [
+  ['rate_limit_exceeded', 'rate_limit'],
+  ['usage_limit_reached', 'quota'],
+  ['authentication_required', 'auth'],
+  ['timeout', 'timeout'],
+  ['model_not_found', 'provider'],
+  ['unknown', 'unconfirmed'],
+] as const)
+  test('one terminal provider report without fallback: ' + code, async (t) => {
+    const { checkProvider } = await import('@forgecrade/runtime')
+    const { project, service, git, store, cmd, current, calls, record } = await setup(
+      t,
+      request,
+      criteria,
+      () => {
+        checkProvider({ code, message: 'unstructured diagnostic' })
+        throw new Error('Unconfirmed')
+      },
+    )
+    await service.command(project, cmd)
+    await service.wait()
+    const reopened = new Projects(store.projects, git, new AbortController().signal)
+    reopened.recover()
+    await reopened.command(project, cmd)
+    assert.equal(current()?.planning?.issue, issue)
+    assert.equal(current()?.status, 'needs_input')
+    assert.equal(current()?.workflow, undefined)
+    assert.equal(calls.length, 1)
+    assert.equal(JSON.stringify(record()).includes('unstructured diagnostic'), false)
+  })
+
+test('planner cancellation is intent-specific, durable and fences a late completion', async (t) => {
+  const { service, project, cmd, calls, current, run, scope, record } = await setup(
+    t,
+    request,
+    criteria,
+    async (text, signal) => {
+      await delay(2000, undefined, { signal }).catch(() => {})
+      return peerSuggestion(text)
+    },
+  )
+  await service.command(project, cmd)
+  for (let i = 0; i < 200 && !calls.length; i++) await delay(5)
+  const attempt = current()?.planning?.id
+  assert.ok(attempt)
+  const cancel = { ...scope(), action: 'cancelPlanner', attempt, run } as const
+  await assert.rejects(service.command(project, { ...cancel, attempt: randomUUID() }))
+  await service.command(project, cancel)
+  await service.wait()
+  await service.command(project, cancel)
+  await service.command(project, cmd)
+  assert.equal(calls.length, 1)
+  assert.equal(current()?.planning?.issue, 'cancelled')
+  assert.equal(current()?.proposal, undefined)
+  assert.equal(record().events.filter((e) => e.data.action === 'cancelPlanner').length, 1)
 })

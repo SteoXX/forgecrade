@@ -113,6 +113,29 @@ export function projectState(
         openPlanning(entry, run, data, data.reservation, at)
         break
       }
+      case 'cancelPlanner': {
+        const run = runs.get(data.run)
+        requireState(
+          run?.status === 'planning' &&
+            run.planning?.id === data.attempt &&
+            run.configuration === configuration,
+        )
+        finishPlanning(
+          run,
+          {
+            action: 'suggested',
+            project: data.project,
+            run: run.id,
+            id: data.attempt,
+            token: run.planning.token,
+            context: run.planning.context,
+            ...(run.planning.version === 2 && { verifiedAt: at }),
+            result: { issue: 'cancelled' },
+          },
+          at,
+        )
+        break
+      }
       case 'suggested': {
         const run = runs.get(data.run)
         requireState(!!run && run.configuration === configuration)
@@ -183,7 +206,14 @@ export function projectState(
       case 'decide':
       case 'step': {
         const run = runs.get(data.run)
-        requireState(!!run && !!run.workflow && run.configuration === configuration)
+        requireState(
+          !!run &&
+            !!run.workflow &&
+            (run.configuration === configuration ||
+              (data.action === 'step' &&
+                data.step.kind === 'delivered' &&
+                run.workflow.pendingDelivery === true)),
+        )
         if (data.action === 'step') advanceWork(run, data.step, at)
         else if (data.action === 'pause') {
           // Reservations can advance the journal between rendering and stopping this run.

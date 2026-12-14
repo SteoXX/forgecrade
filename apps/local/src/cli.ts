@@ -9,6 +9,8 @@ import { Planner } from './plan.js'
 import { TaskService } from './task.js'
 import {
   InvoiceRepository,
+  acquireDirectory,
+  directory as canonical,
   LocalProjects,
   FixturePeer,
   ToyRepository,
@@ -20,6 +22,28 @@ import { FixtureService, project, seed } from './service.js'
 
 async function main() {
   const command = process.argv[2]
+  if (command === 'snapshot' || command === 'restore') {
+    process.umask(0o077)
+    const mode = process.argv[3]
+    if (mode !== 'local' && mode !== 't3') throw new Error('Explicit source required')
+    const root = canonical(
+      fileURLToPath(
+        new URL(
+          mode === 'local' ? '../../../.forgecrade' : '../../../.forgecrade/t3-plan',
+          import.meta.url,
+        ),
+      ),
+    )
+    const { snapshot, restore } = await import('./archive.js')
+    if (process.argv.length !== (command === 'snapshot' ? 4 : 5))
+      throw new Error('Unexpected options')
+    console.log(
+      JSON.stringify(
+        command === 'snapshot' ? snapshot(root) : restore(root, process.argv[4] ?? ''),
+      ),
+    )
+    return
+  }
   if (
     !command ||
     ![
@@ -54,6 +78,8 @@ async function main() {
         new URL(live ? '../../../.forgecrade/t3-plan/' : '../../../.forgecrade/', import.meta.url),
       )
   mkdirSync(directory, { recursive: true, mode: 0o700 })
+  // Shared for the entire CLI lifetime, including listener shutdown and pending writes.
+  if (!temporary) acquireDirectory(join(directory, '.'), undefined, true)
   const store = new Store(join(directory, 'state.sqlite'))
   const cleanup = () => {
     lifetime.abort()

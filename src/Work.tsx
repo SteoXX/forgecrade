@@ -35,7 +35,13 @@ const verdicts = {
   passed: 'Test superati',
 }
 const causes = {
-  ambiguous: 'Evidenza incompleta. I worktree restano disponibili per la verifica.',
+  ambiguous:
+    'Evidenza incompleta. Confronta il turno originale, la ricevuta e lo SHA del worktree prima di intervenire.',
+  auth: 'Autenticazione non confermata. Verifica la sessione autorizzata.',
+  quota: 'Quota esaurita. Controlla il piano e il turno originale.',
+  rate_limit: 'Limite di frequenza raggiunto. Controlla lo stato del turno originale.',
+  timeout: 'Tempo scaduto. Verifica lo stato del turno e le ricevute locali.',
+  provider: 'Provider o modello non disponibile. Verifica il profilo autorizzato.',
   conflict: 'Base o evidenze cambiate.',
   stopped: 'Pausa richiesta.',
   exhausted: 'Limite di due correzioni raggiunto.',
@@ -220,8 +226,23 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             : run.status === 'planning'
               ? 'Analisi in sola lettura. Nessun worker avviato.'
               : run.pending +
-                ' Nessun nuovo invio per questa richiesta. Crea una nuova richiesta per precisare il testo.'}
+                ' Nessun nuovo invio per questa richiesta.' +
+                (planning.issue &&
+                ['unclear', 'scope', 'example', 'mismatch'].includes(planning.issue)
+                  ? ' Crea una nuova richiesta per precisare il testo.'
+                  : '')}
         </p>
+        {run.status === 'planning' && !run.plannerPersisting && (
+          <Button
+            variant="outline"
+            disabled={disabled}
+            onClick={() =>
+              void send({ ...scope(), action: 'cancelPlanner', run: run.id, attempt: planning.id })
+            }
+          >
+            Annulla tentativo
+          </Button>
+        )}
       </section>
     )
   if (
@@ -390,6 +411,12 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
               )}
             </details>
           ))}
+          {flow.pendingDelivery && (
+            <p role="status">
+              Consegna incerta. Rileggi il progetto per verificare la ref e il registro senza
+              ripetere l’integrazione.
+            </p>
+          )}
           {flow.reason && (
             <p className="warning">
               {causes[flow.reason]} Nessun nuovo invio per questa richiesta.

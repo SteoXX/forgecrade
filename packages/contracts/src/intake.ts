@@ -71,6 +71,7 @@ const suggest = z.strictObject({
 })
 export const IntakeCommand = z.discriminatedUnion('action', [
   suggest,
+  z.strictObject({ ...scoped, action: z.literal('cancelPlanner'), run: LocalId, attempt: LocalId }),
   compose,
   z.strictObject({ ...scoped, action: z.literal('configure'), profile: Profile }),
   z.strictObject({ ...scoped, action: z.literal('reset') }),
@@ -181,6 +182,7 @@ export const ProjectView = RegistryEntry.extend({
         'result',
         'compose',
         'suggest',
+        'cancelPlanner',
         'suggested',
         'launch',
         'pause',
@@ -198,3 +200,14 @@ export const StoredProject = RegistryEntry.extend({
 })
 export const ProjectList = z.strictObject({ root: Registration.shape.root, projects: Registry })
 export type ProjectList = z.infer<typeof ProjectList>
+
+export const SnapshotRequest = z.strictObject({ digest: Registration.shape.root })
+export const RestoreReport = SnapshotRequest.extend({
+  version: z.literal(1),
+  projects: z.int().nonnegative(),
+  repositories: z.int().nonnegative(),
+  receipts: z.int().nonnegative(),
+  unresolved: z.int().nonnegative(),
+  folder: z.string().regex(/^restore-[A-Za-z0-9]{6}$/),
+})
+export type RestoreReport = z.infer<typeof RestoreReport>

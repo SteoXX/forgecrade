@@ -43,8 +43,10 @@ async function fixture(
   runner: typeof runTests = async () => ({ exit: 0, output: 'synthetic', accepted: true }),
   testSource = spec,
 ) {
-  const root = mkdtempSync(join(tmpdir(), 'minutes-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = mkdtempSync(join(tmpdir(), 'minutes-'))
+  const root = join(parent, 'minutes')
+  mkdirSync(root)
+  t.after(() => rmSync(parent, { recursive: true, force: true }))
   const repo = join(root, 'repo')
   const git = (...args: string[]) =>
     execFileSync('git', [...gitOptions, ...args], { cwd: repo, env, encoding: 'utf8' }).trim()
@@ -476,4 +478,59 @@ test('Minutes distinguishes a later draft from the delivered commit', async (t) 
   assert.equal(view.draftChanged, true)
   assert.equal(view.evidence?.candidate, gate.candidate)
   assert.equal(git('rev-parse', formatRef), gate.candidate)
+})
+
+test('offline history verifies Invoice, Minutes receipts and the isolated toy together', async (t) => {
+  const { snapshot, restore } = await import('../archive.js')
+  const { dirname } = await import('node:path')
+  const { ToyRepository, ToyPeer } = await import('@forgecrade/runtime')
+  const { taskScope, destination } = await import('@forgecrade/contracts')
+  const { TaskService } = await import('../task.js')
+  const { root, current, start, project, calls } = await fixture(t)
+  const parent = dirname(root)
+  const state = new Store(join(parent, 'state.sqlite'))
+  const toy = join(parent, 'toy'),
+    invoice = join(parent, 'invoice')
+  mkdirSync(toy)
+  mkdirSync(invoice)
+  const git = new ToyRepository(toy)
+  const task = new TaskService(state.journal, git, new ToyPeer(git))
+  const planner = new Planner(state.plans, new InvoiceRepository(invoice))
+  let integrated: string | undefined
+  try {
+    task.command({ ...taskScope, key: 'register-history', op: 'register' })
+    task.command({ ...taskScope, key: 'start-history', op: 'start', baseSha: git.original() })
+    assert.equal(task.recover().events.at(-1)?.status, 'awaiting_approval')
+    const plan = await planner.run()
+    assert.ok(plan.gate)
+    integrated = planner.decide({ gate: plan.gate, choice: 'approve' }).integratedSha
+    assert.ok(integrated)
+  } finally {
+    state.close()
+  }
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  assert.equal((await current.command({ ...gate, action: 'approve' })).status, 'delivered')
+  const copy = snapshot(parent)
+  assert.equal(copy.repositories, 3)
+  unlinkSync(join(root, 't3-receipts', project.run + '-inspect.receipt'))
+  assert.throws(() => snapshot(parent))
+  const report = restore(parent, copy.digest)
+  assert.equal(report.receipts, 2)
+  const rootCopy = join(parent, 'restored', report.folder)
+  for (const [area, ref, sha] of [
+    ['invoice', destination, integrated],
+    ['minutes', formatRef, gate.candidate],
+    ['toy', 'refs/heads/' + taskScope.branch, git.original()],
+  ] as const) {
+    const found = execFileSync('git', ['rev-parse', ref], {
+      cwd: join(rootCopy, area, 'repo.git'),
+      env,
+      encoding: 'utf8',
+    }).trim()
+    assert.equal(found, sha)
+  }
+  assert.deepEqual(calls, ['minutes', 'inspect'])
 })

@@ -1,3 +1,4 @@
+export { inventory } from './backup.js'
 import { ProjectJournal } from './projects.js'
 export { ProjectJournal } from './projects.js'
 import { temporaryBackup } from './backup.js'
