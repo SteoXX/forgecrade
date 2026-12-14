@@ -43,7 +43,7 @@ function execute(repo: string, args: string[], input?: Buffer | string, script =
         encoding: 'buffer',
         timeout: 5000,
         killSignal: 'SIGKILL',
-        maxBuffer: 524288,
+        maxBuffer: args[0] === 'cat-file' && args[1] === '--batch' ? 2097152 : 524288,
       },
       (error, stdout) => (error ? reject(new Error('Unconfirmed Git operation')) : resolve(stdout)),
     )
@@ -55,19 +55,65 @@ async function git(repo: string, ...args: string[]) {
 }
 async function object(repo: string, type: 'blob' | 'tree' | 'commit', id: string) {
   const bytes = await execute(repo, ['cat-file', type, sha.parse(id)])
+  verifyObject(type, id, bytes)
+  return bytes
+}
+function verifyObject(type: string, id: string, bytes: Buffer) {
   ensure(
     createHash('sha1')
       .update(type + ' ' + bytes.length + '\0')
       .update(bytes)
       .digest('hex') === id,
   )
-  return bytes
 }
 // Only the isolated scale harness supplies this capability. No API field,
 // repository metadata or environment variable enables it in the local service.
 export { catalogBase }
 export const catalogTree = '7b4181775e58ef4120d5d5c559b0839ec68ccc5d'
 export type CatalogBench = { source: string; generate: (repo: string) => void }
+
+// Walk one catalog tip only. The fixed baseline has 1,032 objects. Allow
+// the three writers, join and two corrections, never unrelated refs or reflogs.
+// A listing or a size check alone cannot prove every blob is readable.
+export async function verifyCatalogGraph(repo: string, tip: string) {
+  const listing = await git(
+    repo,
+    'rev-list',
+    '--objects',
+    '--no-object-names',
+    '--missing=error',
+    '--max-count=8',
+    sha.parse(tip),
+  )
+  const ids = listing.split('\n')
+  ensure(ids.length >= 1032 && ids.length <= 1056 && ids.every((id) => sha.safeParse(id).success))
+  const expected = new Set(ids)
+  ensure(expected.has(tip) && expected.has(catalogBase) && expected.has(catalogTree))
+  const batch = await execute(repo, ['cat-file', '--batch'], listing + '\n')
+  let offset = 0
+  let commits = 0
+  for (const id of ids) {
+    const end = batch.indexOf(10, offset)
+    ensure(end >= offset && end - offset < 80)
+    const [oid, type = '', length] = batch.toString('ascii', offset, end).split(' ')
+    ensure(oid === id && (type === 'commit' || type === 'tree' || type === 'blob'))
+    const size = Number(length)
+    offset = end + 1
+    ensure(Number.isSafeInteger(size) && size > 0 && batch[offset + size] === 10)
+    const bytes = batch.subarray(offset, offset + size)
+    verifyObject(type, id, bytes)
+    offset += size + 1
+    if (type === 'commit') {
+      commits++
+      ensure(commits <= 7)
+      const headers = bytes.toString().split('\n\n', 1)[0]?.split('\n') ?? []
+      const parents = headers.filter((line) => line.startsWith('parent '))
+      ensure(id === catalogBase ? parents.length === 0 : parents.length >= 1 && parents.length <= 2)
+      ensure(parents.every((line) => expected.has(line.slice(7))))
+    }
+  }
+  ensure(offset === batch.length)
+}
 
 async function files(repo: string, commit: string, names: Names, catalog?: CatalogBench) {
   const header = (await object(repo, 'commit', commit)).toString().split('\n')
@@ -114,6 +160,7 @@ export async function inspectSource(
   )
   if (catalog) ensure(catalog.source === repo && run.sha === catalogBase)
   const input = await files(repo, run.sha, names, catalog)
+  if (catalog) await verifyCatalogGraph(repo, run.sha)
   const [module, suite] = input
   if (!module || !suite) throw new Error('Missing input')
   // Only a named identity function and an inert test placeholder are admitted.
@@ -361,7 +408,7 @@ export class WorkGit {
     )
     confirmIdentity()
     await execute(this.source, ['unpack-objects', '-q'], pack)
-    await files(this.source, candidate, this.names, this.catalog)
+    await this.verifyDestination(candidate)
     confirmIdentity()
     await execute(
       this.source,
@@ -385,6 +432,10 @@ export class WorkGit {
     )
     await this.confirm(candidate, gate.id)
   }
+  private async verifyDestination(candidate: string) {
+    await files(this.source, candidate, this.names, this.catalog)
+    if (this.catalog) await verifyCatalogGraph(this.source, candidate)
+  }
   async confirm(candidate: string, gate: string) {
     const ref = workRef(this.run.id)
     const stable = async () => {
@@ -403,7 +454,7 @@ export class WorkGit {
       )
     }
     await stable()
-    await files(this.source, candidate, this.names, this.catalog)
+    await this.verifyDestination(candidate)
     await stable()
   }
 }

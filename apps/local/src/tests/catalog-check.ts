@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { workSeed } from '@forgecrade/contracts'
 import { runNode } from '@forgecrade/runtime'
-import { catalogBase, catalogTree } from '../work-git.js'
+import { catalogBase, catalogTree, verifyCatalogGraph } from '../work-git.js'
 import { generate, git, blob } from './catalog.js'
 
 // The expected values are independent of the planner and generated suite.
@@ -77,7 +77,7 @@ export async function scoreCatalog(repo: string, sha: string, signal: AbortSigna
   assert.match(sha, /^[a-f0-9]{40}$/)
   assert.equal(git(repo, 'rev-parse', sha + ':library'), catalogTree)
   assert.equal(git(repo, 'diff', '--name-only', catalogBase, sha), 'index.mjs\nindex.test.mjs')
-  git(repo, 'fsck', '--strict', '--no-dangling', sha)
+  await verifyCatalogGraph(repo, sha)
   const stage = mkdtempSync(join(tmpdir(), 'forgecrade-catalog-'))
   try {
     generate(stage)

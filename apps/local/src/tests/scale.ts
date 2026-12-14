@@ -20,7 +20,7 @@ import {
   probeLoopback,
   probeSandbox,
 } from '../../../../scripts/engine.mjs'
-import { catalogBase, catalogTree } from '../work-git.js'
+import { catalogBase, catalogTree, verifyCatalogGraph } from '../work-git.js'
 import { git, goal, seed, verifyCatalog, confirmTurns } from './catalog.js'
 import { suiteId } from './catalog-check.js'
 import { solo } from './catalog-solo.js'
@@ -296,7 +296,7 @@ async function forge(root: string) {
     assert.deepEqual(evidence(root, internal, sha, attempts), result)
     assert.equal(refs(), sha + ' ' + ref)
     assert.equal(git(repo, 'reflog', 'show', '--format=%H', ref), sha)
-    git(repo, 'fsck', '--strict', '--no-dangling', sha)
+    await verifyCatalogGraph(repo, sha)
     return {
       ...metrics,
       decisionMs,
