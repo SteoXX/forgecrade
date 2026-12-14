@@ -280,8 +280,9 @@ if (mode === 'freeze' && process.argv.length === 3) {
       ),
     }
   })
+  // Ratios and medians may be fractional. Only the frozen v1 input uses integer-only JSON.
   process.stdout.write(
-    previewJson({ id: prescription.id, manifestDigest, stopped, summary, trials }) + '\n',
+    JSON.stringify({ id: prescription.id, manifestDigest, stopped, summary, trials }) + '\n',
   )
   if (stopped || trials.filter(({ delivered }) => delivered).length !== order.length)
     process.exitCode = 2
