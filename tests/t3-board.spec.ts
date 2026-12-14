@@ -1,5 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { once } from 'node:events'
+import { execFileSync } from 'node:child_process'
+import { boardFixture } from './board-fixture.js'
 import {
   existsSync,
   mkdtempSync,
@@ -34,33 +34,11 @@ const scenarios = [
   'claimed',
 ] as const
 
-for (const [index, scenario] of scenarios.entries()) {
+for (const scenario of scenarios) {
   test('Invoice T3 da Dashboard con peer controllato · ' + scenario, async ({ page }, info) => {
     test.skip(info.project.name !== 'desktop' && scenario !== 'preflight')
     const root = mkdtempSync(join(tmpdir(), 'forgecrade-t3-browser-'))
-    const port = 4191 + index + (info.project.name === 'desktop' ? 0 : 20)
-    let child: ChildProcess | undefined
-    const base = 'http://127.0.0.1:' + port
-    async function start() {
-      const running = spawn(
-        process.execPath,
-        ['apps/local/dist/tests/t3-board.js', root, String(port), scenario],
-        { stdio: ['ignore', 'pipe', 'ignore'] },
-      )
-      child = running
-      await Promise.race([
-        once(running.stdout, 'data'),
-        once(running, 'exit').then(() => {
-          throw new Error('Fixture server exited before ready')
-        }),
-      ])
-    }
-    async function stop(signal: NodeJS.Signals) {
-      if (!child || child.exitCode !== null || child.signalCode !== null) return
-      const exited = once(child, 'exit')
-      child.kill(signal)
-      await exited
-    }
+    const { base, start, stop, signal } = boardFixture(root, info, 't3', scenario)
     try {
       await start()
       await page.goto(base)
@@ -139,7 +117,7 @@ for (const [index, scenario] of scenarios.entries()) {
       expect(candidate).toMatch(/^[a-f0-9]{40}$/)
       await dialog.getByRole('button', { name: 'Approva integrazione' }).click()
       if (['publisher', 'postcommit', 'replace', 'postindex'].includes(scenario)) {
-        await expect.poll(() => child?.signalCode).toBe('SIGKILL')
+        await expect.poll(signal).toBe('SIGKILL')
         expect(readFileSync(join(root, 'invoice', 'publish.log'), 'utf8')).toBe(candidate)
         expect(
           execFileSync('git', ['-C', repo, 'rev-parse', destination], { encoding: 'utf8' }).trim(),

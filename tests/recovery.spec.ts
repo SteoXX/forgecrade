@@ -1,5 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
-import { once } from 'node:events'
+import { boardFixture } from './board-fixture.js'
 import { mkdtempSync, rmSync, readFileSync, unlinkSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,29 +12,7 @@ test('Recupero · limiti, annullamento, arresto improvviso e copie separate', as
   test.setTimeout(55000)
 
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-projects-'))
-  const port = info.project.name === 'desktop' ? 4192 : 4193
-  const base = 'http://127.0.0.1:' + port
-  let child: ChildProcess | undefined
-  async function start() {
-    const running = spawn(
-      process.execPath,
-      ['apps/local/dist/tests/project-board.js', root, String(port), 'controlled'],
-      { stdio: ['ignore', 'pipe', 'ignore'] },
-    )
-    child = running
-    await Promise.race([
-      once(running.stdout, 'data'),
-      once(running, 'exit').then(() => {
-        throw new Error('Fixture unavailable')
-      }),
-    ])
-  }
-  async function stop(force = false) {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return
-    const exit = once(child, 'exit')
-    child.kill(force ? 'SIGKILL' : 'SIGTERM')
-    await exit
-  }
+  const { base, start, stop } = boardFixture(root, info, 'project', 'controlled')
   const panel = page.getByRole('region', { name: 'Progetti Git' })
   const button = (name: string) => panel.getByRole('button', { name, exact: true })
   const detail = panel.getByRole('region', { name: 'Dettaglio richiesta' })
@@ -102,7 +79,7 @@ test('Recupero · limiti, annullamento, arresto improvviso e copie separate', as
     await button('Nuova richiesta').press('Enter')
     await ask('Togli gli spazi esterni.', '" Alba " → "Alba"')
     await expect.poll(starts).toBe(4)
-    await stop(true)
+    await stop('SIGKILL')
     await start()
     await open()
     await expect(detail).toContainText('Esito incerto')
