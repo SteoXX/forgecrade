@@ -147,7 +147,11 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       if (req.method() === 'POST') {
         const data: unknown = req.postDataJSON()
         writes.push(
-          data && typeof data === 'object' && 'action' in data ? String(data.action) : 'register',
+          req.url().endsWith('/history/restore')
+            ? 'restore'
+            : data && typeof data === 'object' && 'action' in data
+              ? String(data.action)
+              : 'register',
         )
       }
     })
@@ -355,11 +359,22 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       await start()
       await page.goto(origin + '/beta#projects')
       await expect(panel).toContainText('2 / 8 richieste')
+      phase = 'pilot dashboard restore'
+      assert.ok(history)
+      await panel.getByText('Ripristina una copia storica').press('Enter')
+      await expect(
+        panel.getByText('node apps/local/dist/cli.js snapshot pilot', { exact: true }),
+      ).toBeVisible()
+      await panel.getByLabel('Impronta SHA-256 del backup').fill(history.digest)
+      await button('Ripristina separatamente').press('Enter')
+      await expect(panel).toContainText('Copia storica verificata')
+      await expect(panel).toContainText('Da verificare manualmente 0')
+      await expect(panel).toContainText('2 / 8 richieste')
       await page.goto('about:blank')
       await stop()
       assert.equal(command('pilot-audit'), persisted)
       assert.deepEqual(dispatches, ['check-completed'])
-      assert.deepEqual(writes.slice(6), ['start', 'authorize'])
+      assert.deepEqual(writes.slice(6), ['start', 'authorize', 'restore'])
       assert.deepEqual(errors, [])
     }
     assert.equal(snapshot(), before)
@@ -369,7 +384,9 @@ async function qualify(example: ReleaseCase, repair: boolean) {
       base,
       sha,
       gateMs: elapsed,
-      ...(pilot ? { history, shutdown } : { dispatches: dispatches.length }),
+      ...(pilot
+        ? { history, shutdown, dashboardRestore: true }
+        : { dispatches: dispatches.length }),
       ...result,
     }
   } finally {

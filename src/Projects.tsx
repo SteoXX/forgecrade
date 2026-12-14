@@ -395,7 +395,7 @@ export default function Projects({ online, pilot = false }: { online: boolean; p
                 </Button>
               </form>
             )}
-            <RestoreHistory disabled={registryDisabled} />
+            <RestoreHistory disabled={registryDisabled} pilot={pilot} />
           </div>
           <p role="status" className="project-notice">
             {operation || notice}
