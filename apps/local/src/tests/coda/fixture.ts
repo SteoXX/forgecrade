@@ -186,7 +186,7 @@ export function runSandbox(
 
 export const gitReadTimeoutMs = 5000
 export const metadataEntryLimit = 4096
-const localGitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' }
+export const localGitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' }
 const gitConfig =
   '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n'
 const indirectMetadata = new Set([

@@ -259,17 +259,28 @@ async function visibleScore(
 ): Promise<CheckOutcome> {
   const result = await run(stage, visible[check], '', timeoutMs, signal)
   if (result.status !== 'exited') return { ...result, passed: null, total: null }
-  const passed = Number(/^# pass (\d+)$/m.exec(result.stdout)?.[1])
-  const total = Number(/^# tests (\d+)$/m.exec(result.stdout)?.[1])
-  const failed = Number(/^# fail (\d+)$/m.exec(result.stdout)?.[1])
+  // The pinned TAP reporter prefixes test diagnostics with "# ". Its root
+  // plan and complete summary follow the test output at the end of the stream.
+  const footer =
+    /^1\.\.(\d+)\n# tests (\d+)\n# suites (\d+)\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)\n# todo (\d+)\n# duration_ms \d+(?:\.\d+)?\n(?![\s\S])/m.exec(
+      result.stdout,
+    )
+  const plan = Number(footer?.[1])
+  const total = Number(footer?.[2])
+  const suites = Number(footer?.[3])
+  const passed = Number(footer?.[4])
+  const failed = Number(footer?.[5])
   if (
-    !Number.isSafeInteger(total) ||
+    !result.stdout.startsWith('TAP version 13\n') ||
+    ![plan, total, suites, passed, failed].every(Number.isSafeInteger) ||
+    plan < 1 ||
+    plan > total + suites ||
     total < 2 ||
     passed + failed !== total ||
     result.exitCode !== (failed ? 1 : 0) ||
-    !/^# skipped 0$/m.test(result.stdout) ||
-    !/^# todo 0$/m.test(result.stdout) ||
-    !/^# cancelled 0$/m.test(result.stdout)
+    footer?.[6] !== '0' ||
+    footer?.[7] !== '0' ||
+    footer?.[8] !== '0'
   ) {
     return {
       status: 'error',

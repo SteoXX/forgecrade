@@ -18,7 +18,16 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { deflateSync } from 'node:zlib'
-import { baseSha, canonical, digest, files, generate, git, gitBytes } from './coda/fixture.js'
+import {
+  baseSha,
+  canonical,
+  digest,
+  files,
+  generate,
+  git,
+  gitBytes,
+  localGitEnv,
+} from './coda/fixture.js'
 import { check, manifest, type CheckId } from './coda/oracle.js'
 import { commit, positive } from './coda/controls.js'
 import { aggregate, diffSize } from './coda/measure.js'
@@ -661,14 +670,18 @@ test('Coda returns a cleanup error without discarding observed results', async (
 })
 
 test('Coda rejects a parent outside the Git ancestry block', async (t) => {
-  const repo = join(workspace(t), 'misplaced-parent')
+  const root = workspace(t)
+  const repo = join(root, 'misplaced-parent')
+  const other = join(root, 'other-object-store')
   generate(repo)
+  generate(other)
   function writeObject(type: 'tree' | 'commit', input: Buffer | string) {
     const result = spawnSync(
       '/usr/bin/git',
       ['hash-object', '-t', type, '-w', '--stdin', '--literally'],
       {
         cwd: repo,
+        env: localGitEnv,
         input,
         encoding: 'utf8',
         timeout: 5000,
@@ -678,21 +691,49 @@ test('Coda rejects a parent outside the Git ancestry block', async (t) => {
     assert.equal(result.status, 0)
     return result.stdout.trim()
   }
-  // The unrelated tree makes rev-list enumerate the base ID as an object, but
-  // the following malformed commit does not have the base as a Git parent.
-  const tree = writeObject(
-    'tree',
-    Buffer.concat([Buffer.from('100644 alias\0'), Buffer.from(baseSha, 'hex')]),
-  )
-  const ancestor = writeObject(
-    'commit',
-    'tree ' +
-      tree +
-      '\nauthor Coda <coda@example.invalid> 1 +0000\n' +
-      'committer Coda <coda@example.invalid> 1 +0000\nparent ' +
-      baseSha +
-      '\n\nSynthetic root\n',
-  )
+  const otherObjects = join(other, '.git/objects')
+  const targetObjects = join(repo, '.git/objects')
+  const originalEntries = readdirSync(otherObjects, { recursive: true }).sort()
+  const redirection = { GIT_DIR: join(other, '.git'), GIT_OBJECT_DIRECTORY: otherObjects }
+  const originalEnv = Object.entries(redirection).map(([key]) => [key, process.env[key]] as const)
+  let tree: string
+  let ancestor: string
+  try {
+    Object.assign(process.env, redirection)
+    // The unrelated tree enumerates the base ID as an object, but the
+    // malformed commit does not have the base as a Git parent.
+    tree = writeObject(
+      'tree',
+      Buffer.concat([Buffer.from('100644 alias\0'), Buffer.from(baseSha, 'hex')]),
+    )
+    ancestor = writeObject(
+      'commit',
+      'tree ' +
+        tree +
+        '\nauthor Coda <coda@example.invalid> 1 +0000\n' +
+        'committer Coda <coda@example.invalid> 1 +0000\nparent ' +
+        baseSha +
+        '\n\nSynthetic root\n',
+    )
+  } finally {
+    for (const [key, value] of originalEnv) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+  const written = [tree, ancestor].map((oid) => {
+    const path = [oid.slice(0, 2), oid.slice(2)]
+    return {
+      target: existsSync(join(targetObjects, ...path)),
+      other: existsSync(join(otherObjects, ...path)),
+    }
+  })
+  t.diagnostic(canonical({ written }))
+  assert.deepEqual(written, [
+    { target: true, other: false },
+    { target: true, other: false },
+  ])
+  assert.deepEqual(readdirSync(otherObjects, { recursive: true }).sort(), originalEntries)
   const tip = git(
     repo,
     'commit-tree',
@@ -711,4 +752,54 @@ test('Coda rejects a parent outside the Git ancestry block', async (t) => {
   assert.equal(result.receipt.exitCode, null)
   assert.deepEqual(result.criteria, [])
   t.diagnostic(canonical(result))
+})
+
+test('Coda uses the terminal TAP footer even when visible tests emit diagnostic counters', async (t) => {
+  const repo = join(workspace(t), 'tap-footer')
+  generate(repo)
+  const misleadingFooter = [
+    '1..2',
+    'tests 2',
+    'suites 0',
+    'pass 2',
+    'fail 0',
+    'cancelled 0',
+    'skipped 0',
+    'todo 0',
+    'duration_ms 0',
+  ].join('\n')
+  const results = []
+  for (const [kind, extra] of [
+    ['pass', "test('two', () => {}); test('three', () => {});"],
+    ['skip', "test('skipped', { skip: true }, () => {});"],
+    ['todo', "test('todo', { todo: true }, () => {});"],
+    ['cancel', "test('cancelled', () => new Promise(() => {}));"],
+    ['fail', "test('failed', () => { throw new Error('synthetic failure') });"],
+  ] as const) {
+    writeFileSync(
+      join(repo, 'test/cli.test.mjs'),
+      [
+        "import test from 'node:test';",
+        'console.log(' + JSON.stringify(misleadingFooter) + ');',
+        "test('one', (t) => t.diagnostic('pass 2'));",
+        extra,
+      ].join('\n'),
+    )
+    const { receipt } = await check(repo, commit(repo), 'q1', 'cli')
+    results.push({
+      kind,
+      status: receipt.status,
+      exit: receipt.exitCode,
+      passed: receipt.passed,
+      total: receipt.total,
+    })
+  }
+  t.diagnostic(canonical(results))
+  assert.deepEqual(results, [
+    { kind: 'pass', status: 'pass', exit: 0, passed: 3, total: 3 },
+    { kind: 'skip', status: 'error', exit: 0, passed: null, total: null },
+    { kind: 'todo', status: 'error', exit: 0, passed: null, total: null },
+    { kind: 'cancel', status: 'error', exit: 1, passed: null, total: null },
+    { kind: 'fail', status: 'fail', exit: 1, passed: 1, total: 2 },
+  ])
 })
