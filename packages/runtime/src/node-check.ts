@@ -8,8 +8,11 @@ export function runNode(
   signal?: AbortSignal,
   timeout = 8000,
   build = false,
+  confirmStart = false,
 ) {
-  return new Promise<{ status: number; stdout: string }>((resolve) => {
+  // The trusted Node preload runs after bwrap and prlimit, before the project entry point.
+  const marker = 'forgecrade-node-started'
+  return new Promise<{ status: number; stdout: string; started: boolean }>((resolve) => {
     signal?.throwIfAborted()
     execFile(
       '/usr/bin/bwrap',
@@ -46,6 +49,9 @@ export function runNode(
         '--nproc=1024',
         '--',
         '/usr/bin/node',
+        ...(confirmStart
+          ? ['--import', `data:text/javascript,process.stderr.write('${marker}')`]
+          : []),
         ...args,
       ],
       {
@@ -57,10 +63,12 @@ export function runNode(
         killSignal: 'SIGKILL',
         maxBuffer: 65536,
       },
-      (error, stdout) =>
+      (error, stdout, stderr) =>
         resolve({
           status: error ? (typeof error.code === 'number' ? error.code : -1) : 0,
           stdout,
+          // node --test relays the test process's stderr as TAP diagnostics.
+          started: stderr.startsWith(marker) || stdout.includes('# ' + marker),
         }),
     ).stdin?.end()
   })

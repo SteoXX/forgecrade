@@ -158,8 +158,13 @@ async function main() {
     })
     await app.listen({ host: '127.0.0.1', port })
     listening = true
-    projects?.recover()
-    beta.recover()
+    try {
+      projects?.recover()
+      beta.recover()
+    } catch (error) {
+      await app.close()
+      throw error
+    }
     const stop = () => {
       void app.close()
     }

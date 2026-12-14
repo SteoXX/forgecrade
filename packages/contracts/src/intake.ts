@@ -59,10 +59,10 @@ export const LocalBranch = z.strictObject({ branch, sha, node: z.boolean() })
 export const CheckResult = z.strictObject({
   exit: z.int().min(-1).max(255),
   durationMs: time,
-  outcome: z.enum(['passed', 'failed', 'interrupted']),
+  outcome: z.enum(['passed', 'failed', 'interrupted', 'unavailable']),
 })
 export type CheckResult = z.infer<typeof CheckResult>
-const result = z.strictObject({
+export const ProjectResult = z.strictObject({
   action: z.literal('result'),
   project: LocalId,
   run: LocalId,
@@ -72,7 +72,7 @@ const result = z.strictObject({
 export const ProjectEvent = z.strictObject({
   version: revision,
   at: time,
-  data: z.union([IntakeCommand, result]),
+  data: z.union([IntakeCommand, ProjectResult]),
 })
 export type ProjectEvent = z.infer<typeof ProjectEvent>
 export const IntakeRun = z.strictObject({
@@ -89,6 +89,7 @@ export const IntakeRun = z.strictObject({
     'passed',
     'failed',
     'interrupted',
+    'unavailable',
     'superseded',
   ]),
   authorization: LocalId.optional(),

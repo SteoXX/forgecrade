@@ -27,7 +27,7 @@ export function projectRoutes(app: FastifyInstance, service: Projects, cookie: s
     const parsed = Registration.safeParse(req.body)
     if (!parsed.success) return reply.code(400).send({ code: 'invalid_repository' })
     try {
-      return RegistryEntry.parse(service.register(parsed.data))
+      return RegistryEntry.parse(await service.register(parsed.data))
     } catch {
       return reply.code(409).send({ code: 'registration_failed' })
     }
@@ -36,7 +36,7 @@ export function projectRoutes(app: FastifyInstance, service: Projects, cookie: s
   const detail = schema(ProjectView)
   app.get<{ Params: { id: string } }>(path, { schema: detail }, async (req, reply) => {
     try {
-      return service.read(LocalId.parse(req.params.id))
+      return await service.read(LocalId.parse(req.params.id))
     } catch {
       return reply.code(404).send({ code: 'project_unavailable' })
     }
@@ -50,7 +50,7 @@ export function projectRoutes(app: FastifyInstance, service: Projects, cookie: s
       if (cmd.data.project !== req.params.id)
         return reply.code(409).send({ code: 'scope_mismatch' })
       try {
-        return service.command(req.params.id, cmd.data)
+        return await service.command(req.params.id, cmd.data)
       } catch {
         return reply.code(409).send({ code: 'check_state' })
       }

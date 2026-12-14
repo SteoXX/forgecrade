@@ -101,7 +101,10 @@ export function projectState(
       case 'result': {
         const run = runs.get(data.run)
         requireState(!!run && run.status === 'checking' && run.authorization === data.authorization)
-        requireState((data.result.outcome === 'passed') === (data.result.exit === 0))
+        const { exit, outcome } = data.result
+        requireState(
+          outcome === 'passed' ? exit === 0 : outcome === 'failed' ? exit > 0 : exit === -1,
+        )
         run.status = data.result.outcome
         run.result = data.result
         break

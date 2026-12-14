@@ -21,6 +21,7 @@ const statuses = {
   passed: 'Controllo base superato',
   failed: 'Controllo fallito',
   interrupted: 'Controllo interrotto',
+  unavailable: 'Avvio del runner non riuscito',
   superseded: 'Profilo sostituito',
 }
 const priorities = { low: 'Bassa', normal: 'Normale', high: 'Alta' }
@@ -70,6 +71,7 @@ function values(event: FormEvent<HTMLFormElement>) {
 export default function Projects() {
   const [list, setList] = useState<ProjectList>()
   const [project, setProject] = useState<ProjectView>()
+  const [wanted, setWanted] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -102,10 +104,13 @@ export default function Projects() {
             catalog.projects[0]?.id
         }
         if (target) {
+          if (signal.aborted) return false
+          sessionStorage.setItem(selected, target)
+          setWanted(target)
+          setProject((current) => (current?.id === target ? current : undefined))
           const action = cmd && 'action' in cmd ? cmd : undefined
           const view = ProjectView.parse(await request('/' + target, signal, action))
           if (signal.aborted || view.id !== target) return false
-          sessionStorage.setItem(selected, target)
           setProject(view)
           if (!background) {
             setNotice(
@@ -118,6 +123,8 @@ export default function Projects() {
         } else setProject(undefined)
         return true
       } catch (err) {
+        if (!signal.aborted && err instanceof Error && err.message === errors.project_unavailable)
+          setProject(undefined)
         if (!signal.aborted)
           setError(
             err instanceof Error && Object.values(errors).includes(err.message)
@@ -184,7 +191,7 @@ export default function Projects() {
             <Button
               key={item.id}
               variant="ghost"
-              aria-pressed={item.id === project?.id}
+              aria-pressed={item.id === wanted}
               disabled={busy}
               onClick={() => void load(item.id)}
             >
@@ -216,6 +223,13 @@ export default function Projects() {
             disabled={disabled}
             send={(cmd) => load(project.id, cmd)}
           />
+        ) : wanted ? (
+          <p>
+            {list?.projects.find((p) => p.id === wanted)?.name} ·{' '}
+            {busy
+              ? 'Apertura in corso…'
+              : 'Progetto non disponibile. Usa Rileggi progetti per riprovare.'}
+          </p>
         ) : (
           <div>
             <h2>Registra un progetto</h2>
@@ -233,7 +247,8 @@ type Send = (cmd: IntakeCommand) => Promise<boolean>
 function Project({ data, disabled, send }: { data: ProjectView; disabled: boolean; send: Send }) {
   const [id, setId] = useState<string | null>(data.runs[0]?.id ?? null)
   const run = data.runs.find((r) => r.id === id)
-  const [proposed, setProposed] = useState<string>(data.profile)
+  const [draft, setDraft] = useState<string | null>(null)
+  const proposed = draft ?? data.profile
   const [branch, setBranch] = useState(
     data.branches.find((b) => b.branch === 'main')?.branch ?? data.branches[0]?.branch ?? '',
   )
@@ -279,11 +294,14 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
       <section className="project-profile">
         <form
           key={data.profile}
-          onSubmit={(event) => {
+          onSubmit={async (event) => {
             const fields = values(event)
-            void send(
-              IntakeCommand.parse({ ...scope(), action: 'configure', profile: fields.profile }),
+            if (
+              await send(
+                IntakeCommand.parse({ ...scope(), action: 'configure', profile: fields.profile }),
+              )
             )
+              setDraft(null)
           }}
         >
           <label>
@@ -292,7 +310,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
               name="profile"
               value={proposed}
               disabled={disabled || running}
-              onChange={(e) => setProposed(e.target.value)}
+              onChange={(e) => setDraft(e.target.value === data.profile ? null : e.target.value)}
             >
               {Object.entries(profileCommands).map(([v, label]) => (
                 <option key={v} value={v}>
@@ -319,7 +337,7 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             variant="outline"
             disabled={disabled || running}
             onClick={async () => {
-              if (await send({ ...scope(), action: 'reset' })) setProposed('intake')
+              if (await send({ ...scope(), action: 'reset' })) setDraft(null)
             }}
           >
             Ripristina solo {data.name}
@@ -516,7 +534,10 @@ function Run({
       )}
       {run.result && (
         <p>
-          Exit {run.result.exit} · {run.result.durationMs} ms · {run.sha.slice(0, 12)}
+          {run.result.exit < 0
+            ? 'Nessun codice di uscita del controllo'
+            : 'Exit ' + run.result.exit}{' '}
+          · {run.result.durationMs} ms · {run.sha.slice(0, 12)}
         </p>
       )}
     </section>

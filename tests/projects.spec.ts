@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AxeBuilder } from '@axe-core/playwright'
@@ -121,6 +121,38 @@ test('Progetti Git · registrazione, chiarimenti, permessi e riavvio', async ({ 
     await expect(panel.getByRole('list')).not.toContainText('autorizzato')
     await expect(panel.getByRole('list')).not.toContainText('ripristinato')
     await fits()
+    const moved = join(root, 'away')
+    renameSync(a.repo, moved)
+    await button('Testo').press('Enter')
+    await expect(panel.getByRole('alert')).toContainText('non disponibile')
+    await expect(detail).toHaveCount(0)
+    await expect(button('Testo')).toHaveAttribute('aria-pressed', 'true')
+    renameSync(moved, a.repo)
+    await button('Rileggi progetti').press('Enter')
+    await expect(detail).toContainText(a.sha)
+    await button('Indice').press('Enter')
+    await expect(profile).toHaveValue('build')
+    const second = await page.context().newPage()
+    await second.goto(base)
+    await second.getByRole('link', { name: 'Beta locale' }).click()
+    await second.getByRole('button', { name: 'Progetti Git' }).press('Enter')
+    const other = second.getByRole('region', { name: 'Progetti Git' })
+    await expect(other.getByLabel('Profilo di verifica')).toHaveValue('build')
+    await other.getByText('Ripristino del profilo').press('Enter')
+    await other.getByRole('button', { name: 'Ripristina solo Indice' }).press('Enter')
+    await expect(other.getByLabel('Profilo di verifica')).toHaveValue('intake')
+    await button('Rileggi progetti').press('Enter')
+    await expect(profile).toHaveValue('intake')
+    await expect(button('Salva profilo')).toBeDisabled()
+    await profile.selectOption('test')
+    await other.getByLabel('Profilo di verifica').selectOption('build')
+    await other.getByRole('button', { name: 'Salva profilo' }).press('Enter')
+    await expect(other.getByRole('status')).toContainText('Profilo configurato')
+    await second.close()
+    await button('Rileggi progetti').press('Enter')
+    await expect(panel.getByText(/Attivo · node build/)).toBeVisible()
+    await expect(profile).toHaveValue('test')
+    await expect(button('Salva profilo')).toBeEnabled()
     expect([a.snapshot(), b.snapshot()]).toEqual(before)
   } finally {
     await stop()

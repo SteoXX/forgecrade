@@ -3,7 +3,15 @@ import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { ProjectId, BackupSummary, OperationReceipts, TaskReceipts } from '@forgecrade/contracts'
+import { readProject } from './projects.js'
+import {
+  StoredProject,
+  Registration,
+  ProjectId,
+  BackupSummary,
+  OperationReceipts,
+  TaskReceipts,
+} from '@forgecrade/contracts'
 import { replayPlan } from '@forgecrade/domain'
 import { Journal, digest } from './journal.js'
 import { schemaVersion, transaction } from './migrations.js'
@@ -29,8 +37,13 @@ function inspect(db: DatabaseSync) {
   const keys = TaskReceipts.parse(
     db.prepare('SELECT key,hash FROM task_events ORDER BY sequence').all(),
   )
-  const registry = db.prepare('SELECT * FROM project_registry ORDER BY id').all()
-  const intake = db.prepare('SELECT * FROM project_events ORDER BY project,version').all()
+  const registry = StoredProject.extend({
+    root: Registration.shape.root,
+    key: Registration.shape.key,
+  })
+    .array()
+    .parse(db.prepare('SELECT * FROM project_registry ORDER BY id').all())
+  const intake = registry.map(({ root, id }) => readProject(db, root, id))
   return BackupSummary.parse({
     version: schemaVersion(db),
     fingerprint: digest(

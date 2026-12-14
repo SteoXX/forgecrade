@@ -34,6 +34,8 @@ export function Minutes({
   now: number
 }) {
   const { status, project, evidence, gate, reviewer } = view
+  const expired = status === 'review' && gate && now >= gate.expiresAt
+  const gateDisabled = !online || !!expired
   const label = useRef<HTMLElement>(null)
   const gateFocus = useCallback((element: HTMLDivElement | null) => {
     if (!element) return
@@ -50,7 +52,7 @@ export function Minutes({
       <div className="between">
         <h2>Minutes · Formattazione orari</h2>
         <strong role="status" tabIndex={-1} ref={label}>
-          {labels[status]}
+          {expired ? labels.expired : labels[status]}
         </strong>
       </div>
       <p>{formatBrief.request}</p>
@@ -127,16 +129,13 @@ export function Minutes({
             Solo creazione locale di <code>{gate.destination}</code> · Scade alle{' '}
             {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}
           </p>
-          <div className="actions" ref={gateFocus}>
-            <Button
-              disabled={!online || now >= gate.expiresAt}
-              onClick={() => submit({ ...gate, action: 'approve' })}
-            >
+          <div className="actions" key={gateDisabled ? 'disabled' : 'active'} ref={gateFocus}>
+            <Button disabled={gateDisabled} onClick={() => submit({ ...gate, action: 'approve' })}>
               Approva consegna locale
             </Button>
             <Button
               variant="outline"
-              disabled={!online || now >= gate.expiresAt}
+              disabled={gateDisabled}
               onClick={() => submit({ ...gate, action: 'reject' })}
             >
               Rifiuta consegna

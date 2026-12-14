@@ -1,103 +1,160 @@
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import {
   IntakeCommand,
   ProjectView,
   Registration,
+  ProjectResult,
+  LocalBranch,
+  CheckResult,
   type IntakeRun,
-  type CheckResult,
 } from '@forgecrade/contracts'
 import { Conflict } from '@forgecrade/domain'
-import type { LocalProjects } from '@forgecrade/runtime'
+import { durable, type LocalProjects } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 
 const interrupted = { exit: -1, durationMs: 0, outcome: 'interrupted' } as const
+const receipt = ProjectResult.extend({ root: Registration.shape.root, sha: LocalBranch.shape.sha })
+type Inputs = Awaited<ReturnType<LocalProjects['inputs']>>
+function busy(error: unknown) {
+  return (
+    error instanceof Error &&
+    'errcode' in error &&
+    typeof error.errcode === 'number' &&
+    (error.errcode & 255) === 5
+  )
+}
 export class Projects {
   private readonly active = new Set<Promise<void>>()
+  private readonly failed = new Set<string>()
   constructor(
     private readonly journal: ProjectJournal,
     private readonly git: LocalProjects,
     private readonly signal: AbortSignal,
   ) {}
+  private deadline() {
+    return AbortSignal.any([this.signal, AbortSignal.timeout(4000)])
+  }
   list() {
     return { root: this.git.scope, projects: this.journal.list(this.git.scope) }
   }
-  register(input: Registration) {
+  async register(input: Registration) {
     const cmd = Registration.parse(input)
     if (cmd.root !== this.git.scope) throw new Conflict('Root changed')
-    const { repo, identity } = this.git.inspect(cmd.name)
-    if (!this.git.branches(repo).length) throw new Conflict('No local branches')
+    const signal = this.deadline()
+    const { repo, identity } = await this.git.inspect(cmd.name, signal)
+    if (!(await this.git.branches(repo, signal)).length) throw new Conflict('No local branches')
+    signal.throwIfAborted()
+    this.git.identify(cmd.name, identity)
     return { id: this.journal.register(this.git.scope, identity, cmd), name: cmd.name }
   }
-  private open(id: string) {
-    const { entry, state } = this.journal.read(this.git.scope, id)
-    const { repo } = this.git.inspect(entry.name, entry.identity)
-    return { repo, state }
+  private async open(id: string, signal: AbortSignal) {
+    if (this.failed.has(id)) throw new Conflict('Persistence unavailable')
+    const { entry } = this.journal.read(this.git.scope, id)
+    const { repo } = await this.git.inspect(entry.name, signal, entry.identity)
+    const branches = await this.git.branches(repo, signal)
+    const validate = () => {
+      signal.throwIfAborted()
+      this.git.identify(entry.name, entry.identity)
+    }
+    validate()
+    return { repo, branches, validate, state: this.journal.read(this.git.scope, id).state }
   }
-  read(id: string) {
-    const { repo, state } = this.open(id)
-    return ProjectView.parse({ ...state, branches: this.git.branches(repo) })
+  async read(id: string) {
+    const { state, branches } = await this.open(id, this.deadline())
+    return ProjectView.parse({ ...state, branches })
   }
-  command(id: string, input: IntakeCommand) {
+  async command(id: string, input: IntakeCommand) {
     const cmd = IntakeCommand.parse(input)
     if (cmd.project !== id) throw new Conflict('Wrong project')
     const scope = this.git.scope
-    const next = this.journal.command(scope, cmd, () => {
-      this.signal.throwIfAborted()
-      const { repo, state } = this.open(id)
-      if (
-        cmd.action === 'start' &&
-        !this.git.branches(repo).some((b) => b.branch === cmd.branch && b.sha === cmd.sha)
-      )
-        throw new Conflict('Branch changed')
-      if (cmd.action === 'authorize') {
-        const run = state.runs.find((r) => r.id === cmd.run)
-        if (
-          !run ||
-          run.profile !== cmd.profile ||
-          run.sha !== cmd.sha ||
-          run.status !== 'ready' ||
-          state.version !== cmd.version
-        )
-          throw new Conflict('Check unavailable')
-        this.git.inputs(repo, run)
-      }
-    })
-    if (next && cmd.action === 'authorize') {
+    const signal = this.deadline()
+    const { repo, state, branches, validate } = await this.open(id, signal)
+    if (this.journal.replayed(cmd)) return ProjectView.parse({ ...state, branches })
+    if (state.version !== cmd.version) throw new Conflict('Stale request')
+    if (
+      cmd.action === 'start' &&
+      (!branches.some((b) => b.branch === cmd.branch && b.sha === cmd.sha) ||
+        (await this.git.head(repo, cmd.branch, signal)) !== cmd.sha)
+    )
+      throw new Conflict('Branch changed')
+    let inputs: Inputs | undefined
+    if (cmd.action === 'authorize') {
+      const run = state.runs.find((r) => r.id === cmd.run)
+      if (!run || run.profile !== cmd.profile || run.sha !== cmd.sha || run.status !== 'ready')
+        throw new Conflict('Check unavailable')
+      inputs = await this.git.inputs(repo, run, signal)
+    }
+    // Only the identity check and the journal's version comparison run under the lock.
+    const next = this.journal.command(scope, cmd, validate)
+    if (next && cmd.action === 'authorize' && inputs) {
       const run = next.runs.find((r) => r.id === cmd.run)
       if (!run || run.authorization !== cmd.key) throw new Conflict('Missing authorization')
-      const work = this.perform(id, run, cmd.key)
+      const work = this.perform(id, run, cmd.key, inputs)
         .catch(() => {
-          /* A durable reservation is never redispatched. */
+          this.failed.add(id)
         })
         .finally(() => this.active.delete(work))
       this.active.add(work)
     }
-    return this.read(id)
+    return ProjectView.parse({ ...(next ?? this.journal.read(scope, id).state), branches })
   }
-  private async perform(id: string, run: IntakeRun, key: string) {
-    let outcome: CheckResult = interrupted
-    try {
-      const { repo, state } = this.open(id)
-      if (
-        state.runs.some(
-          (r) => r.id === run.id && r.authorization === key && r.status === 'checking',
-        )
-      ) {
-        const result = await this.git.check(repo, run, this.signal)
-        this.signal.throwIfAborted()
-        this.open(id)
-        outcome = result
-      }
-    } catch {
-      /* No stdout, command or filesystem details in the journal. */
+  private binding(project: string, run: IntakeRun, authorization: string) {
+    return {
+      action: 'result' as const,
+      project,
+      run: run.id,
+      authorization,
+      root: this.git.scope,
+      sha: run.sha,
     }
-    this.journal.finish(this.git.scope, id, run.id, key, outcome)
   }
-  // Called only after this service has acquired the single loopback listener.
+  private file(key: string) {
+    return this.journal.databasePath + '.check-' + key + '.json'
+  }
+  private async perform(id: string, run: IntakeRun, key: string, inputs: Inputs) {
+    let result: CheckResult
+    try {
+      result = CheckResult.parse(await this.git.check(inputs, run, this.signal))
+    } catch {
+      result = this.signal.aborted ? interrupted : { ...interrupted, outcome: 'unavailable' }
+    }
+    const value = receipt.parse({ ...this.binding(id, run, key), result })
+    const path = this.file(key)
+    // Publish before attempting SQLite. Only persistence, never the command, can retry.
+    durable(path, value)
+    for (let wait = 25; ; wait = Math.min(wait * 2, 500)) {
+      try {
+        this.journal.finish(this.git.scope, id, run.id, key, result)
+        break
+      } catch (error) {
+        if (!busy(error)) throw error
+        if (this.signal.aborted) return
+        await delay(wait)
+      }
+    }
+    unlinkSync(path)
+  }
+  // Called synchronously after acquiring the listener, before accepting requests.
   recover() {
     for (const { id } of this.list().projects) {
       for (const run of this.journal.read(this.git.scope, id).state.runs) {
-        if (run.status === 'checking' && run.authorization)
-          this.journal.finish(this.git.scope, id, run.id, run.authorization, interrupted)
+        const key = run.authorization
+        if (!key) continue
+        const path = this.file(key)
+        const info = lstatSync(path, { throwIfNoEntry: false })
+        if (!info) {
+          if (run.status === 'checking')
+            this.journal.finish(this.git.scope, id, run.id, key, interrupted)
+          continue
+        }
+        if (!info.isFile() || info.size > 4096) throw new Conflict('Invalid receipt')
+        const { result, ...binding } = receipt.parse(JSON.parse(readFileSync(path, 'utf8')))
+        if (!isDeepStrictEqual(binding, this.binding(id, run, key)))
+          throw new Conflict('Receipt mismatch')
+        this.journal.finish(this.git.scope, id, run.id, key, result)
+        unlinkSync(path)
       }
     }
   }

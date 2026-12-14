@@ -37,7 +37,7 @@ export class Store {
       schemaVersion(this.#db)
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL')
       this.version = migrate(this.#db)
-      this.projects = new ProjectJournal(this.#db, clock)
+      this.projects = new ProjectJournal(this.#db, clock, path)
       this.plans = new PlanJournal(this.#db, clock)
       this.journal = new Journal(this.#db, clock)
     } catch (error) {

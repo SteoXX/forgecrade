@@ -101,6 +101,13 @@ test('Minutes · revisione sospesa conserva il diff e ritira i comandi', async (
   await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeEnabled()
   await panel.getByText('Diff del modulo e del test').press('Enter')
   await panel.getByRole('button', { name: 'Approva consegna locale' }).focus()
+  gate.expiresAt = Date.now() - 1
+  await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeDisabled()
+  await expect(panel.getByRole('status')).toContainText('Approvazione scaduta')
+  await expect(panel.getByRole('status')).toBeFocused()
+  gate.expiresAt = Date.now() + 60000
+  await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeEnabled()
+  await panel.getByRole('button', { name: 'Approva consegna locale' }).focus()
   status = 'invalidated'
   await expect(panel.getByRole('status')).toContainText('Approvazione sospesa')
   await expect(panel.getByRole('status')).toBeFocused()
