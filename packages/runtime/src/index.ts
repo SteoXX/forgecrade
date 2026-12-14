@@ -11,7 +11,13 @@ export {
   withFixtureLockAsync,
 } from './fixture-lock.js'
 export { ProviderStop, stopReason, checkProvider } from './provider-stop.js'
-export { T3Turns, durable, intent as turnIntent, receipt as turnReceipt } from './t3-plan.js'
+export {
+  observeWorkerTurn,
+  T3Turns,
+  durable,
+  intent as turnIntent,
+  receipt as turnReceipt,
+} from './t3-plan.js'
 export { directory, regular, env, ensure, gitOptions } from './toy.js'
 export { runNode } from './node-check.js'
 export { LocalProjects } from './local-project.js'

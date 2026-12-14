@@ -5,6 +5,8 @@ import { execFileSync } from 'node:child_process'
 import { restore, snapshot } from '../archive.js'
 import {
   cpSync,
+  existsSync,
+  symlinkSync,
   copyFileSync,
   mkdirSync,
   readFileSync,
@@ -13,19 +15,33 @@ import {
   rmSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { workFiles, workRef, IntakeCommand, type TextSelection } from '@forgecrade/contracts'
 import { projectState, validateWork } from '@forgecrade/domain'
 import { inventory, Store } from '@forgecrade/store'
 import { setTimeout as delay } from 'node:timers/promises'
 import { histories, records } from '../archive-inventory.js'
 import { Workflows } from '../workflow.js'
-import { env, gitOptions, checkProvider, LocalProjects, ProviderStop } from '@forgecrade/runtime'
+import { WorkGit } from '../work-git.js'
+import { binding, performWork, InconclusiveQA } from '../work-provider.js'
+import { observeWorker } from '../worker-observer.js'
+import { correctedSuite, disputedInputs } from '../test-finding.js'
+import {
+  type T3PlanPort,
+  env,
+  gitOptions,
+  checkProvider,
+  LocalProjects,
+  ProviderStop,
+} from '@forgecrade/runtime'
 import { Projects } from '../projects.js'
 import { textRepository, namespacesAvailable } from './project-fixture.js'
 
-async function setup(t: TestContext, which = 2) {
-  const root = mkdtempSync(join(tmpdir(), 'forgecrade-work-'))
+async function setup(t: TestContext, which = 2, layout = false) {
+  const temp = mkdtempSync(join(tmpdir(), 'forgecrade-work-'))
+  const root = layout ? join(temp, '.forgecrade', 't3-plan') : temp
+  if (layout) mkdirSync(root, { recursive: true })
   const sample = textRepository(root, 'Letters')
   const { sha } = sample
   const store = new Store(join(root, 'state.sqlite'))
@@ -34,7 +50,7 @@ async function setup(t: TestContext, which = 2) {
   t.after(async () => {
     await service.wait()
     store.close()
-    rmSync(root, { recursive: true, force: true })
+    rmSync(temp, { recursive: true, force: true })
   })
   const { id: project } = await service.register({
     key: randomUUID(),
@@ -849,4 +865,459 @@ test('rate limit remains the reason when cancellation stops observation before a
     flow()?.attempts.map((a) => a.outcome),
     [undefined, undefined],
   )
+})
+
+const lowerSuite = `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { format } from './index.mjs';
+test('letters', () => { assert.equal(format('AbC'), 'abc'); });
+test('symbols', () => {
+ const value = ' A\\tB\\nC!  123-Ä ';
+ assert.equal(format(value), ' a\\tb\\nc!  123-Ä ');
+});
+`
+const repaired = lowerSuite.replace("123-Ä ');", "123-ä ');")
+const lowerSelection: TextSelection = {
+  operations: ['lower'],
+  files: [...workFiles],
+  input: ' AbC ',
+  expected: ' abc ',
+}
+
+test('test repair requires a provable literal disagreement and preserves every input', () => {
+  assert.deepEqual(disputedInputs(lowerSelection, lowerSuite), ['AbC', ' A\tB\nC!  123-Ä '])
+  assert.equal(correctedSuite(lowerSelection, lowerSuite, repaired), true)
+  for (const change of [
+    repaired.replace('AbC', 'ABC'),
+    repaired.split("test('symbols'")[0] ?? '',
+    lowerSuite,
+    repaired.replace('abc', 'ABC'),
+  ])
+    assert.equal(correctedSuite(lowerSelection, lowerSuite, change), false)
+  for (const suite of [
+    repaired,
+    lowerSuite + '// uncertain',
+    lowerSuite.replace('assert.equal', 'assert.deepEqual'),
+    lowerSuite.replace('format(value)', 'format(value.trim())'),
+  ])
+    assert.equal(disputedInputs(lowerSelection, suite), undefined)
+})
+
+test('real runner distinguishes a test fault, uncertain test, module failure and unavailable stage', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { root, ready, sha, sample } = await setup(t, 1)
+  const proposal = structuredClone(ready.proposal)
+  assert.ok(proposal?.binding)
+  proposal.binding.selection = lowerSelection
+  const run = { ...ready, proposal, selection: lowerSelection }
+  const before = sample.snapshot()
+  const qa = async (module: string, suite: string) => {
+    const a = { id: randomUUID(), input: sha, task: 'qa' as const, number: 1, parents: [sha] }
+    const git = new WorkGit(join(root, 'workflows', run.id), sample.repo, run)
+    t.mock.method(git, 'checkout', async () => root)
+    t.mock.method(git, 'inspect', async () => [module, suite])
+    return performWork({
+      run,
+      git,
+      a,
+      signal: new AbortController().signal,
+      guard() {},
+      onStop() {},
+    })
+  }
+  const good = 'export const format=s=>s.toLowerCase()'
+  assert.equal((await qa(good, lowerSuite)).verdict, 'test_fault')
+  assert.equal((await qa(good, repaired)).verdict, 'passed')
+  assert.equal((await qa('export const format=s=>s', lowerSuite)).verdict, 'logic')
+  for (const suite of [
+    lowerSuite + '// arbitrary helper',
+    'import test from "node:test"; test("empty",()=>{ throw Error() })',
+  ])
+    await assert.rejects(
+      qa(good, suite),
+      (e) => e instanceof InconclusiveQA && e.stage === 'qa_generated',
+    )
+  // The module passes the usual cases but violates one of the disputed inputs.
+  await assert.rejects(
+    qa('export const format=s=>s.includes("Ä")?"":s.toLowerCase()', lowerSuite),
+    (e) => e instanceof InconclusiveQA && e.stage === 'qa_generated',
+  )
+  await assert.rejects(
+    qa('export const format =', lowerSuite),
+    (e) => e instanceof InconclusiveQA && e.stage === 'qa_acceptance',
+  )
+  assert.deepEqual(sample.snapshot(), before)
+})
+
+test('module and test fixes share two rounds across replay, including mixed findings', async (t) => {
+  const { store, git, project, launch, run, flow, sha } = await setup(t, 1)
+  const journal = store.projects
+  journal.command(git.scope, launch, () => {})
+  function add(
+    task: 'qa' | 'upper' | 'examples',
+    number: number,
+    parents: string[],
+    input: string,
+    commit: string,
+    finding: 'test_fault' | 'logic' = 'logic',
+  ) {
+    const id = randomUUID()
+    journal.step(git.scope, project, run, () => ({
+      kind: 'reserve',
+      attempt: { task, id, number, parents, input },
+    }))
+    journal.step(git.scope, project, run, () => ({
+      kind: 'finish',
+      outcome:
+        task === 'qa'
+          ? {
+              id,
+              commit,
+              verdict: finding,
+              durationMs: 200,
+              exit: 1,
+              checks:
+                finding === 'test_fault'
+                  ? { independent: 0, generated: 1, disputed: 0 }
+                  : { independent: 1, generated: null },
+            }
+          : { id, commit, verdict: 'written' },
+    }))
+  }
+  const m = '1'.repeat(40),
+    t1 = '2'.repeat(40),
+    q = '3'.repeat(40),
+    t2 = '4'.repeat(40),
+    m2 = '5'.repeat(40)
+  add('upper', 1, [sha], sha, m)
+  add('examples', 1, [sha], sha, t1)
+  add('qa', 1, [m, t1], q, q, 'test_fault')
+  assert.throws(() => add('upper', 2, [q], q, m2))
+  assert.throws(() => add('examples', 2, [sha], sha, t2))
+  add('examples', 2, [q], q, t2)
+  add('qa', 2, [t2], t2, t2)
+  add('upper', 2, [t2], t2, m2)
+  add('qa', 3, [m2], m2, m2, 'test_fault')
+  assert.equal(flow()?.reason, 'exhausted')
+  assert.equal(flow()?.gate, undefined)
+  assert.throws(() => add('examples', 3, [m2], m2, '6'.repeat(40)))
+  const backup = store.backup()
+  try {
+    backup.restore()
+  } finally {
+    backup.dispose()
+  }
+})
+
+async function heldWorker(t: TestContext) {
+  const setupRun = await setup(t, 1, true)
+  const { root, store, git, sample, launch, project, run, sha, flow } = setupRun
+  const original = sample.snapshot()
+  const journal = store.projects
+  journal.command(git.scope, { ...launch, mode: 't3' }, () => {})
+  const a = { task: 'examples' as const, id: randomUUID(), input: sha, parents: [sha], number: 1 }
+  journal.step(git.scope, project, run, () => ({ kind: 'reserve', attempt: a }))
+  const request = journal.read(git.scope, project).state.runs[0]
+  assert.ok(request)
+  const area = join(root, 'workflows', run)
+  const work = new WorkGit(area, sample.repo, request)
+  await work.init()
+  const trees = join(area, a.id, 't3-runtime/worktrees/repo')
+  mkdirSync(trees, { recursive: true })
+  const path = join(trees, 'toy')
+  const branch = 'factory/' + a.id + '/examples'
+  const privateGit = (...args: string[]) =>
+    execFileSync('/usr/bin/git', [...gitOptions, ...args], {
+      env,
+      cwd: work.repo,
+      encoding: 'utf8',
+    }).trim()
+  privateGit('worktree', 'add', '-q', '-b', branch, path, sha)
+  const intent = binding(a)
+  const file = join(area, 't3-receipts', intent.key)
+  mkdirSync(join(area, 't3-receipts'))
+  writeFileSync(file + '.preflight', JSON.stringify({ ...intent, branch }))
+  writeFileSync(file + '.intent', JSON.stringify(intent))
+  const startedAt = Date.now()
+  const interval = { startedAt, completedAt: startedAt }
+  const marker = join(area, a.id, 'intervals')
+  mkdirSync(marker)
+  writeFileSync(join(marker, 'toy.started'), String(startedAt))
+  writeFileSync(join(marker, 'toy.json'), JSON.stringify(interval))
+  const row = {
+    title: 'forgecrade ' + intent.key + ' ' + sha,
+    projectId: 'toy',
+    threadId: 'thread',
+    latestRunId: 'one',
+  }
+  const thread = {
+    ...row,
+    branch,
+    worktreePath: path,
+    status: 'completed',
+    model: intent.model,
+    providerInstanceId: 'codex',
+    runCount: 1,
+    pendingRequestCount: 0,
+  }
+  const detail = {
+    thread,
+    error: null,
+    messages: [{ role: 'assistant', runId: 'one', text: 'DONE' }],
+  }
+  const rows = [row]
+  const calls: string[] = []
+  const port: T3PlanPort = {
+    worktrees: trees,
+    interval: () => interval,
+    async cli(args, _, authorize) {
+      assert.equal(authorize, undefined)
+      calls.push(args[1] ?? '')
+      if (args[1] === 'list') return JSON.stringify(rows)
+      assert.deepEqual(args, ['thread', 'show', 'thread', '--messages', '8', '--json'])
+      return JSON.stringify(detail)
+    },
+  }
+  const ids = [project, run, a.id]
+  const read = () => observeWorker(root, git, ids, () => port)
+  const record = async () => {
+    writeFileSync(
+      join(path, 'index.test.mjs'),
+      "import test from 'node:test'\ntest('toy',()=>{})\n",
+    )
+    return work.record(path, a)
+  }
+  const hold = () =>
+    journal.step(git.scope, project, run, () => ({ kind: 'hold', reason: 'ambiguous' }))
+  const invariant = () => {
+    assert.deepEqual(sample.snapshot(), original)
+    assert.equal(flow()?.status, 'paused')
+    assert.equal(flow()?.attempts.length, 1)
+    assert.equal(flow()?.attempts[0]?.outcome, undefined)
+    assert.equal(flow()?.gate, undefined)
+    assert.equal(existsSync(file + '.receipt'), false)
+    assert.ok(calls.every((c) => c === 'list' || c === 'show'))
+  }
+  return {
+    ...setupRun,
+    rows,
+    detail,
+    path,
+    port,
+    ids,
+    calls,
+    record,
+    hold,
+    read,
+    invariant,
+    privateGit,
+    file,
+    area,
+    a,
+  }
+}
+
+test('suspended writer observation accepts only matching late evidence, without advancing or dispatching', async (t) => {
+  const h = await heldWorker(t)
+  const {
+    read,
+    port,
+    flow,
+    service,
+    rows,
+    detail,
+    privateGit,
+    record,
+    invariant,
+    ids,
+    root,
+    git,
+    file,
+    path,
+  } = h
+  assert.equal((await read()).reason, 'unavailable')
+  assert.deepEqual(h.calls, [])
+  const commit = await record()
+  service.recover()
+  const snapshot = structuredClone(flow())
+  const refs = privateGit('show-ref')
+  const calls = h.calls
+  assert.equal(
+    (await observeWorker(root, git, [randomUUID(), ...ids.slice(1)], () => port)).reason,
+    'unavailable',
+  )
+  assert.deepEqual(calls, [])
+  const reports = await Promise.all([read(), read()])
+  assert.equal(reports.filter((r) => r.reason === 'evidence_verified').length, 1)
+  assert.equal(reports.filter((r) => r.reason === 'unavailable').length, 1)
+  assert.deepEqual(calls, ['list', 'show'])
+  service.recover()
+  assert.deepEqual(await read(), {
+    status: 'paused',
+    reason: 'evidence_verified',
+    attempt: h.a.id,
+    commit,
+  })
+  const row = rows.pop()
+  assert.ok(row)
+  assert.equal((await read()).reason, 'turn_unconfirmed')
+  rows.push(row, row)
+  assert.equal((await read()).reason, 'turn_unconfirmed')
+  rows.pop()
+  detail.thread.status = 'running'
+  assert.equal((await read()).reason, 'turn_pending')
+  detail.thread.status = 'completed'
+  const reply = detail.messages[0]
+  assert.ok(reply)
+  reply.text = 'No result'
+  assert.equal((await read()).reason, 'turn_unconfirmed')
+  reply.text = 'DONE'
+  detail.thread.latestRunId = 'other'
+  assert.equal((await read()).reason, 'turn_unconfirmed')
+  detail.thread.latestRunId = 'one'
+  writeFileSync(file + '.receipt', '{}')
+  assert.equal((await read()).reason, 'turn_unconfirmed')
+  rmSync(file + '.receipt')
+  writeFileSync(join(path, 'index.test.mjs'), '// newer local draft')
+  assert.equal((await read()).reason, 'work_unconfirmed')
+  assert.equal(readFileSync(join(path, 'index.test.mjs'), 'utf8'), '// newer local draft')
+  assert.equal(privateGit('show-ref'), refs)
+  assert.deepEqual(flow(), snapshot)
+  invariant()
+})
+
+test('completion without an existing attempt commit does not create one, even across a restart', async (t) => {
+  const h = await heldWorker(t)
+  h.hold()
+  const refs = h.privateGit('show-ref')
+  assert.equal((await h.read()).reason, 'no_attempt_commit')
+  h.service.recover()
+  writeFileSync(join(h.path, 'index.test.mjs'), '// unfinished draft')
+  assert.equal((await h.read()).reason, 'no_attempt_commit')
+  assert.equal(h.privateGit('show-ref'), refs)
+  rmSync(h.file + '.intent')
+  const count = h.calls.length
+  assert.equal((await h.read()).reason, 'turn_unconfirmed')
+  assert.equal(count, h.calls.length)
+  h.invariant()
+})
+
+test('observer CLI uses a private list/show peer and discards all service writes', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const h = await heldWorker(t)
+  const commit = await h.record()
+  h.hold()
+  const base = resolve(h.root, '../..')
+  const source = fileURLToPath(new URL('../../../../', import.meta.url))
+  for (const item of ['apps/local/dist', 'apps/local/package.json', 'scripts/t3-private.py'])
+    cpSync(join(source, item), join(base, item), { recursive: true })
+  symlinkSync(join(source, 'apps/local/node_modules'), join(base, 'apps/local/node_modules'), 'dir')
+  const bundle = join(base, 'bundle')
+  mkdirSync(bundle)
+  const binary = join(bundle, 't3')
+  writeFileSync(join(bundle, 'response.json'), JSON.stringify([h.rows, h.detail]))
+  writeFileSync(
+    binary,
+    `#!/usr/bin/python3
+import json, os, sys, socket, time
+from pathlib import Path
+assert not Path('/broker').exists() and not Path('/control').exists()
+assert not Path('/runtime/codex').exists() and not os.getenv('FORGECRADE_CODEX_AUTH')
+args=sys.argv[1:]
+if args==['--version']:
+ print('t3 v0.1.16')
+ sys.exit(0)
+runtime=Path(os.environ['FORGECRADE_T3_HOME'])
+assert not os.access(runtime/'worktrees/repo/toy/index.test.mjs', os.W_OK)
+assert not os.access('.git',os.W_OK)
+rows,detail=json.loads(Path('/opt/t3/response.json').read_text())
+marker=runtime/'observer.tmp'
+if args[0]=='--mode=desktop':
+ assert '--auto-bootstrap-project-from-cwd' not in args
+ marker.write_text('overlay')
+ with socket.socket() as sock:
+  sock.bind(('127.0.0.1',38241))
+  sock.listen()
+  time.sleep(20)
+elif args[:2]==['thread','list']:
+ assert marker.read_text()=='overlay'
+ assert args[2:5]==['--project',os.getcwd(),'--json']
+ print(json.dumps(rows))
+elif args[:3]==['thread','show','thread']:
+ assert args[3:6]==['--messages','8','--json']
+ print(json.dumps(detail))
+else:
+ sys.exit(2)
+`,
+    { mode: 0o700 },
+  )
+  const command = () =>
+    JSON.parse(
+      execFileSync(process.execPath, ['apps/local/dist/cli.js', 'observe-worker', ...h.ids], {
+        cwd: base,
+        env: { ...env, FORGECRADE_T3_BINARY: binary, FORGECRADE_PROJECT_ROOT: h.root },
+        encoding: 'utf8',
+        timeout: 45000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    )
+  const refs = h.privateGit('show-ref')
+  for (let n = 0; n < 2; n++) {
+    assert.deepEqual(command(), {
+      status: 'paused',
+      reason: 'evidence_verified',
+      attempt: h.a.id,
+      commit,
+    })
+    assert.equal(existsSync(join(h.area, h.a.id, 't3-runtime/observer.tmp')), false)
+  }
+  assert.equal(h.privateGit('show-ref'), refs)
+  h.invariant()
+})
+
+test('a base change after a verified test finding prevents a correction reservation', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { store, git, launch, sample, flow, run } = await setup(t, 1)
+  const record = WorkGit.prototype.record
+  t.mock.method(
+    WorkGit.prototype,
+    'record',
+    function (this: WorkGit, path: string, a: Parameters<typeof record>[1]) {
+      if (a.task === 'examples') {
+        const file = join(path, 'index.test.mjs')
+        writeFileSync(file, readFileSync(file, 'utf8').replace('"  ALBA  BLU "', '"  Alba  BLU "'))
+      }
+      return record.call(this, path, a)
+    },
+  )
+  const worker = new Workflows(
+    store.projects,
+    git,
+    new AbortController().signal,
+    false,
+    undefined,
+    async (job) => {
+      const outcome = await performWork(job)
+      if (outcome.verdict === 'test_fault')
+        sample.git(
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          'commit',
+          '--allow-empty',
+          '-qm',
+          'New draft',
+        )
+      return outcome
+    },
+  )
+  store.projects.command(git.scope, launch, () => worker.guard(launch))
+  worker.start(launch)
+  await worker.wait()
+  assert.equal(flow()?.status, 'paused')
+  assert.equal(flow()?.attempts.at(-1)?.outcome?.verdict, 'test_fault')
+  assert.equal(flow()?.attempts.length, 3)
+  assert.equal(flow()?.gate, undefined)
+  assert.equal(sample.git('for-each-ref', workRef(run)), '')
 })

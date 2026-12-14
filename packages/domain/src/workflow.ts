@@ -217,16 +217,20 @@ export function readyTasks(run: IntakeRun) {
   const { attempts, plan } = flow
   const latest = (id: WorkTask) => [...attempts].reverse().find((a) => a.task === id)
   const qa = latest('qa')
-  const finding = qa?.outcome?.verdict === 'logic'
-  if (finding) {
-    const last = plan.nodes.find((n) => n.id === 'qa')?.needs[0]
-    check(last)
-    const fix = latest(last)
-    check(fix)
-    if (fix.number === qa.number)
-      return qa.number < 3 ? [{ task: last, number: qa.number + 1, parents: [qa.input] }] : []
-    if (!fix.outcome) return []
-    return [{ task: 'qa' as const, number: qa.number + 1, parents: [fix.outcome.commit] }]
+  const finding = qa?.outcome?.verdict
+  if (qa && (finding === 'logic' || finding === 'test_fault')) {
+    // QA rounds count the shared allowance. Each writer keeps its own sequence.
+    if (qa.number >= 3) return []
+    const target =
+      finding === 'test_fault' ? 'examples' : plan.nodes.find((n) => n.id === 'qa')?.needs[0]
+    check(target)
+    const writer = latest(target)
+    check(writer)
+    if (attempts.at(-1) === qa)
+      return [{ task: target, number: writer.number + 1, parents: [qa.input] }]
+    if (!writer.outcome) return []
+    check(attempts.at(-1) === writer)
+    return [{ task: 'qa' as const, number: qa.number + 1, parents: [writer.outcome.commit] }]
   }
   return plan.nodes.flatMap((node) => {
     if (latest(node.id)) return []
@@ -300,6 +304,14 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
         ),
       )
     }
+    if (result.checks) {
+      check(qa)
+      const { independent, generated } = result.checks
+      check(
+        result.verdict ===
+          (independent === 1 ? 'logic' : generated === 1 ? 'test_fault' : 'passed'),
+      )
+    }
     if (qa || review) {
       check(result.commit === a.input)
       if (qa) {
@@ -307,7 +319,9 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
         check(
           result.verdict === 'passed'
             ? result.exit === 0
-            : result.verdict === 'logic' && result.exit === 1,
+            : (result.verdict === 'logic' ||
+                (result.verdict === 'test_fault' && !!plan.binding && !!result.checks)) &&
+                result.exit === 1,
         )
       } else check(result.verdict === 'approved' || result.verdict === 'rejected')
     } else check(result.verdict === 'written' && result.commit !== a.input)
@@ -315,7 +329,10 @@ export function advanceWork(run: IntakeRun, step: WorkStep['step'], at: number) 
     check((result.verdict === 'rejected') === !!result.reason)
     a.finishedAt = at
     a.outcome = result
-    if (result.verdict === 'rejected' || (result.verdict === 'logic' && a.number === 3)) {
+    if (
+      result.verdict === 'rejected' ||
+      ((result.verdict === 'logic' || result.verdict === 'test_fault') && a.number === 3)
+    ) {
       flow.status = 'paused'
       flow.reason = result.verdict === 'rejected' ? 'rejected' : 'exhausted'
     }

@@ -27,7 +27,7 @@ import {
 } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 import { WorkGit, checkSource, inspectSource } from './work-git.js'
-import { performWork, verifyReceipts } from './work-provider.js'
+import { performWork, verifyReceipts, InconclusiveQA } from './work-provider.js'
 
 type Step = WorkStep['step']
 export class Workflows {
@@ -205,14 +205,22 @@ export class Workflows {
           }
           return
         }
-        await this.hold(project, run, reason)
+        await this.hold(
+          project,
+          run,
+          reason ?? (error instanceof InconclusiveQA ? error.stage : undefined),
+        )
       })
       .finally(() => {
         if (this.active?.run === run) this.active = undefined
       })
     this.active = { run, controller, work }
   }
-  private async hold(project: string, run: string, reason: ReturnType<typeof stopReason>) {
+  private async hold(
+    project: string,
+    run: string,
+    reason: ReturnType<typeof stopReason> | InconclusiveQA['stage'],
+  ) {
     for (let n = 0; ; n++) {
       try {
         const request = this.journal

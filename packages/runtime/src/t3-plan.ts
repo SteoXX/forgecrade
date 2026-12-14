@@ -138,6 +138,121 @@ const producers = {
   summary: '',
 }
 
+// One public snapshot. This path has no submit callback or persistence effects.
+async function readTurn(
+  root: string,
+  port: T3PlanPort,
+  binding: Intent,
+  deadline: AbortSignal,
+  submit: boolean,
+  verifyAgentWorktree: (path: string, branch: string, sha: string) => void,
+  onStop?: (error: ProviderStop) => void,
+) {
+  const title = 'forgecrade ' + binding.key + ' ' + binding.sha
+  const branch = agentBranch(binding.key, binding.dispatchVersion)
+  const { rows, owners } = threadList.parse(
+    JSON.parse(
+      await port.cli(['thread', 'list', '--project', join(root, 'repo'), '--json'], deadline),
+    ),
+  )
+  const matches = rows.filter((item) => item.title === title)
+  if (!submit && !matches.length) throw new Error('Unconfirmed T3 dispatch')
+  ensure(matches.length <= 1)
+  const found = matches[0]
+  if (found) {
+    const { thread, messages, error } = detail.parse(
+      JSON.parse(
+        await port.cli(['thread', 'show', found.threadId, '--messages', '8', '--json'], deadline),
+      ),
+    )
+    ensure(
+      thread.title === title &&
+        thread.threadId === found.threadId &&
+        thread.projectId === found.projectId &&
+        thread.providerInstanceId === 'codex' &&
+        thread.model === binding.model &&
+        thread.runCount <= 1 &&
+        thread.pendingRequestCount === 0,
+    )
+    // List and detail may straddle the start of a turn. A newly visible run
+    // must not already belong to a different thread in this same snapshot.
+    if (thread.latestRunId !== null) {
+      const owner = owners.get(thread.latestRunId)
+      ensure(
+        (owner === undefined || owner === found.threadId) &&
+          (found.latestRunId === null || found.latestRunId === thread.latestRunId),
+      )
+    }
+    checkProvider(error, onStop)
+    if (thread.status === 'completed') {
+      ensure(thread.runCount === 1 && thread.branch === branch)
+      const runId = PlanTurn.shape.runId.parse(thread.latestRunId)
+      const worktreePath = z.string().parse(thread.worktreePath)
+      const worktree = PlanTurn.shape.worktree.parse(basename(worktreePath))
+      ensure(worktreePath === join(port.worktrees, worktree))
+      verifyAgentWorktree(worktreePath, branch, binding.sha)
+      const output = messages
+        .slice()
+        .reverse()
+        .find((m) => m.role === 'assistant' && m.runId === runId)
+        ?.text.trim()
+      const { startedAt, completedAt } = port.interval(worktree)
+      ensure(startedAt <= completedAt)
+      const result = receipt.parse({
+        output,
+        turn: {
+          projectId: thread.projectId,
+          threadId: thread.threadId,
+          runId,
+          worktree,
+          inputSha: binding.sha,
+          startedAt,
+          completedAt,
+        },
+      })
+      // Never persist arbitrary reviewer prose as a Minutes receipt.
+      if (binding.key.endsWith('-inspect') || binding.key.endsWith('-audit'))
+        parseMinutesVerdict(result.output, binding.sha)
+      if (binding.key.endsWith('-suggest')) parseSuggestion(result.output)
+      if (binding.key.endsWith('-module') || binding.key.endsWith('-examples'))
+        ensure(result.output === 'DONE')
+      return result
+    }
+    ensure(['running', 'queued', 'idle', 'starting'].includes(thread.status))
+  }
+
+  return undefined
+}
+
+export async function observeWorkerTurn(
+  root: string,
+  port: T3PlanPort,
+  binding: Intent,
+  signal: AbortSignal,
+) {
+  intent.parse(binding)
+  ensure(binding.dispatchVersion === 2 && /-(module|examples)$/.test(binding.key))
+  const path = join(directory(join(root, 't3-receipts')), binding.key)
+  const verify = () => {
+    ensure(
+      same(preflight.parse(JSON.parse(receiptBytes(path + '.preflight'))), {
+        ...binding,
+        branch: agentBranch(binding.key, 2),
+      }),
+    )
+    ensure(same(intent.parse(JSON.parse(receiptBytes(path + '.intent'))), binding))
+  }
+  verify()
+  const observed = await readTurn(root, port, binding, signal, false, (worktree) => {
+    directory(worktree)
+  })
+  signal.throwIfAborted()
+  verify()
+  if (observed && existsSync(path + '.receipt'))
+    ensure(same(receipt.parse(JSON.parse(receiptBytes(path + '.receipt'))), observed))
+  return observed
+}
+
 export class T3Turns {
   readonly #receipts: string
   #availability: Promise<Set<string>> | undefined
@@ -267,92 +382,28 @@ export class T3Turns {
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(submit ? 150_000 : 15_000)])
     while (!deadline.aborted) {
-      const { rows, owners } = threadList.parse(
-        JSON.parse(
-          await this.port.cli(
-            ['thread', 'list', '--project', join(this.root, 'repo'), '--json'],
-            deadline,
-          ),
-        ),
+      const result = await readTurn(
+        this.root,
+        this.port,
+        binding,
+        deadline,
+        submit,
+        this.verifyAgentWorktree,
+        onStop,
       )
-      const matches = rows.filter((item) => item.title === title)
-      if (!submit && !matches.length) throw new Error('Unconfirmed T3 dispatch')
-      ensure(matches.length <= 1)
-      const found = matches[0]
-      if (found) {
-        const { thread, messages, error } = detail.parse(
-          JSON.parse(
-            await this.port.cli(
-              ['thread', 'show', found.threadId, '--messages', '8', '--json'],
-              deadline,
-            ),
-          ),
+      if (result) {
+        withFixtureLock(
+          this.root,
+          () => {
+            if (!existsSync(file)) durable(file, result, true)
+            else if (incomplete !== undefined && receiptBytes(file) === incomplete) {
+              ensure(JSON.stringify(result).startsWith(incomplete))
+              durable(file, result, true)
+            } else ensure(same(this.stored(binding), result))
+          },
+          deadline,
         )
-        ensure(
-          thread.title === title &&
-            thread.threadId === found.threadId &&
-            thread.projectId === found.projectId &&
-            thread.providerInstanceId === 'codex' &&
-            thread.model === binding.model &&
-            thread.runCount <= 1 &&
-            thread.pendingRequestCount === 0,
-        )
-        // List and detail may straddle the start of a turn. A newly visible run
-        // must not already belong to a different thread in this same snapshot.
-        if (thread.latestRunId !== null) {
-          const owner = owners.get(thread.latestRunId)
-          ensure(
-            (owner === undefined || owner === found.threadId) &&
-              (found.latestRunId === null || found.latestRunId === thread.latestRunId),
-          )
-        }
-        checkProvider(error, onStop)
-        if (thread.status === 'completed') {
-          ensure(thread.runCount === 1 && thread.branch === branch)
-          const runId = PlanTurn.shape.runId.parse(thread.latestRunId)
-          const worktreePath = z.string().parse(thread.worktreePath)
-          const worktree = PlanTurn.shape.worktree.parse(basename(worktreePath))
-          ensure(worktreePath === join(this.port.worktrees, worktree))
-          this.verifyAgentWorktree(worktreePath, branch, binding.sha)
-          const output = messages
-            .slice()
-            .reverse()
-            .find((m) => m.role === 'assistant' && m.runId === runId)
-            ?.text.trim()
-          const { startedAt, completedAt } = this.port.interval(worktree)
-          ensure(startedAt <= completedAt)
-          const result = receipt.parse({
-            output,
-            turn: {
-              projectId: thread.projectId,
-              threadId: thread.threadId,
-              runId,
-              worktree,
-              inputSha: binding.sha,
-              startedAt,
-              completedAt,
-            },
-          })
-          // Never persist arbitrary reviewer prose as a Minutes receipt.
-          if (binding.key.endsWith('-inspect') || binding.key.endsWith('-audit'))
-            parseMinutesVerdict(result.output, binding.sha)
-          if (binding.key.endsWith('-suggest')) parseSuggestion(result.output)
-          if (binding.key.endsWith('-module') || binding.key.endsWith('-examples'))
-            ensure(result.output === 'DONE')
-          withFixtureLock(
-            this.root,
-            () => {
-              if (!existsSync(file)) durable(file, result, true)
-              else if (incomplete !== undefined && receiptBytes(file) === incomplete) {
-                ensure(JSON.stringify(result).startsWith(incomplete))
-                durable(file, result, true)
-              } else ensure(same(this.stored(binding), result))
-            },
-            deadline,
-          )
-          return result
-        }
-        ensure(['running', 'queued', 'idle', 'starting'].includes(thread.status))
+        return result
       }
       await setTimeout(1000, undefined, { signal: deadline })
     }
