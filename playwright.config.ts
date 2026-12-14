@@ -1,3 +1,4 @@
+import { browserPath } from './scripts/engine.mjs'
 import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
@@ -6,7 +7,9 @@ export default defineConfig({
   workers: 2,
   use: {
     baseURL: 'http://127.0.0.1:4173',
-    channel: process.env.PW_CHANNEL ?? 'chrome',
+    ...(process.arch === 'arm64' && !process.env.PW_CHANNEL
+      ? { launchOptions: { executablePath: browserPath() } }
+      : { channel: process.env.PW_CHANNEL ?? 'chrome' }),
     locale: 'it-IT',
     serviceWorkers: 'block',
   },

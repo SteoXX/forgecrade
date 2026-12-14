@@ -86,7 +86,21 @@ async function main() {
   const temporary = command === 'preview' || command === 'preview-mobile'
   const live = command === 'serve-t3'
   const lifetime = new AbortController()
-  if (live || command === 'serve') process.umask(0o077)
+  if (live || command === 'serve' || command === 'migrate') {
+    process.umask(0o077)
+    const { inspectEngine, probeSandbox, probeLoopback, report } =
+      await import('../../../scripts/engine.mjs')
+    try {
+      inspectEngine(live)
+      if (command !== 'migrate') {
+        probeSandbox()
+        await probeLoopback()
+      }
+    } catch (error) {
+      report(error)
+      return
+    }
+  }
   const directory = temporary
     ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
     : fileURLToPath(

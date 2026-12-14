@@ -2,6 +2,8 @@
 
 Il [candidato locale 1.0.0-rc.1](docs/M11.md) include una procedura Linux da copia pulita, il controllo dei prerequisiti e tre prove dalla Dashboard. Il profilo sintetico è ripetibile offline con cache pronta. Nel confronto reale con Codex un piano su tre ha completato la consegna locale. Gli altri due sono sospesi.
 
+La [guida desktop M12](docs/M12.md) descrive il launcher Linux e i collaudi ancora necessari per Windows 11 con WSL2 e macOS su Apple Silicon con guest Linux.
+
 ## Avvio locale
 
 Su Linux usa Node.js 22.22.1, pnpm 11.25.0, Git con `merge-tree --write-tree` e `flock`. Esegui i comandi dalla radice del progetto. Al primo avvio, o dopo una modifica alle dipendenze, installa dal lockfile e verifica la migrazione SQLite.
@@ -12,7 +14,7 @@ pnpm migrate
 pnpm run local
 ```
 
-`pnpm run local` compila il progetto e avvia il servizio. Apri la [landing locale](http://127.0.0.1:4317/) e seleziona **Beta locale** per raggiungere la Dashboard **Attività locali**. Il servizio ascolta su loopback e salva il database in `.forgecrade/state.sqlite`. Per fermarlo usa Ctrl+C. Per gli avvii successivi basta `pnpm run local`. Con una build già pronta puoi avviare direttamente il servizio con `node apps/local/dist/cli.js serve`.
+`pnpm run local` compila il progetto e avvia il servizio. Apri la [landing locale](http://127.0.0.1:4317/) e seleziona **Beta locale** per raggiungere la Dashboard **Attività locali**. Il servizio ascolta su loopback e salva il database in `.forgecrade/state.sqlite`. Per fermarlo usa Ctrl+C. Per gli avvii successivi basta `pnpm run local`. Con una build già pronta puoi avviare il launcher con `pnpm desktop`.
 
 Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutti i pacchetti già in cache puoi installare con `pnpm install --offline --frozen-lockfile`. Il workspace esclude il postinstall di esbuild 0.28.2 e usa il binario di piattaforma incluso tra le dipendenze opzionali fissate dal lockfile.
 

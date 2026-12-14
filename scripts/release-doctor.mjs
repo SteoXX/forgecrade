@@ -1,12 +1,31 @@
 // Run from a fresh release tree, before installing workspace dependencies.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  inspectEngine,
+  probeSandbox,
+  probeLoopback,
+  report,
+  EngineError,
+  browserPath,
+  checkBinaries,
+} from './engine.mjs'
 
 process.umask(0o077)
-const root = mkdtempSync(join(tmpdir(), 'forgecrade-doctor-'))
+let root
+try {
+  if (process.argv.length > 3 || (process.argv[2] && process.argv[2] !== '--binaries'))
+    throw new EngineError('Uso: node scripts/release-doctor.mjs [--binaries]')
+  console.log('OK ' + inspectEngine() + ' · filesystem locale')
+  probeSandbox()
+  console.log('OK Bubblewrap + prlimit + node:test · sola lettura e rete isolata')
+  root = mkdtempSync(join(tmpdir(), 'forgecrade-doctor-'))
+} catch (error) {
+  report(error)
+  process.exit(1)
+}
 const env = {
   HOME: root,
   PATH: '/usr/bin:/bin',
@@ -36,7 +55,14 @@ async function check(name, probe) {
   process.exitCode = 1
 }
 try {
-  await check('Linux x64', () => process.platform === 'linux' && process.arch === 'x64')
+  if (process.argv[2] === '--binaries')
+    await check('T3, Codex e codex-code-mode-host · ELF nativi, sola ispezione', () =>
+      checkBinaries(
+        process.env.FORGECRADE_T3_BINARY,
+        process.env.FORGECRADE_CODEX_BINARY,
+        process.arch,
+      ),
+    )
   await check(
     'Node 22.22.1 (CLI + runner)',
     () => process.version === 'v22.22.1' && run('/usr/bin/node', ['-v']) === process.version,
@@ -82,55 +108,10 @@ try {
   })
   await check('flock', () => run('/usr/bin/flock', ['-n', 'probe.lock', '/usr/bin/true']) === '')
   await check('Python 3', () => run('/usr/bin/python3', ['--version']).startsWith('Python 3.'))
-  await check('Chrome', () =>
-    run('/usr/bin/google-chrome', ['--version']).startsWith('Google Chrome '),
+  await check(browserPath() + ' · browser Linux', () =>
+    /^(Google Chrome|Chromium) /.test(run(browserPath(), ['--version'])),
   )
-  await check(
-    '127.0.0.1:4317',
-    () =>
-      new Promise((resolve) => {
-        const probe = createServer()
-        probe.once('error', () => resolve(false))
-        probe.listen(4317, '127.0.0.1', () => probe.close(() => resolve(true)))
-      }),
-  )
-  await check('Bubblewrap + prlimit + node:test', () => {
-    writeFileSync(join(root, 'probe.mjs'), "import test from 'node:test'; test('probe', () => {})")
-    const report = run('/usr/bin/bwrap', [
-      '--die-with-parent',
-      '--unshare-all',
-      '--new-session',
-      '--clearenv',
-      '--ro-bind',
-      '/usr',
-      '/usr',
-      '--symlink',
-      'usr/bin',
-      '/bin',
-      '--symlink',
-      'usr/lib',
-      '/lib',
-      '--symlink',
-      'usr/lib64',
-      '/lib64',
-      '--dev',
-      '/dev',
-      '--proc',
-      '/proc',
-      '--ro-bind',
-      join(root, 'probe.mjs'),
-      '/probe.mjs',
-      '/usr/bin/prlimit',
-      '--cpu=4',
-      '--as=2147483648',
-      '--nproc=1024',
-      '--',
-      '/usr/bin/node',
-      '--test',
-      '/probe.mjs',
-    ])
-    return /^# pass 1$/m.test(report)
-  })
+  await check('127.0.0.1:4317', probeLoopback)
 } finally {
   rmSync(root, { recursive: true, force: true })
 }
