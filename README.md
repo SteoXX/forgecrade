@@ -14,6 +14,8 @@ pnpm run local
 
 Gli script pnpm richiedono un'installazione aggiornata. Su una macchina con tutti i pacchetti già in cache puoi installare con `pnpm install --offline --frozen-lockfile`. Il workspace esclude il postinstall di esbuild 0.28.2 e usa il binario di piattaforma incluso tra le dipendenze opzionali fissate dal lockfile.
 
+Per seguire una richiesta, verificare i tentativi e decidere sul candidato, apri la [guida alla Dashboard](docs/M10.md).
+
 Per registrare più repository locali e avviare richieste con controlli opzionali sulla base Git, segui la [guida Progetti Git](docs/M7.md).
 
 Per eseguire un piano di sviluppo con due worker, QA, review e consegna su ref locale, segui la [guida Profilo Testo](docs/M8.md).

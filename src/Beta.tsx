@@ -8,6 +8,8 @@ import {
   CircleDashed,
   FileDiff,
   GitFork,
+  FolderGit2,
+  Boxes,
   Inbox,
   ListOrdered,
   PanelsTopLeft,
@@ -335,15 +337,61 @@ type Selection = keyof typeof titles
 export default function Beta() {
   const { data, now, state, refresh, decide, runPlanCommand, notice, minutesCommand } =
     useDashboard()
-  const [projects, showProjects] = useState(false)
+  const [requested, showProjects] = useState(location.hash === '#projects')
+  const projects = !!data?.projectsEnabled && requested
+  function navigate(next: boolean) {
+    showProjects(next)
+    history.replaceState(null, '', next ? '#projects' : location.pathname)
+  }
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
+  const controls = (
+    <div className="actions board-controls">
+      <span role="status" className={state === 'online' ? 'positive' : 'warning'}>
+        {projects && state === 'online' ? 'Servizio connesso' : connection[state]}
+      </span>
+      {(!projects || reopen) && (
+        <Button
+          variant="outline"
+          aria-label={reopen ? 'Riapri sessione' : 'Aggiorna'}
+          size={reopen ? 'default' : 'icon'}
+          disabled={state === 'sending'}
+          onClick={refresh}
+        >
+          {reopen ? 'Riapri sessione' : <RefreshCw />}
+        </Button>
+      )}
+      <Button
+        variant="outline"
+        size="icon"
+        aria-label="Vista compatta"
+        title="Vista compatta"
+        aria-pressed={compact}
+        onClick={() => setCompact((c) => !c)}
+      >
+        <Rows3 />
+      </Button>
+    </div>
+  )
   return (
-    <div className="beta" data-compact={compact}>
+    <div className="beta" data-compact={compact} data-projects={projects}>
       <header>
         <div className="beta-frame between">
           <Brand />
-          <div className="actions">
+          {data?.projectsEnabled && (
+            <nav aria-label="Dashboard locale" className="board-nav">
+              <button type="button" aria-pressed={projects} onClick={() => navigate(true)}>
+                <FolderGit2 />
+                Progetti Git
+              </button>
+              <button type="button" aria-pressed={!projects} onClick={() => navigate(false)}>
+                <Boxes />
+                Fixture
+              </button>
+            </nav>
+          )}
+          {projects && controls}
+          <div className="actions brand-tools">
             <a href="/app">
               Demo <ArrowUpRight />
             </a>
@@ -352,51 +400,32 @@ export default function Beta() {
         </div>
       </header>
       <main id="main" className="beta-frame" tabIndex={-1}>
-        <div className="between heading">
-          <div>
-            <div className="eyebrow">
-              <Activity /> Beta locale · {projects ? 'Progetti Git' : 'Fixture sintetiche'}
+        {projects ? (
+          <h1 className="sr-only">Progetti Git · Dashboard locale</h1>
+        ) : (
+          <div className="between heading">
+            <div>
+              <div className="eyebrow">
+                <Activity /> Beta locale · Fixture sintetiche
+              </div>
+              <h1>Attività locali</h1>
             </div>
-            <h1>Attività locali</h1>
+            {controls}
           </div>
-          <div className="actions">
-            {data?.projectsEnabled && (
-              <Button variant="outline" onClick={() => showProjects((v) => !v)}>
-                <GitFork />
-                {projects ? 'Torna alle fixture' : 'Progetti Git'}
-              </Button>
-            )}
-            <span role="status" className={state === 'online' ? 'positive' : 'warning'}>
-              {connection[state]}
-            </span>
-            <Button
-              variant="outline"
-              aria-label={reopen ? 'Riapri sessione' : 'Aggiorna'}
-              size={reopen ? 'default' : 'icon'}
-              disabled={state === 'sending'}
-              onClick={refresh}
-            >
-              {reopen ? 'Riapri sessione' : <RefreshCw />}
-            </Button>
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Vista compatta"
-              title="Vista compatta"
-              aria-pressed={compact}
-              onClick={() => setCompact((c) => !c)}
-            >
-              <Rows3 />
-            </Button>
-          </div>
-        </div>
+        )}
         {notice && (
           <p role="alert" className="warning mb-4">
             {notice}
           </p>
         )}
         {projects ? (
-          <Suspense fallback={<p>Caricamento progetti…</p>}>
+          <Suspense
+            fallback={
+              <p className="loading" role="status">
+                Caricamento progetti…
+              </p>
+            }
+          >
             <Projects />
           </Suspense>
         ) : (

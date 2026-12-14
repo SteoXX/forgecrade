@@ -8,10 +8,24 @@ import { expect, test } from '@playwright/test'
 import { labelRepository, namespacesAvailable } from '../apps/local/dist/tests/project-fixture.js'
 
 test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page }, info) => {
+  test.setTimeout(65000)
   test.skip(!namespacesAvailable(), 'Requires Bubblewrap')
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-projects-'))
   const port = info.project.name === 'desktop' ? 4186 : 4187
   const base = 'http://127.0.0.1:' + port
+  const errors: string[] = []
+  const submissions: string[] = []
+  page.on('pageerror', () => errors.push('page'))
+  page.on('console', (message) => {
+    if (message.type() === 'error' || message.type() === 'warning') errors.push(message.type())
+  })
+  page.on('request', (req) => {
+    if (!req.url().startsWith(base + '/')) errors.push('external')
+    if (req.method() === 'POST' && req.url().includes('/api/beta/projects/')) {
+      const action: unknown = req.postDataJSON()?.action
+      if (typeof action === 'string') submissions.push(action)
+    }
+  })
   let child: ChildProcess | undefined
   async function start() {
     const running = spawn(
@@ -61,7 +75,15 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     expect(sample.git('remote')).toBe('')
     await start()
     await open()
+    await expect(panel.getByText('Nessun repository registrato.')).toBeVisible()
+    await button('Scegli cartella Git').press('Enter')
+    await expect(panel.getByLabel('Cartella Git')).toBeFocused()
+    await panel.getByLabel('Cartella Git').fill('Nome non valido / cartella')
+    await button('Registra progetto').press('Enter')
+    await expect(panel.getByRole('alert')).toContainText('senza percorso')
+    await expect(panel.getByLabel('Cartella Git')).toBeFocused()
     await register('Letters', 'test')
+    await expect(panel.getByRole('heading', { name: 'Configurazione' })).toBeFocused()
     const compose = async (ambiguous: boolean) => {
       await panel
         .getByLabel('Richiesta originale')
@@ -116,10 +138,44 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     await expect(work).toContainText('QA · Tentativo 1 · Requisito non soddisfatto')
     await expect(work).toContainText('Minuscole · Tentativo 2 · Commit verificato')
     await expect(work).toContainText('Review · Tentativo 1 · Approvato')
-    await work.getByText('Diff del candidato').press('Enter')
+    const gateStatus = work.getByRole('heading', { name: 'Decisione richiesta' })
+    await expect(gateStatus).toBeFocused()
+    const timeline = work.getByRole('region', { name: 'Cronologia del lavoro' })
+    await expect(timeline.getByRole('listitem')).toHaveCount(7)
+    await button('Verifiche').press('Enter')
+    await expect(timeline.getByRole('listitem')).toHaveCount(3)
+    const qa = timeline.locator('summary').filter({ hasText: 'QA · Tentativo 2' })
+    await qa.press('Enter')
+    await expect(timeline.getByText(/Exit 0/)).toBeVisible()
+    await expect(qa).toBeFocused()
+    await button('Tutti (7)').press('Enter')
+    await button('Apri registro e audit').press('Enter')
+    const audit = panel.locator('#project-audit')
+    await expect(audit.locator('summary')).toBeFocused()
+    await expect(audit.getByText('Piano autorizzato', { exact: true })).toHaveCount(1)
+    await audit.locator('summary').press('Enter')
+    const diff = button('Diff del candidato')
+    await diff.press('Enter')
+    const dialog = page.getByRole('dialog', { name: 'Modifiche del candidato' })
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByRole('button', { name: 'Chiudi diff' })).toBeFocused()
     await expect(work.locator('pre')).toContainText('+++ b/label.test.mjs')
     await expect(work.locator('pre')).toContainText('+++ b/label.mjs')
-    await fits()
+    const mobile = info.project.name === 'mobile'
+    for (const width of mobile ? [320, 390] : [768, 851, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 520 })
+      await fits()
+      expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      await expect(dialog.getByRole('button', { name: 'Chiudi diff' })).toBeInViewport()
+    }
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(diff).toBeFocused()
+    await expect(diff).toBeInViewport()
+    for (const width of mobile ? [320, 390] : [768, 851, 1024, 1100, 1440]) {
+      await page.setViewportSize({ width, height: mobile ? 844 : 900 })
+      await fits()
+    }
     const candidate = await work
       .getByText(/SHA esaminato/)
       .locator('code')
@@ -134,17 +190,36 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
       .analyze()
     expect(result.violations.map((v) => v.id)).toEqual([])
+    await page.getByRole('button', { name: 'Usa tema chiaro' }).press('Enter')
+    const light = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .analyze()
+    expect(light.violations.map((v) => [v.id, v.nodes.map((n) => n.target)])).toEqual([])
     await stop()
     await start()
-    await open()
+    await page.reload()
+    await expect(panel).toBeVisible()
     await expect(work).toContainText(candidate)
+    await expect(timeline.getByRole('listitem')).toHaveCount(7)
     await button('Integra nella ref locale').press('Enter')
     await expect(work).toContainText('Integrato nella ref locale', { timeout: 10000 })
+    await expect(work.getByRole('heading', { name: 'Integrato nella ref locale' })).toBeFocused()
+    await expect(diff).toHaveCount(0)
+    await expect(button('Integra nella ref locale')).toHaveCount(0)
+    await button('Apri registro e audit').press('Enter')
+    await expect(audit.getByText('Decisione registrata', { exact: true })).toHaveCount(1)
+    await expect(audit.getByText('Piano autorizzato', { exact: true })).toHaveCount(1)
+    expect(submissions.filter((action) => action === 'launch' || action === 'decide')).toEqual([
+      'launch',
+      'decide',
+    ])
     expect(sample.git('rev-parse', ref)).toBe(candidate)
     expect(sample.git('rev-parse', 'HEAD')).toBe(sample.sha)
     expect(sample.snapshot().slice(1)).toEqual(before.slice(1))
     await fits()
     await button('Nuova richiesta').press('Enter')
+    await expect(panel.getByLabel('Richiesta originale')).toBeFocused()
+    await expect(panel.getByLabel('Richiesta originale')).toBeInViewport()
     await compose(false)
     await expect(button('Avvia piano locale')).toBeEnabled()
     await profile.selectOption('build')
@@ -160,10 +235,12 @@ test('Profilo Testo · piano, correzione, gate, riavvio e ref', async ({ page },
     await button('Sospendi senza reinvio').press('Enter')
     await launcher.close()
     await expect(work).toContainText('Piano sospeso')
+    await expect(work.getByRole('heading', { name: 'Piano sospeso' })).toBeFocused()
     await button('Rileggi progetti').press('Enter')
     await expect(work).toContainText('Pausa richiesta')
     await expect(button('Avvia piano locale')).toHaveCount(0)
     expect(sample.git('for-each-ref', '--format=%(refname)', 'refs/forgecrade')).toBe(ref)
+    expect(errors).toEqual([])
   } finally {
     await stop()
     rmSync(root, { recursive: true, force: true })

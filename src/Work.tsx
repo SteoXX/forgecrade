@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { memo, useEffect, useState, useCallback, useRef } from 'react'
 import {
   workRef,
   TextSelection,
@@ -8,6 +8,24 @@ import {
   type IntakeRun,
   type WorkTask,
 } from '@forgecrade/contracts'
+import {
+  Activity,
+  Check,
+  ChevronDown,
+  CircleAlert,
+  CircleCheck,
+  CircleDashed,
+  Clock3,
+  FileDiff,
+  GitPullRequest,
+  History,
+  ListChecks,
+  ListTree,
+  ScrollText,
+  ShieldCheck,
+  TestTubeDiagonal,
+  X,
+} from 'lucide-react'
 import { Button } from './components/ui/button'
 
 const tasks: Record<WorkTask, string> = {
@@ -19,7 +37,7 @@ const tasks: Record<WorkTask, string> = {
   qa: 'QA',
   review: 'Review',
 }
-const states = {
+export const workStates = {
   running: 'Piano in esecuzione',
   paused: 'Piano sospeso',
   gate: 'Decisione richiesta',
@@ -56,7 +74,10 @@ function Composer({ run, scope, send, disabled }: Omit<WorkProps, 'live'>) {
   const letters = prior?.operations.find((o) => o === 'upper' || o === 'lower')
   return (
     <section className="work" aria-label="Composizione del piano">
-      <h3>Profilo Testo</h3>
+      <h3>
+        <ListTree />
+        Composizione manuale
+      </h3>
       <p>
         Specifica il comportamento della richiesta e dei criteri qui sopra. Il planner locale legge
         queste scelte e verifica i file nel commit di base. Usa solo repository di prova senza
@@ -126,7 +147,9 @@ function Composer({ run, scope, send, disabled }: Omit<WorkProps, 'live'>) {
         </small>
         {invalid && <p role="alert">Controlla i caratteri dell’esempio.</p>}
         {run.pending && <p role="status">{run.pending} Nessun worker avviato.</p>}
-        <Button disabled={disabled}>Proponi piano</Button>
+        <Button variant="accent" disabled={disabled}>
+          Proponi piano
+        </Button>
       </form>
     </section>
   )
@@ -144,7 +167,10 @@ function Suggest({ run, scope, send, disabled, live }: WorkProps) {
     })
   return (
     <section className="work" aria-label="Suggerimento dal testo">
-      <h3>Proposta dal testo</h3>
+      <h3>
+        <ListChecks />
+        Proposta dal testo
+      </h3>
       <p>
         Il planner legge la richiesta in italiano e propone operazioni sugli spazi e sulle lettere.
         Il criterio deve contenere un esempio come{' '}
@@ -189,6 +215,208 @@ type WorkProps = {
   disabled: boolean
   live: boolean
 }
+type Flow = NonNullable<IntakeRun['workflow']>
+
+const CandidateDiff = memo(function CandidateDiff({ sha, diff }: { sha: string; diff: string }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [visible, setVisible] = useState(false)
+  return (
+    <>
+      <Button
+        variant="outline"
+        aria-haspopup="dialog"
+        onClick={() => {
+          setVisible(true)
+          dialog.current?.showModal()
+        }}
+      >
+        <FileDiff />
+        Diff del candidato
+      </Button>
+      <dialog
+        ref={dialog}
+        className="candidate-diff"
+        aria-labelledby="diff-title"
+        onClose={() => setVisible(false)}
+      >
+        <div className="between">
+          <h2 id="diff-title">Modifiche del candidato</h2>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="Chiudi diff"
+            onClick={() => dialog.current?.close()}
+          >
+            <X />
+          </Button>
+        </div>
+        <code>{sha}</code>
+        {visible && (
+          <pre>
+            {diff.split('\n').map((line, i, lines) => (
+              <span
+                key={String(i) + line}
+                className={
+                  line.startsWith('+')
+                    ? 'positive'
+                    : line.startsWith('-')
+                      ? 'removed'
+                      : line.startsWith('@@')
+                        ? 'hunk'
+                        : undefined
+                }
+              >
+                {line}
+                {i < lines.length - 1 ? '\n' : ''}
+              </span>
+            ))}
+          </pre>
+        )}
+      </dialog>
+    </>
+  )
+})
+
+function Timeline({ flow }: { flow: Flow }) {
+  const [checks, setChecks] = useState(false)
+  const attempts = checks
+    ? flow.attempts.filter((a) => a.task === 'review' || a.task === 'qa')
+    : flow.attempts
+  return (
+    <section className="timeline" aria-label="Cronologia del lavoro">
+      <div className="between timeline-title">
+        <h4>
+          <History />
+          Cronologia
+        </h4>
+        <div className="timeline-switch">
+          <button type="button" aria-pressed={!checks} onClick={() => setChecks(false)}>
+            Tutti ({flow.attempts.length})
+          </button>
+          <button type="button" aria-pressed={checks} onClick={() => setChecks(true)}>
+            Verifiche
+          </button>
+        </div>
+      </div>
+      {!attempts.length && (
+        <p className="muted">
+          {checks ? 'Nessuna verifica registrata.' : 'In attesa del primo tentativo.'}
+        </p>
+      )}
+      <ol>
+        {attempts.map((a) => {
+          const out = a.outcome
+          const failure = out?.verdict === 'logic' || out?.verdict === 'rejected'
+          const Icon = !out ? CircleDashed : failure ? CircleAlert : Check
+          return (
+            <li key={a.id}>
+              <details>
+                <summary>
+                  <span
+                    className={'attempt-mark ' + (!out ? 'pending' : failure ? 'failed' : 'done')}
+                  >
+                    <Icon />
+                  </span>
+                  <span className="attempt-description">
+                    <b>{tasks[a.task]}</b> · Tentativo {a.number} ·{' '}
+                    <span className={!out ? 'muted' : failure ? 'warning' : 'positive'}>
+                      {out
+                        ? verdicts[out.verdict]
+                        : flow.status === 'running'
+                          ? 'In corso'
+                          : 'Esito non confermato'}
+                    </span>
+                  </span>
+                  <time className="mono" dateTime={new Date(a.startedAt).toISOString()}>
+                    {new Date(a.startedAt).toLocaleTimeString('it-IT')}
+                  </time>
+                  <ChevronDown />
+                </summary>
+                <div className="attempt-info">
+                  <p>
+                    Tentativo · <code>{a.id}</code>
+                  </p>
+                  <p>
+                    Ingresso · <code>{a.input}</code>
+                  </p>
+                  {a.parents.length > 1 &&
+                    a.parents.map((id) => (
+                      <p key={id}>
+                        Genitore · <code>{id}</code>
+                      </p>
+                    ))}
+                  {out && (
+                    <p>
+                      Commit · <code>{out.commit}</code>
+                      {out.exit !== undefined &&
+                        ' · Exit ' + out.exit + ' · ' + out.durationMs + ' ms'}
+                      {out.reason && ' · ' + out.reason}
+                    </p>
+                  )}
+                  {a.finishedAt !== undefined && (
+                    <p>Concluso · {new Date(a.finishedAt).toLocaleString('it-IT')}</p>
+                  )}
+                </div>
+              </details>
+            </li>
+          )
+        })}
+      </ol>
+      <button
+        className="audit-jump"
+        type="button"
+        onClick={() => {
+          const audit = document.getElementById('project-audit')
+          if (audit instanceof HTMLDetailsElement) {
+            audit.open = true
+            audit.querySelector('summary')?.focus()
+            audit.scrollIntoView({ block: 'start' })
+          }
+        }}
+      >
+        <ScrollText />
+        Apri registro e audit
+      </button>
+    </section>
+  )
+}
+
+function Evidence({ flow }: { flow: Flow }) {
+  const latest = new Map(flow.attempts.map((a) => [a.task, a]))
+  const qa = latest.get('qa')
+  const review = latest.get('review')
+  return (
+    <div className="work-evidence">
+      {[
+        { label: 'QA', attempt: qa, Icon: TestTubeDiagonal },
+        { label: 'Review', attempt: review, Icon: ShieldCheck },
+      ].map(({ label, attempt, Icon }) => {
+        const out = attempt?.outcome
+        const ok = out?.verdict === 'approved' || out?.verdict === 'passed'
+        return (
+          <div key={label} className="between">
+            <span>
+              <Icon />
+              {label}
+              {out?.durationMs !== undefined && <small> · {out.durationMs} ms</small>}
+            </span>
+            <span className={!out ? 'muted' : ok ? 'positive' : 'warning'}>
+              {out
+                ? verdicts[out.verdict]
+                : !attempt
+                  ? 'Non avviata'
+                  : flow.status === 'running'
+                    ? 'In corso'
+                    : 'Da verificare'}
+              {ok && <CircleCheck />}
+            </span>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 export function Work({ run, scope, send, disabled, live }: WorkProps) {
   const flow = run.workflow,
     plan = run.proposal,
@@ -200,6 +428,8 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
     if (!element) return
     return () => {
       if (!element.contains(document.activeElement)) return
+      // An open modal makes the result heading inert until the dialog closes.
+      element.querySelector<HTMLDialogElement>('dialog[open]')?.close()
       status.current?.focus({ preventScroll: true })
       status.current?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
     }
@@ -251,32 +481,18 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
     (run.status === 'ready' || (run.status === 'needs_input' && run.selection))
   )
     return (
-      <>
+      <div className="planning-paths">
         {!run.selection && (
           <Suggest run={run} scope={scope} send={send} disabled={disabled} live={live} />
         )}
         <Composer run={run} scope={scope} send={send} disabled={disabled} />
-      </>
+      </div>
     )
   if (!plan || (!flow && run.status !== 'ready')) return null
   const expired = gate && now >= gate.expiresAt
-  return (
-    <section className="work" aria-label="Piano di sviluppo">
-      <h3 aria-live="polite" tabIndex={-1} ref={status}>
-        {flow
-          ? flow.status === 'gate' && expired
-            ? 'Approvazione scaduta'
-            : states[flow.status]
-          : 'Piano proposto'}
-      </h3>
-      <p>
-        {flow
-          ? flow.mode === 'local'
-            ? 'Peer deterministico'
-            : 'T3 · Codex · gpt-6-luna'
-          : 'Profilo Testo'}{' '}
-        · {plan.parallel} worker max · {plan.seconds} s per controllo
-      </p>
+  const awaiting = flow?.status === 'gate' && !expired
+  const planDetails = (
+    <div className="plan-details">
       {confirmation && (
         <>
           <p>
@@ -304,7 +520,7 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
           spazio.
         </p>
       )}
-      <ol>
+      <ol className="plan-nodes">
         {plan.nodes.map((node) => (
           <li key={node.id}>
             <strong>{tasks[node.id]}</strong>
@@ -317,8 +533,137 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
           </li>
         ))}
       </ol>
-      {!flow && (
+    </div>
+  )
+  const StateIcon =
+    flow?.status === 'delivered'
+      ? CircleCheck
+      : flow?.status === 'running'
+        ? Activity
+        : awaiting
+          ? GitPullRequest
+          : flow?.status === 'approved'
+            ? Clock3
+            : CircleAlert
+  return (
+    <section className={flow ? 'execution' : 'work'} aria-label="Piano di sviluppo">
+      {flow ? (
+        <div className="execution-grid">
+          <section
+            className="work-result"
+            data-state={expired && flow.status === 'gate' ? 'paused' : flow.status}
+            aria-label="Esito del piano"
+          >
+            <h3 aria-live="polite" tabIndex={-1} ref={status} id="work-state">
+              <StateIcon />
+              {flow.status === 'gate' && expired ? 'Approvazione scaduta' : workStates[flow.status]}
+            </h3>
+            <p className="muted work-runtime">
+              {flow.mode === 'local' ? 'Peer deterministico' : 'T3 · Codex · gpt-6-luna'} ·{' '}
+              {plan.parallel} worker max · {plan.seconds} s per controllo
+            </p>
+            {flow.pendingDelivery && (
+              <p role="status">
+                Consegna incerta. Rileggi il progetto per verificare la ref e il registro senza
+                ripetere l’integrazione.
+              </p>
+            )}
+            {flow.reason && (
+              <p className="warning">
+                {causes[flow.reason]} Nessun nuovo invio per questa richiesta.
+              </p>
+            )}
+            {flow.status === 'running' && (
+              <Button
+                variant="outline"
+                disabled={disabled}
+                onClick={() => void send({ ...scope(), action: 'pause', run: run.id })}
+              >
+                Sospendi senza reinvio
+              </Button>
+            )}
+            <Evidence flow={flow} />
+            {gate && (
+              <>
+                <p className="commit-binding">
+                  SHA esaminato · <code>{gate.candidate}</code>
+                </p>
+                <p className="commit-binding">
+                  Destinazione · <code>{workRef(run.id)}</code>
+                </p>
+                {flow.status === 'delivered' && (
+                  <p>
+                    Ref locale creata. Il branch e il checkout sono rimasti invariati. Per
+                    verificare i commit, apri i tentativi nella cronologia.
+                  </p>
+                )}
+                {flow.status === 'rejected' && (
+                  <p>Decisione registrata. Nessuna integrazione effettuata.</p>
+                )}
+                {flow.status === 'gate' && expired && (
+                  <p className="warning">
+                    Decisione disabilitata. Rileggi il progetto per verificare lo stato.
+                  </p>
+                )}
+                {awaiting && !flow.diff && (
+                  <p className="warning">
+                    Diff non disponibile. Rileggi il progetto prima di decidere.
+                  </p>
+                )}
+                {awaiting && flow.diff && (
+                  <div className="gate-actions" ref={gateFocus}>
+                    <CandidateDiff key={gate.candidate} sha={gate.candidate} diff={flow.diff} />
+                    <p>
+                      <Clock3 />
+                      Scade alle {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}. Il branch e
+                      il checkout resteranno invariati.
+                    </p>
+                    {(['approve', 'reject'] as const).map((choice) => (
+                      <Button
+                        key={choice}
+                        variant={choice === 'approve' ? 'accent' : 'ghost'}
+                        disabled={disabled}
+                        onClick={() =>
+                          void send({ ...scope(), action: 'decide', run: run.id, gate, choice })
+                        }
+                      >
+                        {choice === 'approve' ? (
+                          <>
+                            <GitPullRequest />
+                            Integra nella ref locale
+                          </>
+                        ) : (
+                          'Rifiuta integrazione'
+                        )}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+          <div className="execution-main">
+            <Timeline flow={flow} />
+            <details className="approved-plan">
+              <summary>
+                <ListTree />
+                Piano autorizzato · {plan.nodes.length} attività
+              </summary>
+              {planDetails}
+            </details>
+          </div>
+        </div>
+      ) : (
         <>
+          <h3 aria-live="polite" tabIndex={-1} id="work-state">
+            <ListChecks />
+            Piano proposto
+          </h3>
+          <p>
+            Profilo Testo · {plan.parallel} worker max · {plan.seconds} s per controllo
+          </p>
+          {planDetails}
+
           <p>
             Verifica che piano ed esempio corrispondano alla richiesta e ai criteri. Autorizza il
             piano su copie private della base, fino a due correzioni e i controlli isolati con{' '}
@@ -337,6 +682,7 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             </label>
           )}
           <Button
+            variant="accent"
             disabled={locked}
             onClick={() =>
               void send({
@@ -377,97 +723,6 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
                 Autorizza piano con Codex
               </Button>
             </details>
-          )}
-        </>
-      )}
-      {flow && (
-        <>
-          {flow.attempts.map((a) => (
-            <details key={a.id}>
-              <summary>
-                {tasks[a.task]} · Tentativo {a.number} ·{' '}
-                {a.outcome
-                  ? verdicts[a.outcome.verdict]
-                  : flow.status === 'running'
-                    ? 'In corso'
-                    : 'Esito non confermato'}
-              </summary>
-              <p>
-                Ingresso · <code>{a.input}</code>
-              </p>
-              {a.parents.length > 1 &&
-                a.parents.map((id) => (
-                  <p key={id}>
-                    Genitore · <code>{id}</code>
-                  </p>
-                ))}
-              {a.outcome && (
-                <p>
-                  Commit · <code>{a.outcome.commit}</code>
-                  {a.outcome.exit !== undefined &&
-                    ' · Exit ' + a.outcome.exit + ' · ' + a.outcome.durationMs + ' ms'}
-                  {a.outcome.reason && ' · ' + a.outcome.reason}
-                </p>
-              )}
-            </details>
-          ))}
-          {flow.pendingDelivery && (
-            <p role="status">
-              Consegna incerta. Rileggi il progetto per verificare la ref e il registro senza
-              ripetere l’integrazione.
-            </p>
-          )}
-          {flow.reason && (
-            <p className="warning">
-              {causes[flow.reason]} Nessun nuovo invio per questa richiesta.
-            </p>
-          )}
-          {flow.status === 'running' && (
-            <Button
-              variant="outline"
-              disabled={disabled}
-              onClick={() => void send({ ...scope(), action: 'pause', run: run.id })}
-            >
-              Sospendi senza reinvio
-            </Button>
-          )}
-          {gate && (
-            <>
-              <p>
-                SHA esaminato · <code>{gate.candidate}</code>
-              </p>
-              <p>
-                Destinazione · <code>{workRef(run.id)}</code>
-              </p>
-              {flow.diff && (
-                <details>
-                  <summary>Diff del candidato</summary>
-                  <pre>{flow.diff}</pre>
-                </details>
-              )}
-              {flow.status === 'gate' && !expired && flow.diff && (
-                <>
-                  <p>
-                    Scade alle {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}. Il branch e
-                    il checkout resteranno invariati.
-                  </p>
-                  <div className="actions" ref={gateFocus}>
-                    {(['approve', 'reject'] as const).map((choice) => (
-                      <Button
-                        key={choice}
-                        variant={choice === 'approve' ? 'default' : 'outline'}
-                        disabled={disabled}
-                        onClick={() =>
-                          void send({ ...scope(), action: 'decide', run: run.id, gate, choice })
-                        }
-                      >
-                        {choice === 'approve' ? 'Integra nella ref locale' : 'Rifiuta integrazione'}
-                      </Button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </>
           )}
         </>
       )}

@@ -494,3 +494,109 @@
     align-items: flex-start;
   }
 }
+
+.beta .board-nav {
+  display: flex;
+  align-self: stretch;
+  gap: 20px;
+  margin: 0 auto 0 32px;
+}
+.beta .board-nav button {
+  position: relative;
+  color: var(--muted);
+  font-weight: 550;
+  padding: 0 4px;
+  border-radius: 0;
+  min-height: 44px;
+}
+.beta .board-nav button:hover,
+.beta .board-nav button[aria-pressed='true'] {
+  color: var(--ink);
+}
+.beta .board-nav button[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: var(--primary);
+}
+.beta .board-nav button[aria-pressed='true'] svg {
+  color: var(--active);
+}
+.beta .board-controls [role='status'] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.beta .board-controls [role='status']::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 10%, transparent);
+}
+.beta[data-projects='true'] .beta-frame {
+  width: min(1440px, 95%);
+}
+.beta[data-projects='true'] .brand-tools {
+  margin-left: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--stroke);
+}
+@media (max-width: 940px) {
+  .beta header .between:has(.board-nav) {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 12px;
+    padding-top: 10px;
+  }
+  .beta .brand-tools {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .beta .board-nav {
+    margin: 0;
+    gap: 14px;
+    grid-row: 2;
+    grid-column: 1;
+  }
+  .beta header .board-controls {
+    grid-row: 2;
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+@media (max-width: 640px) {
+  .beta[data-projects='true'] .beta-frame {
+    width: calc(100% - 32px);
+  }
+  .beta header .between:has(.board-nav) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .beta header .brand-tools {
+    gap: 3px;
+  }
+  .beta header .board-controls {
+    grid-column: 1/-1;
+    grid-row: 3;
+    justify-self: stretch;
+    border-top: 1px solid var(--stroke);
+    padding: 4px 0 8px;
+  }
+  .beta header .board-controls [role='status'] {
+    margin-right: auto;
+    margin-left: 4px;
+  }
+  .beta header .board-nav {
+    grid-column: 1/-1;
+  }
+  .beta[data-projects='true'] .brand-tools {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+}
