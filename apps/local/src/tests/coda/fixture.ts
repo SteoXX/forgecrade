@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -79,10 +79,9 @@ export function digest(value: string | Buffer) {
   return createHash('sha256').update(value).digest('hex')
 }
 
-export const sandbox = [
+const sandbox = [
   '--die-with-parent',
   '--unshare-all',
-  '--new-session',
   '--clearenv',
   '--ro-bind',
   '/usr',
@@ -99,6 +98,64 @@ export const sandbox = [
   '--dev',
   '/dev',
 ]
+export const outputBytes = 65536
+type SandboxStop = 'aborted' | 'output_limit' | 'spawn_error'
+type SandboxResult = {
+  code: number | null
+  stdout: Buffer
+  stderr: Buffer
+  stopped: SandboxStop | null
+}
+
+export function runSandbox(
+  args: string[],
+  input: string,
+  signal: AbortSignal,
+): Promise<SandboxResult> {
+  const empty = { code: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }
+  if (signal.aborted) return Promise.resolve({ ...empty, stopped: 'aborted' })
+  return new Promise((resolve) => {
+    // The host process starts a new session. Keep Bubblewrap's namespace init in
+    // this group so stopping it also closes pipes inherited from an exited launcher.
+    const child = spawn('/usr/bin/bwrap', [...sandbox, ...args], { env, detached: true })
+    let stopped: SandboxStop | null = null
+    function stop(reason: SandboxStop) {
+      if (stopped) return
+      stopped = reason
+      if (child.pid === undefined) return
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        // The entire group may already have exited.
+        child.kill('SIGKILL')
+      }
+    }
+    function collect(stream: NodeJS.ReadableStream) {
+      const chunks: Buffer[] = []
+      let size = 0
+      stream.on('data', (chunk: Buffer) => {
+        if (stopped) return
+        size += chunk.length
+        if (size > outputBytes) stop('output_limit')
+        else chunks.push(chunk)
+      })
+      return chunks
+    }
+    const stdout = collect(child.stdout)
+    const stderr = collect(child.stderr)
+    const abort = addAbortListener(signal, () => stop('aborted'))
+    child.once('error', () => stop('spawn_error'))
+    child.once('close', (code) => {
+      abort[Symbol.dispose]()
+      resolve({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), stopped })
+    })
+    child.stdin.on('error', () => {
+      /* An early child exit is classified on close. */
+    })
+    child.stdin.end(input)
+  })
+}
+
 export const gitReadTimeoutMs = 5000
 export const metadataEntryLimit = 4096
 const localGitEnv = { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' }
@@ -302,50 +359,34 @@ async function inspectMetadata(metadata: string, signal: AbortSignal) {
   }
 }
 
-function readGit(objects: string, signal: AbortSignal, args: string[]): Promise<Buffer> {
+async function readGit(objects: string, signal: AbortSignal, args: string[]) {
+  const result = await runSandbox(
+    [
+      ...Object.entries(localGitEnv).flatMap(([key, value]) => ['--setenv', key, value]),
+      '--dir',
+      '/repo/.git/refs',
+      '--ro-bind-data',
+      '0',
+      '/repo/.git/HEAD',
+      '--ro-bind',
+      objects,
+      '/repo/.git/objects',
+      '--tmpfs',
+      '/repo/.git/objects/info',
+      '--chdir',
+      '/repo',
+      '/usr/bin/git',
+      '--git-dir=/repo/.git',
+      '--work-tree=/repo',
+      ...gitOptions,
+      ...args,
+    ],
+    'ref: refs/heads/main\n',
+    signal,
+  )
   signal.throwIfAborted()
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      '/usr/bin/bwrap',
-      [
-        ...sandbox,
-        ...Object.entries(localGitEnv).flatMap(([key, value]) => ['--setenv', key, value]),
-        '--dir',
-        '/repo/.git/refs',
-        '--ro-bind-data',
-        '0',
-        '/repo/.git/HEAD',
-        '--ro-bind',
-        objects,
-        '/repo/.git/objects',
-        '--tmpfs',
-        '/repo/.git/objects/info',
-        '--chdir',
-        '/repo',
-        '/usr/bin/git',
-        '--git-dir=/repo/.git',
-        '--work-tree=/repo',
-        ...gitOptions,
-        ...args,
-      ],
-      {
-        env,
-        encoding: 'buffer',
-        maxBuffer: 65536,
-        killSignal: 'SIGKILL',
-      },
-      (error, stdout) => {
-        abort[Symbol.dispose]()
-        if (error || signal.aborted) reject(new Error('Coda Git read failed'))
-        else resolve(stdout)
-      },
-    )
-    const abort = addAbortListener(signal, () => child.kill('SIGKILL'))
-    child.stdin?.on('error', () => {
-      /* An early child exit is classified by the callback. */
-    })
-    child.stdin?.end('ref: refs/heads/main\n')
-  })
+  if (result.code !== 0 || result.stopped) throw new Error('Coda Git read failed')
+  return result.stdout
 }
 
 export async function readCommit(path: string, sha: string, signal: AbortSignal) {

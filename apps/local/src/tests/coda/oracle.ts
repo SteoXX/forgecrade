@@ -1,5 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process'
-import { addAbortListener } from 'node:events'
+import { execFileSync } from 'node:child_process'
 import { isDeepStrictEqual } from 'node:util'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,7 +15,8 @@ import {
   git,
   gitReadTimeoutMs,
   metadataEntryLimit,
-  sandbox,
+  outputBytes,
+  runSandbox,
   scriptDigest,
   readCommit,
   visible,
@@ -28,7 +28,6 @@ import {
 
 const timeoutMs = 2000
 const suiteTimeoutMs = 8000
-const outputBytes = 65536
 const cpuSeconds = 4
 const addressSpaceBytes = 2147483648
 const processLimit = 1024
@@ -194,82 +193,60 @@ type Stopped =
 type Run = { status: 'exited'; exitCode: number; stdout: string; stderr: string } | Stopped
 
 // Unlike the shared profile runner, this probe feeds stdin and reports the cause of termination.
-function run(
+async function run(
   stage: string,
   args: string[],
   input: string,
   timeout: number,
   signal?: AbortSignal,
 ): Promise<Run> {
-  if (signal?.aborted)
-    return Promise.resolve({ status: 'error', exitCode: null, reason: 'aborted' })
-  if (timeout <= 0)
-    return Promise.resolve({ status: 'timeout', exitCode: null, reason: 'suite_timeout' })
-  return new Promise((resolve) => {
-    let stop: Stopped | undefined
-    const child = execFile(
-      '/usr/bin/bwrap',
-      [
-        ...sandbox,
-        '--proc',
-        '/proc',
-        '--ro-bind',
-        stage,
-        '/check',
-        '--chdir',
-        '/check',
-        '/usr/bin/prlimit',
-        '--cpu=' + cpuSeconds,
-        '--as=' + addressSpaceBytes,
-        '--nproc=' + processLimit,
-        '--',
-        node,
-        '--import',
-        'data:text/javascript,process.stderr.write(' + JSON.stringify(marker) + ')',
-        ...args,
-      ],
-      {
-        env,
-        encoding: 'utf8',
-        maxBuffer: outputBytes,
-      },
-      (error, stdout, stderr) => {
-        clearTimeout(timer)
-        abort?.[Symbol.dispose]()
-        if (stop) return resolve(stop)
-        const exitCode = error ? (typeof error.code === 'number' ? error.code : null) : 0
-        if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          return resolve({ status: 'error', exitCode, reason: 'output_limit' })
-        }
-        const started =
-          stderr.startsWith(marker) || (args[0] === '--test' && stdout.includes('# ' + marker))
-        if (exitCode === null || !started) {
-          return resolve({ status: 'error', exitCode, reason: 'sandbox_or_process' })
-        }
-        resolve({
-          status: 'exited',
-          exitCode,
-          stdout,
-          stderr: stderr.startsWith(marker) ? stderr.slice(marker.length) : stderr,
-        })
-      },
-    )
-    const terminate = (outcome: Stopped) => {
-      if (!stop && child.kill('SIGKILL')) stop = outcome
-    }
-    const timer = setTimeout(() => {
-      terminate({ status: 'timeout', exitCode: null, reason: 'deadline' })
-    }, timeout)
-    const abort =
-      signal &&
-      addAbortListener(signal, () => {
-        terminate({ status: 'error', exitCode: null, reason: 'aborted' })
-      })
-    child.stdin?.on('error', () => {
-      /* An early child exit is classified by the callback. */
-    })
-    child.stdin?.end(input)
-  })
+  if (signal?.aborted) return { status: 'error', exitCode: null, reason: 'aborted' }
+  if (timeout <= 0) return { status: 'timeout', exitCode: null, reason: 'suite_timeout' }
+  const deadline = AbortSignal.timeout(timeout)
+  const budget = signal ? AbortSignal.any([signal, deadline]) : deadline
+  const result = await runSandbox(
+    [
+      '--proc',
+      '/proc',
+      '--ro-bind',
+      stage,
+      '/check',
+      '--chdir',
+      '/check',
+      '/usr/bin/prlimit',
+      '--cpu=' + cpuSeconds,
+      '--as=' + addressSpaceBytes,
+      '--nproc=' + processLimit,
+      '--',
+      node,
+      '--import',
+      'data:text/javascript,process.stderr.write(' + JSON.stringify(marker) + ')',
+      ...args,
+    ],
+    input,
+    budget,
+  )
+  if (result.stopped === 'aborted') {
+    return budget.reason === deadline.reason
+      ? { status: 'timeout', exitCode: null, reason: 'deadline' }
+      : { status: 'error', exitCode: null, reason: 'aborted' }
+  }
+  if (result.stopped === 'output_limit') {
+    return { status: 'error', exitCode: result.code, reason: 'output_limit' }
+  }
+  const stdout = result.stdout.toString('utf8')
+  const stderr = result.stderr.toString('utf8')
+  const started =
+    stderr.startsWith(marker) || (args[0] === '--test' && stdout.includes('# ' + marker))
+  if (result.code === null || result.stopped || !started) {
+    return { status: 'error', exitCode: result.code, reason: 'sandbox_or_process' }
+  }
+  return {
+    status: 'exited',
+    exitCode: result.code,
+    stdout,
+    stderr: stderr.startsWith(marker) ? stderr.slice(marker.length) : stderr,
+  }
 }
 
 type Count = { criterion: string; passed: number | null; total: number; completed: number }

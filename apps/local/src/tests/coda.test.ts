@@ -453,17 +453,16 @@ test('Coda rejects Git metadata that could read beyond the fixture root', async 
 test('Coda stops Git snapshot reads on cancellation and deadline', async (t) => {
   const repo = join(workspace(t), 'read-stop')
   generate(repo)
-  const original = childProcess.execFile
+  const original = childProcess.spawn
   const children: ChildProcess[] = []
   let controller: AbortController | undefined = new AbortController()
-  const mock = t.mock.method(childProcess, 'execFile', (...args: unknown[]) => {
-    const [file, argv, options, callback] = args
+  const mock = t.mock.method(childProcess, 'spawn', (...args: unknown[]) => {
+    const [file, argv, options] = args
     if (file === '/usr/bin/git' || (Array.isArray(argv) && argv.includes('/usr/bin/git'))) {
       const reading: ChildProcess = Reflect.apply(original, childProcess, [
         '/usr/bin/sleep',
         ['60'],
         options,
-        callback,
       ])
       children.push(reading)
       if (controller) setImmediate(() => controller?.abort())
@@ -488,6 +487,73 @@ test('Coda stops Git snapshot reads on cancellation and deadline', async (t) => 
     for (const child of children) {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('Coda aborts a sandbox group even after its launcher has left pipes open', async (t) => {
+  const repo = join(workspace(t), 'group')
+  generate(repo)
+  const original = childProcess.spawn
+  const controller = new AbortController()
+  let worker: number | undefined
+  let launcherProcess: ChildProcess | undefined
+  function liveWorker() {
+    if (!worker) return false
+    try {
+      return !/^State:\s+Z/m.test(readFileSync('/proc/' + worker + '/status', 'utf8'))
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+      throw error
+    }
+  }
+  const mock = t.mock.method(childProcess, 'spawn', (...args: unknown[]) => {
+    const [file, command, options] = args
+    if (
+      file !== '/usr/bin/bwrap' ||
+      !Array.isArray(command) ||
+      !command.includes('/usr/bin/node')
+    ) {
+      return Reflect.apply(original, childProcess, args)
+    }
+    const launcher: ChildProcess = Reflect.apply(original, childProcess, [
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+        import { spawn } from 'node:child_process'
+        const worker = spawn('/usr/bin/sleep', ['60'], { stdio: 'inherit' })
+        worker.once('spawn', () => { process.stdout.write(String(worker.pid), () => process.exit()) })
+      `,
+      ],
+      options,
+    ])
+    launcherProcess = launcher
+    launcher.stdout?.once('data', (chunk: Buffer) => {
+      worker = Number(chunk.toString('utf8'))
+      if (launcher.exitCode !== null) controller.abort()
+      else launcher.once('exit', () => controller.abort())
+    })
+    return launcher
+  })
+  syncBuiltinESMExports()
+  const watchdog = setTimeout(() => {
+    if (worker && liveWorker()) process.kill(worker, 'SIGKILL')
+  }, 4500)
+  try {
+    const result = await check(repo, baseSha, 'q1', 'legacy', controller.signal)
+    assert.ok(worker && launcherProcess)
+    assert.equal(result.receipt.reason, 'aborted')
+    assert.ok(result.receipt.durationMs !== null && result.receipt.durationMs < 4500)
+    assert.equal(launcherProcess.stdout?.destroyed, true)
+    assert.equal(launcherProcess.stderr?.destroyed, true)
+    assert.equal(liveWorker(), false)
+    t.diagnostic(canonical(result))
+  } finally {
+    clearTimeout(watchdog)
+    if (worker && liveWorker()) process.kill(worker, 'SIGKILL')
     mock.mock.restore()
     syncBuiltinESMExports()
   }
