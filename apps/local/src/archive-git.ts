@@ -1,3 +1,4 @@
+import { privateBranch } from './pilot-base.js'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -113,7 +114,15 @@ export function archiveGit(root: string, h: History) {
 export function restoreGit(root: string, h: History, pack: Buffer) {
   const repo = join(root, h.area, 'repo.git')
   mkdirSync(repo, { recursive: true, mode: 0o700 })
-  git(repo, ['init', '-q', '--bare', '--template=', '-b', 'main', '--object-format=sha1'])
+  git(repo, [
+    'init',
+    '-q',
+    '--bare',
+    '--template=',
+    '-b',
+    h.area.startsWith('workflows/') ? privateBranch(h.base) : 'main',
+    '--object-format=sha1',
+  ])
   git(repo, ['index-pack', '--stdin'], pack)
   if (git(repo, ['cat-file', 'commit', h.base]).toString().split('\n')[1]?.startsWith('parent '))
     writeFileSync(join(repo, 'shallow'), h.base + '\n', { flag: 'wx', mode: 0o600, flush: true })

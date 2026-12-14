@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   workFiles,
+  workLimits,
   type IntakeCommand,
   type IntakeRun,
   type Planning,
@@ -189,7 +190,12 @@ export function openPlanning(
       reservation.id !== run.id &&
       reservation.id !== cmd.key,
   )
-  run.planning = { ...reservation, mode: cmd.mode, startedAt: at, expiresAt: at + 180000 }
+  run.planning = {
+    ...reservation,
+    mode: cmd.mode,
+    startedAt: at,
+    expiresAt: at + workLimits.plannerMs,
+  }
   run.status = 'planning'
 }
 const problems = {

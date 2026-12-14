@@ -1,3 +1,4 @@
+import { privateBranch } from './pilot-base.js'
 import { isDeepStrictEqual } from 'node:util'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -104,7 +105,14 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
   let unresolved = 0,
     index = 0
   function repo(area: string, base: string) {
-    const h: History = { area, base, commits: [base], refs: { 'refs/heads/main': base } }
+    const h: History = {
+      area,
+      base,
+      commits: [base],
+      refs: {
+        ['refs/heads/' + (area.startsWith('workflows/') ? privateBranch(base) : 'main')]: base,
+      },
+    }
     list.push(h)
     return h
   }

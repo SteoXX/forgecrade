@@ -8,14 +8,42 @@ import {
   type WorkAttempt,
   type WorkOutcome,
 } from '@forgecrade/contracts'
-import { formatExample } from '@forgecrade/domain'
+import { formatExample, sameWork } from '@forgecrade/domain'
 import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
 import { disputedInputs } from './test-finding.js'
 import { t3Session } from './t3-session.js'
 import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 
+// The coordinator retains all publication, confirmation and integration operations.
+// The local peer is trusted application code. Executable project code runs only in runNode.
+export function workerGit(git: WorkGit, a: WorkAttempt) {
+  const readOnly = a.task === 'qa' || a.task === 'review'
+  const reserved = structuredClone(a)
+  return Object.freeze({
+    root: git.root,
+    repo: git.repo,
+    source: git.source,
+    catalog: git.catalog,
+    checkout: (attempt: WorkAttempt) => {
+      ensure(sameWork(attempt, reserved))
+      return git.checkout(reserved)
+    },
+    inspect: git.inspect.bind(git),
+    verifyBranch: git.verifyBranch.bind(git),
+    record: readOnly
+      ? undefined
+      : (path: string, attempt: WorkAttempt) => {
+          ensure(sameWork(attempt, reserved))
+          if (git.run.workflow?.mode === 'local') ensure(path === join(git.root, reserved.id))
+          return git.record(path, reserved)
+        },
+  })
+}
 type Job = {
-  git: WorkGit
+  git: Pick<
+    WorkGit,
+    'root' | 'repo' | 'source' | 'catalog' | 'checkout' | 'inspect' | 'verifyBranch'
+  > & { record: WorkGit['record'] | undefined }
   run: IntakeRun
   a: WorkAttempt
   signal: AbortSignal
@@ -318,6 +346,7 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
     writeFileSync(join(path, name), sample(run, a))
   }
   guard()
+  if (!git.record) throw new Error('Read-only task')
   const commit = await git.record(path, a)
   return { id, commit, verdict: 'written', ...(result && { turn: result.turn }) }
 }

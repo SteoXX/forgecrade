@@ -31,6 +31,7 @@ export function createServer(
   beta?: ReturnType<typeof dashboard>,
   minutes?: import('./format.js').FormatService,
   projects?: import('./projects.js').Projects,
+  pilot = false,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1024, exposeHeadRoutes: false })
   const host = '127.0.0.1:' + port
@@ -129,8 +130,10 @@ export function createServer(
           ...(await beta.read(signal)),
           ...(minutes && { minutes: minutes.view() }),
           ...(projects && { projectsEnabled: true }),
+          ...(pilot && { pilot: true }),
         })
       routes.get(betaPath, { schema }, async (request) => snapshot(request.signal))
+      if (pilot) return
       routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
         const format = z.strictObject({ minutes: FormatCommand }).safeParse(request.body)
         if (minutes && format.success) {

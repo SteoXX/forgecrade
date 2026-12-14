@@ -6,6 +6,7 @@ import { join, dirname } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
   approvalLifetimeMs,
+  workLimits,
   type IntakeCommand,
   type IntakeRun,
   type WorkStep,
@@ -27,7 +28,7 @@ import {
 } from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 import { WorkGit, checkSource, inspectSource, type CatalogBench } from './work-git.js'
-import { performWork, verifyReceipts, InconclusiveQA } from './work-provider.js'
+import { performWork, verifyReceipts, InconclusiveQA, workerGit } from './work-provider.js'
 
 type Step = WorkStep['step']
 export class Workflows {
@@ -175,7 +176,7 @@ export class Workflows {
     const signal = AbortSignal.any([
       controller.signal,
       this.lifetime,
-      AbortSignal.timeout(cmd.action === 'suggest' ? 180000 : 720000),
+      AbortSignal.timeout(cmd.action === 'suggest' ? workLimits.plannerMs : workLimits.planMs),
     ])
     const work = Promise.resolve()
       .then(async () => {
@@ -331,7 +332,14 @@ export class Workflows {
           }
           try {
             guard()
-            const outcome = await this.perform({ git, run, a, signal: wave, guard, onStop })
+            const outcome = await this.perform({
+              git: workerGit(git, a),
+              run,
+              a,
+              signal: wave,
+              guard,
+              onStop,
+            })
             guard()
             this.step(project, id, { kind: 'finish', outcome })
           } catch (error) {

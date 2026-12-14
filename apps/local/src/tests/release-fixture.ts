@@ -35,8 +35,8 @@ export function criterion(example: ReleaseCase) {
   return JSON.stringify(inputs[0]) + ' → ' + JSON.stringify(example.outputs[0])
 }
 
-export function seedText(repo: string) {
-  mkdirSync(repo, { mode: 0o700 })
+export function seedText(repo: string, pilot = false) {
+  if (!pilot) mkdirSync(repo, { mode: 0o700 })
   const git = (...args: string[]) =>
     execFileSync('/usr/bin/git', [...gitOptions, ...args], {
       cwd: repo,
@@ -49,19 +49,21 @@ export function seedText(repo: string) {
         GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z',
       },
     })
-  git('init', '--template=', '--object-format=sha1', '-q', '-b', 'main')
-  for (const [i, name] of workFiles.entries())
-    writeFileSync(join(repo, name), workSeed[i] ?? '', { flag: 'wx' })
-  git('add', '--', ...workFiles)
-  git(
-    '-c',
-    'user.name=Fixture',
-    '-c',
-    'user.email=fixture@example.invalid',
-    'commit',
-    '-qm',
-    'Text baseline',
-  )
+  if (!pilot) {
+    git('init', '--template=', '--object-format=sha1', '-q', '-b', 'main')
+    for (const [i, name] of workFiles.entries())
+      writeFileSync(join(repo, name), workSeed[i] ?? '', { flag: 'wx' })
+    git('add', '--', ...workFiles)
+    git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '-qm',
+      'Text baseline',
+    )
+  }
   const base = git('rev-parse', 'HEAD').trim()
   assert.equal(git('remote'), '')
   const snapshot = () =>

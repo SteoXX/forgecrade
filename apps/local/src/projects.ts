@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import {
   RestoreReport,
   SnapshotRequest,
+  standaloneChecks,
   IntakeCommand,
   ProjectView,
   Registration,
@@ -157,7 +158,7 @@ export class Projects {
       cmd,
       () => {
         validate()
-        if (cmd.action === 'authorize' && this.active.size >= 2)
+        if (cmd.action === 'authorize' && this.active.size >= standaloneChecks)
           throw new Conflict('Local runner capacity')
         this.workflows.guard(cmd)
       },

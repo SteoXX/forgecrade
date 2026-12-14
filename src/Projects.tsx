@@ -25,6 +25,8 @@ import {
   Registration,
   RegistryEntry,
   profileCommands,
+  pilotRequests,
+  workLimits,
   type IntakeRun,
 } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
@@ -113,7 +115,7 @@ function values(event: FormEvent<HTMLFormElement>) {
   event.preventDefault()
   return Object.fromEntries(new FormData(event.currentTarget))
 }
-export default function Projects({ online }: { online: boolean }) {
+export default function Projects({ online, pilot = false }: { online: boolean; pilot?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const [list, setList] = useState<ProjectList>()
   const [project, setProject] = useState<ProjectView>()
@@ -273,6 +275,19 @@ export default function Projects({ online }: { online: boolean }) {
   }
   return (
     <section className="projects" aria-label="Progetti Git">
+      {pilot && (
+        <p className="project-notice mb-4">
+          <strong>Pilot offline</strong>{' '}
+          <span>
+            Progetto Pilot · Branch pilot-base ·{' '}
+            {project
+              ? project.runs.length + ' / ' + pilotRequests + ' richieste'
+              : 'Massimo ' + pilotRequests + ' richieste'}{' '}
+            {project && project.runs.length >= pilotRequests && '· Limite raggiunto '}·{' '}
+            {workLimits.workers} worker al massimo · Nessun provider esterno
+          </span>
+        </p>
+      )}
       {(error || staleRegistry) && (
         <div role="alert" id="projects-error" tabIndex={-1} className="project-alert between">
           <span>
@@ -346,34 +361,40 @@ export default function Projects({ online }: { online: boolean }) {
               )}
             </div>
 
-            <form onSubmit={add}>
-              <label>
-                Cartella Git
-                <input
-                  id="repo-folder"
-                  aria-invalid={folderError}
-                  aria-describedby="repo-hint"
-                  onChange={() => setFolderError(false)}
-                  name="name"
-                  disabled={registryDisabled}
-                  placeholder="nome-repository"
-                  required
-                  maxLength={80}
-                />
-              </label>
-              <small id="repo-hint">
-                {folderError ? (
-                  <span className="warning" role="alert">
-                    Inserisci il nome di una sottocartella diretta, senza percorso.
-                  </span>
-                ) : (
-                  'Nome della cartella nella root autorizzata all’avvio.'
-                )}
-              </small>
-              <Button variant="outline" disabled={registryDisabled}>
-                <Plus /> Registra progetto
-              </Button>
-            </form>
+            {(!pilot || !list?.projects.length) && (
+              <form onSubmit={add}>
+                <label>
+                  Cartella Git
+                  <input
+                    id="repo-folder"
+                    readOnly={pilot}
+                    defaultValue={pilot ? 'Pilot' : ''}
+                    aria-invalid={folderError}
+                    aria-describedby="repo-hint"
+                    onChange={() => setFolderError(false)}
+                    name="name"
+                    disabled={registryDisabled}
+                    placeholder="nome-repository"
+                    required
+                    maxLength={80}
+                  />
+                </label>
+                <small id="repo-hint">
+                  {folderError ? (
+                    <span className="warning" role="alert">
+                      Inserisci il nome di una sottocartella diretta, senza percorso.
+                    </span>
+                  ) : pilot ? (
+                    'Cartella di prova preconfigurata. Nessun remoto.'
+                  ) : (
+                    'Nome della cartella nella root autorizzata all’avvio.'
+                  )}
+                </small>
+                <Button variant="outline" disabled={registryDisabled}>
+                  <Plus /> Registra progetto
+                </Button>
+              </form>
+            )}
             <RestoreHistory disabled={registryDisabled} />
           </div>
           <p role="status" className="project-notice">
@@ -383,6 +404,7 @@ export default function Projects({ online }: { online: boolean }) {
         {project ? (
           <Project
             key={project.id}
+            pilot={pilot}
             data={project}
             disabled={disabled}
             send={(cmd) => (disabled ? Promise.resolve(false) : load(project.id, cmd))}
@@ -403,10 +425,11 @@ export default function Projects({ online }: { online: boolean }) {
               <FolderGit2 />
               Progetti Git · locale
             </div>
-            <h2>Registra un progetto</h2>
+            <h2>{pilot ? 'Registra Pilot' : 'Registra un progetto'}</h2>
             <p>
-              Inizia da una cartella Git di prova nella root autorizzata, con almeno un branch
-              locale. Usa dati sintetici e repository senza remoti.
+              {pilot
+                ? 'La cartella è già pronta. Premi Registra progetto, poi scegli il profilo di test.'
+                : 'Inizia da una cartella Git di prova nella root autorizzata, con almeno un branch locale. Usa dati sintetici e repository senza remoti.'}
             </p>
             <ol>
               <li>
@@ -434,9 +457,11 @@ export default function Projects({ online }: { online: boolean }) {
                 </div>
               </li>
             </ol>
-            <Button variant="accent" onClick={() => moveTo('repo-folder')}>
-              Scegli cartella Git <ChevronRight />
-            </Button>
+            {!pilot && (
+              <Button variant="accent" onClick={() => moveTo('repo-folder')}>
+                Scegli cartella Git <ChevronRight />
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -445,7 +470,17 @@ export default function Projects({ online }: { online: boolean }) {
 }
 
 type Send = (cmd: IntakeCommand) => Promise<boolean>
-function Project({ data, disabled, send }: { data: ProjectView; disabled: boolean; send: Send }) {
+function Project({
+  data,
+  disabled,
+  send,
+  pilot,
+}: {
+  data: ProjectView
+  disabled: boolean
+  send: Send
+  pilot: boolean
+}) {
   const [id, setId] = useState<string | null>(data.runs[0]?.id ?? null)
   const run = data.runs.find((r) => r.id === id)
   const [draft, setDraft] = useState<string | null>(null)
@@ -507,11 +542,13 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             disabled={disabled || running}
             onChange={(e) => setDraft(e.target.value === data.profile ? null : e.target.value)}
           >
-            {Object.entries(profileCommands).map(([v, label]) => (
-              <option key={v} value={v}>
-                {label}
-              </option>
-            ))}
+            {Object.entries(profileCommands)
+              .filter(([id]) => !pilot || id !== 'build')
+              .map(([v, label]) => (
+                <option key={v} value={v}>
+                  {label}
+                </option>
+              ))}
           </select>
         </label>
         <Button variant="outline" disabled={disabled || running || proposed === data.profile}>
@@ -734,7 +771,15 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
           {proposed !== data.profile && (
             <p>Salva il cambio di profilo o seleziona di nuovo quello attivo prima di avviare.</p>
           )}
-          <Button variant="accent" disabled={disabled || !base || proposed !== data.profile}>
+          <Button
+            variant="accent"
+            disabled={
+              disabled ||
+              !base ||
+              proposed !== data.profile ||
+              (pilot && data.runs.length >= pilotRequests)
+            }
+          >
             Avvia richiesta
           </Button>
         </form>

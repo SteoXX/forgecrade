@@ -1,3 +1,4 @@
+import { initializePilot, pilotLocal, pilotReport, PilotProjects } from './pilot.js'
 import { Projects } from './projects.js'
 import { closeSync, mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -48,6 +49,43 @@ async function inspectState(directory: string, command: 'inspect' | 'plan-audit'
 
 async function main() {
   const command = process.argv[2]
+  const pilot =
+    command === 'pilot' ||
+    command === 'pilot-init' ||
+    command === 'pilot-audit' ||
+    ((command === 'snapshot' || command === 'restore') && process.argv[3] === 'pilot')
+  const application = fileURLToPath(new URL('../../../', import.meta.url))
+  const pilotState = join(application, '.forgecrade', 'pilot')
+  if (pilot) {
+    process.umask(0o077)
+    if (
+      process.env.FORGECRADE_PROJECT_ROOT !== undefined ||
+      process.platform !== 'linux' ||
+      process.arch !== 'x64'
+    )
+      throw new Error('Unsupported pilot')
+    const { inspectEngine, probeSandbox } = await import('../../../scripts/engine.mjs')
+    const platform = inspectEngine('pilot', command === 'pilot-audit' ? 'inspect' : 'launch')
+    if (platform !== 'Linux x64') throw new Error('Unsupported platform')
+    if (command === 'pilot-init' || command === 'pilot-audit') {
+      if (process.argv.length !== 3) throw new Error('Unexpected options')
+      if (command === 'pilot-init') probeSandbox()
+      console.log(
+        JSON.stringify(
+          command === 'pilot-init'
+            ? initializePilot(pilotState)
+            : pilotReport(pilotState, pilotLocal(pilotState, application)),
+        ),
+      )
+      return
+    }
+    if (command === 'pilot' && process.argv.length !== 3) throw new Error('Unexpected options')
+    const local = pilotLocal(pilotState, application)
+    if (command === 'pilot')
+      await local
+        .inspect('Pilot', AbortSignal.timeout(4000))
+        .then(({ repo }) => local.branches(repo, AbortSignal.timeout(4000)))
+  }
   if (command === 'observe-worker') {
     process.umask(0o077)
     const { observeWorker } = await import('./worker-observer.js')
@@ -66,21 +104,30 @@ async function main() {
   if (command === 'snapshot' || command === 'restore') {
     process.umask(0o077)
     const mode = process.argv[3]
-    if (mode !== 'local' && mode !== 't3') throw new Error('Explicit source required')
-    const root = canonical(
-      fileURLToPath(
-        new URL(
-          mode === 'local' ? '../../../.forgecrade' : '../../../.forgecrade/t3-plan',
-          import.meta.url,
-        ),
-      ),
-    )
+    if (mode !== 'local' && mode !== 't3' && mode !== 'pilot')
+      throw new Error('Explicit source required')
+    const root = pilot
+      ? pilotState
+      : canonical(
+          fileURLToPath(
+            new URL(
+              mode === 'local' ? '../../../.forgecrade' : '../../../.forgecrade/t3-plan',
+              import.meta.url,
+            ),
+          ),
+        )
     const { snapshot, restore } = await import('./archive.js')
     if (process.argv.length !== (command === 'snapshot' ? 4 : 5))
       throw new Error('Unexpected options')
     console.log(
       JSON.stringify(
-        command === 'snapshot' ? snapshot(root) : restore(root, process.argv[4] ?? ''),
+        command === 'snapshot'
+          ? snapshot(root)
+          : restore(
+              root,
+              process.argv[4] ?? '',
+              pilot ? pilotLocal(root, application).scope : undefined,
+            ),
       ),
     )
     return
@@ -98,6 +145,7 @@ async function main() {
       'seed',
       'inspect',
       'decision',
+      'pilot',
       'serve',
       'serve-t3',
       'preview',
@@ -117,8 +165,12 @@ async function main() {
     const { inspectEngine, probeSandbox, probeLoopback, report } =
       await import('../../../scripts/engine.mjs')
     try {
-      inspectEngine(live, command === 'inspect' || command === 'plan-audit' ? 'inspect' : 'launch')
-      if (live || command === 'serve') {
+      if (!pilot)
+        inspectEngine(
+          live,
+          command === 'inspect' || command === 'plan-audit' ? 'inspect' : 'launch',
+        )
+      if (pilot || live || command === 'serve') {
         probeSandbox()
         await probeLoopback()
       }
@@ -127,11 +179,16 @@ async function main() {
       return
     }
   }
-  const directory = temporary
-    ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
-    : fileURLToPath(
-        new URL(live ? '../../../.forgecrade/t3-plan/' : '../../../.forgecrade/', import.meta.url),
-      )
+  const directory = pilot
+    ? pilotState
+    : temporary
+      ? mkdtempSync(join(tmpdir(), 'forgecrade-ui-'))
+      : fileURLToPath(
+          new URL(
+            live ? '../../../.forgecrade/t3-plan/' : '../../../.forgecrade/',
+            import.meta.url,
+          ),
+        )
   if (command === 'inspect' || command === 'plan-audit') {
     console.log(JSON.stringify(await inspectState(join(directory, '.'), command)))
     return
@@ -180,7 +237,7 @@ async function main() {
       console.log(JSON.stringify(store.decide(choice)))
       return
     }
-    seed(new FixtureService(store, new FixturePeer(join(directory, 'peer'))))
+    if (!pilot) seed(new FixtureService(store, new FixturePeer(join(directory, 'peer'))))
     if (command === 'seed') {
       console.log(JSON.stringify(store.project(project)))
       return
@@ -190,7 +247,7 @@ async function main() {
     mkdirSync(taskRoot, { recursive: true, mode: 0o700 })
     const git = new ToyRepository(taskRoot)
     const task = new TaskService(store.journal, git, new ToyPeer(git))
-    task.recover()
+    if (!pilot) task.recover()
     const { dashboard } = await import('./dashboard.js')
     const { createServer } = await import('./server.js')
     const invoiceRoot = join(directory, 'invoice')
@@ -210,22 +267,25 @@ async function main() {
     const configured = process.env.FORGECRADE_PROJECT_ROOT
     const root = configured ?? join(directory, 'projects')
     if (!temporary && !configured) mkdirSync(root, { recursive: true, mode: 0o700 })
-    const projects = temporary
-      ? undefined
-      : new Projects(
-          store.projects,
-          new LocalProjects(root, fileURLToPath(new URL('../../../', import.meta.url))),
-          lifetime.signal,
-          live,
-        )
+    const projects = pilot
+      ? new PilotProjects(store.projects, pilotLocal(pilotState, application), lifetime.signal)
+      : temporary
+        ? undefined
+        : new Projects(
+            store.projects,
+            new LocalProjects(root, fileURLToPath(new URL('../../../', import.meta.url))),
+            lifetime.signal,
+            live,
+          )
     const app = createServer(
       (id) => store.project(id),
       project,
       port,
-      task,
+      pilot ? undefined : task,
       beta,
       minutes,
       projects,
+      pilot,
     )
     app.addHook('preClose', async () => lifetime.abort())
     app.addHook('onClose', async () => {
@@ -251,7 +311,7 @@ async function main() {
     process.once('SIGTERM', stop)
     console.log(
       'Forgecrade · ' +
-        (live ? 'T3 / Codex fixture' : 'synthetic fixture') +
+        (pilot ? 'Pilot offline' : live ? 'T3 / Codex fixture' : 'synthetic fixture') +
         ' · http://127.0.0.1:' +
         port +
         '/beta',
