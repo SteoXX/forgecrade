@@ -304,7 +304,7 @@ export async function performWork(job: Job): Promise<WorkOutcome> {
           }
     }
     // An independent read-only reviewer requires the regression to fail on the original code.
-    const [original] = await checkSource(git.source, run)
+    const [original] = await checkSource(git.source, run, git.catalog)
     if (!original) throw new Error('Missing base')
     const red = await check(run, original, suite, signal, until, slot)
     return red
