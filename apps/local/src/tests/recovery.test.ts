@@ -96,11 +96,15 @@ test('an original provider turn fences a second dispatch when local acknowledgem
       () => {},
     )
   const lease = () => ({ token: 1, expiresAt: Date.now() + 5000 })
+  const signals: string[] = []
   for (const recovery of [false, true])
     await assert.rejects(
-      observer().result(intent, 'Synthetic example', signal, recovery, lease),
+      observer().result(intent, 'Synthetic example', signal, recovery, lease, (error) =>
+        signals.push(error.reason),
+      ),
       (e) => e instanceof ProviderStop && e.reason === 'quota',
     )
+  assert.deepEqual(signals, ['quota', 'quota'])
   unlinkSync(join(root, 't3-receipts', intent.key + '.intent'))
   await assert.rejects(observer().result(intent, 'Synthetic example', signal, true, lease))
   assert.equal(starts, 1)

@@ -18,7 +18,13 @@ import {
   selectionIssue,
   verifyConfirmation,
 } from '@forgecrade/domain'
-import { directory, ensure, stopReason, type LocalProjects } from '@forgecrade/runtime'
+import {
+  directory,
+  ensure,
+  ProviderStop,
+  stopReason,
+  type LocalProjects,
+} from '@forgecrade/runtime'
 import type { ProjectJournal } from '@forgecrade/store'
 import { WorkGit, checkSource, inspectSource } from './work-git.js'
 import { performWork, verifyReceipts } from './work-provider.js'
@@ -34,6 +40,7 @@ export class Workflows {
     private lifetime: AbortSignal,
     readonly live: boolean,
     private peer: PeerSuggestion = peerSuggestion,
+    private readonly perform: typeof performWork = performWork,
   ) {
     this.receipts = new PlannerReceipts(journal, local.scope, lifetime)
     this.root = join(dirname(journal.databasePath), 'workflows')
@@ -198,25 +205,28 @@ export class Workflows {
           }
           return
         }
-        for (let n = 0; ; n++) {
-          try {
-            const request = this.journal
-              .read(this.local.scope, project)
-              .state.runs.find((r) => r.id === run)
-            const current = request?.workflow
-            if (current && ['running', 'approved'].includes(current.status))
-              this.step(project, run, { kind: 'hold', reason: reason ?? 'ambiguous' })
-            return
-          } catch (err) {
-            if (this.lifetime.aborted || (!busy(err) && n >= 2)) return
-            await delay(Math.min(500, 25 * (n + 1)))
-          }
-        }
+        await this.hold(project, run, reason)
       })
       .finally(() => {
         if (this.active?.run === run) this.active = undefined
       })
     this.active = { run, controller, work }
+  }
+  private async hold(project: string, run: string, reason: ReturnType<typeof stopReason>) {
+    for (let n = 0; ; n++) {
+      try {
+        const request = this.journal
+          .read(this.local.scope, project)
+          .state.runs.find((r) => r.id === run)
+        const current = request?.workflow
+        if (current && ['running', 'approved'].includes(current.status))
+          this.step(project, run, { kind: 'hold', reason: reason ?? 'ambiguous' })
+        return
+      } catch (err) {
+        if (this.lifetime.aborted || (!busy(err) && n >= 2)) return
+        await delay(Math.min(500, 25 * (n + 1)))
+      }
+    }
   }
   observePlanning(project: string, run: IntakeRun) {
     if (run.planning && this.journal.now() >= run.planning.expiresAt && this.active?.run === run.id)
@@ -287,18 +297,40 @@ export class Workflows {
         this.step(project, id, { kind: 'reserve', attempt })
         batch.push(attempt)
       }
+      const fence = new AbortController()
+      const wave = AbortSignal.any([signal, fence.signal])
+      let cause: ProviderStop | undefined
+      let holding: Promise<void> | undefined
+      const onStop = (error: ProviderStop) => {
+        // Keep the first provider reason ahead of secondary aborts and
+        // inconclusive peers. A confirmed quota stop always takes precedence.
+        if (cause && (cause.reason === 'quota' || error.reason !== 'quota')) return
+        cause = error
+        fence.abort(error)
+        if (error.reason === 'quota') holding = this.hold(project, id, error.reason)
+      }
+      // Drain workers only for cleanup. Authorization closes synchronously,
+      // including while a sibling is waiting for its dispatch handshake.
       const results = await Promise.allSettled(
         batch.map(async (a) => {
           const guard = () => {
+            wave.throwIfAborted()
             const { flow } = current()
             ensure(flow.attempts.some((r) => r.id === a.id && !r.outcome && r.input === a.input))
           }
-          guard()
-          const outcome = await performWork({ git, run, a, signal, guard })
-          guard()
-          this.step(project, id, { kind: 'finish', outcome })
+          try {
+            guard()
+            const outcome = await this.perform({ git, run, a, signal: wave, guard, onStop })
+            guard()
+            this.step(project, id, { kind: 'finish', outcome })
+          } catch (error) {
+            if (error instanceof ProviderStop) onStop(error)
+            throw error
+          }
         }),
       )
+      if (holding) await holding
+      if (cause) throw cause
       const failed = results.find((r) => r.status === 'rejected')
       if (failed?.status === 'rejected') throw failed.reason
     }

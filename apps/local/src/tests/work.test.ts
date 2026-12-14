@@ -1,13 +1,26 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { restore, snapshot } from '../archive.js'
+import {
+  cpSync,
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { workFiles, workRef, IntakeCommand, type TextSelection } from '@forgecrade/contracts'
 import { projectState, validateWork } from '@forgecrade/domain'
-import { Store } from '@forgecrade/store'
-import { LocalProjects } from '@forgecrade/runtime'
+import { inventory, Store } from '@forgecrade/store'
+import { setTimeout as delay } from 'node:timers/promises'
+import { histories, records } from '../archive-inventory.js'
+import { Workflows } from '../workflow.js'
+import { env, gitOptions, checkProvider, LocalProjects, ProviderStop } from '@forgecrade/runtime'
 import { Projects } from '../projects.js'
 import { textRepository, namespacesAvailable } from './project-fixture.js'
 
@@ -625,3 +638,176 @@ test('a committed attempt without a recorded outcome stays uncertain in private 
   assert.equal((await service.read(project)).runs[0]?.workflow?.status, 'paused')
   assert.deepEqual(sample.snapshot(), before)
 })
+
+test('archive replays a legacy audit veto as OTHER, still bound to the exact candidate and turn', async (t) => {
+  if (!namespacesAvailable()) return t.skip('Requires Bubblewrap')
+  const { root, service, project, launch, store, flow, git, run } = await setup(t, 1)
+  const copy = join(root, 'history')
+  mkdirSync(copy)
+  const file = join(copy, 'state.sqlite')
+  const seed = store.backup()
+  try {
+    copyFileSync(seed.file, file)
+  } finally {
+    seed.dispose()
+  }
+  await service.command(project, launch)
+  await service.wait()
+  const plan = flow()
+  assert.ok(plan?.gate)
+  // Replay the local fixture's commits in an isolated journal with synthetic
+  // provider receipts. No provider session or dispatch is involved.
+  const path = join(copy, 'workflows', run)
+  const repo = join(path, 'repo')
+  const receipts = join(path, 't3-receipts')
+  mkdirSync(receipts, { recursive: true })
+  cpSync(join(root, 'workflows', run, 'repo'), repo, { recursive: true })
+  const history = new Store(file)
+  const journal = history.projects
+  try {
+    journal.command(git.scope, { ...launch, mode: 't3' }, () => {})
+    for (const { id, task, number, parents, input, outcome } of plan.attempts) {
+      assert.ok(outcome)
+      journal.step(git.scope, project, run, () => ({
+        kind: 'reserve',
+        attempt: { id, task, number, parents, input },
+      }))
+      if (task === 'qa') {
+        journal.step(git.scope, project, run, () => ({ kind: 'finish', outcome }))
+        continue
+      }
+      const role = task === 'review' ? 'audit' : task === 'examples' ? 'examples' : 'module'
+      const key = id + '-' + role
+      const now = Date.now()
+      const turn = {
+        inputSha: input,
+        projectId: 'toy',
+        threadId: id,
+        runId: randomUUID(),
+        worktree: role,
+        startedAt: now,
+        completedAt: now,
+      }
+      const intent = { version: 1, key, sha: input, model: 'gpt-6-luna', dispatchVersion: 2 }
+      const output = task === 'review' ? 'REJECT ' + input : 'DONE'
+      execFileSync(
+        'git',
+        [...gitOptions, 'update-ref', 'refs/heads/factory/' + id + '/' + role, input],
+        { cwd: repo, env },
+      )
+      writeFileSync(join(receipts, key + '.intent'), JSON.stringify(intent))
+      writeFileSync(join(receipts, key + '.receipt'), JSON.stringify({ turn, output }))
+      journal.step(git.scope, project, run, () => ({
+        kind: 'finish',
+        outcome:
+          task === 'review'
+            ? { id, commit: input, turn, verdict: 'rejected', reason: 'OTHER' }
+            : { ...outcome, turn },
+      }))
+    }
+  } finally {
+    history.close()
+  }
+  const report = restore(copy, snapshot(copy).digest)
+  assert.equal(report.unresolved, 1)
+  const target = join(copy, 'restored', report.folder)
+  const state = inventory(join(target, 'state.sqlite'))
+  const work = state.projects[0]?.runs[0]?.workflow
+  assert.equal(work?.reason, 'rejected')
+  assert.equal(work?.attempts.at(-1)?.outcome?.reason, 'OTHER')
+  const data = records.parse(JSON.parse(readFileSync(join(target, 'records.json'), 'utf8')))
+  const audit = data.receipts.at(-1)?.receipt
+  assert.ok(audit)
+  const veto = 'REJECT ' + plan.gate.candidate
+  assert.equal(audit.output, veto)
+  audit.output = veto + ' OTHER'
+  assert.equal(histories(state, data).unresolved, 1)
+  for (const output of [
+    'REJECT ' + launch.sha,
+    'APPROVE ' + plan.gate.candidate,
+    veto + ' TESTS',
+  ]) {
+    audit.output = output
+    assert.throws(() => histories(state, data))
+  }
+  audit.output = veto
+  audit.turn.runId = randomUUID()
+  assert.throws(() => histories(state, data))
+})
+
+for (const reporter of ['upper', 'examples'])
+  for (const peer of ['waiting', 'sent', 'failed', 'rate_limit'])
+    test('quota from ' + reporter + ' fences a parallel peer: ' + peer, async (t) => {
+      const { store, git, service, launch, flow, project } = await setup(t, 1)
+      let release = () => {}
+      const barrier = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const entered: string[] = [],
+        sent: string[] = []
+      let fencedInline = false
+      let sibling: AbortSignal | undefined
+      const worker = new Workflows(
+        store.projects,
+        git,
+        new AbortController().signal,
+        false,
+        undefined,
+        async ({ a, signal, guard, onStop }) => {
+          entered.push(a.task)
+          if (a.task === reporter) {
+            guard()
+            sent.push(a.task)
+            await Promise.resolve()
+            if (peer === 'failed') throw new ProviderStop('quota')
+            try {
+              checkProvider({ code: 'usage_limit_reached' }, onStop)
+            } finally {
+              fencedInline = signal.aborted
+            }
+            throw new Error('Missing stop')
+          }
+          sibling = signal
+          if (peer === 'failed') throw new Error('Unconfirmed peer')
+          if (peer === 'rate_limit') {
+            guard()
+            sent.push(a.task)
+            await Promise.resolve()
+            checkProvider({ code: 'rate_limit' }, onStop)
+          }
+          if (peer === 'sent') {
+            guard()
+            sent.push(a.task)
+          }
+          await barrier
+          guard()
+          sent.push(a.task)
+          throw new Error('Late authorization')
+        },
+      )
+      store.projects.command(git.scope, launch, () => worker.guard(launch))
+      worker.start(launch)
+      try {
+        for (let i = 0; i < 300 && flow()?.status !== 'paused'; i++) await delay(10)
+        assert.equal(flow()?.reason, 'quota')
+        assert.equal(sibling?.aborted, true)
+        if (peer !== 'failed') assert.equal(fencedInline, true)
+        assert.equal(flow()?.attempts.length, 2)
+      } finally {
+        release()
+        await worker.wait()
+      }
+      service.recover()
+      await service.command(project, launch)
+      await service.wait()
+      assert.deepEqual(entered.sort(), ['examples', 'upper'])
+      assert.deepEqual(
+        sent.sort(),
+        peer === 'sent' || peer === 'rate_limit' ? ['examples', 'upper'] : [reporter],
+      )
+      assert.equal(flow()?.reason, 'quota')
+      assert.deepEqual(
+        flow()?.attempts.map((a) => a.outcome),
+        [undefined, undefined],
+      )
+    })

@@ -47,6 +47,33 @@ export const decision = FormatGate.extend({
   action: z.enum(['approve', 'reject']),
   at: z.int().positive(),
 })
+// A decision's lifetime is historical. Check it at consumption, even when
+// the current time is well past the gate's expiry.
+export function validMinutesDecision(
+  project: z.infer<typeof FormatProject>,
+  gate: z.infer<typeof FormatGate> | undefined,
+  choice: z.infer<typeof decision>,
+  evidence: z.infer<typeof FormatEvidence> | undefined,
+  reviewer: z.infer<typeof review> | undefined,
+) {
+  const { at, action: _action, ...consumed } = choice
+  return !!(
+    gate &&
+    evidence &&
+    reviewer?.pass &&
+    isDeepStrictEqual(gate, consumed) &&
+    gate.run === project.run &&
+    gate.base === project.base &&
+    evidence.implementation.inputSha === project.base &&
+    evidence.exit === 0 &&
+    evidence.candidate === gate.candidate &&
+    reviewer.turn.inputSha === gate.candidate &&
+    reviewer.turn.threadId !== evidence.implementation.threadId &&
+    gate.expiresAt === reviewer.turn.completedAt + approvalLifetimeMs &&
+    at >= reviewer.turn.completedAt &&
+    at < gate.expiresAt
+  )
+}
 type Project = z.infer<typeof registry>
 const brief = formatBrief.request + ' ' + formatBrief.criterion
 
@@ -284,22 +311,7 @@ export class FormatService {
         view.status = 'failed'
       else if (choice?.action === 'reject') view.status = 'rejected'
       else if (choice) {
-        ensure(
-          !!gate &&
-            evidence?.candidate === choice.candidate &&
-            reviewer?.pass === true &&
-            reviewer.turn.inputSha === choice.candidate &&
-            isDeepStrictEqual(gate, {
-              run: choice.run,
-              base: choice.base,
-              candidate: choice.candidate,
-              expiresAt: choice.expiresAt,
-              destination: choice.destination,
-            }) &&
-            choice.run === p.run &&
-            choice.base === p.base &&
-            choice.at < choice.expiresAt,
-        )
+        ensure(validMinutesDecision(p, gate, choice, evidence, reviewer))
         confirm(this.repo, p.run, choice.candidate, p.base)
         view.status = 'delivered'
       } else if (

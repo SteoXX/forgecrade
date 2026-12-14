@@ -186,6 +186,7 @@ export class T3Turns {
     signal: AbortSignal,
     recovering: boolean,
     check?: () => void,
+    onStop?: (error: ProviderStop) => void,
   ) {
     intent.parse(binding)
     const path = join(this.#receipts, binding.key)
@@ -305,7 +306,7 @@ export class T3Turns {
               (found.latestRunId === null || found.latestRunId === thread.latestRunId),
           )
         }
-        checkProvider(error)
+        checkProvider(error, onStop)
         if (thread.status === 'completed') {
           ensure(thread.runCount === 1 && thread.branch === branch)
           const runId = PlanTurn.shape.runId.parse(thread.latestRunId)

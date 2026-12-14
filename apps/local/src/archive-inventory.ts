@@ -17,7 +17,8 @@ import {
 } from '@forgecrade/contracts'
 import { turnIntent, turnReceipt, ensure, directory } from '@forgecrade/runtime'
 import type { inventory } from '@forgecrade/store'
-import { registry, review, decision } from './format.js'
+import { confirm, deliveryProof } from './format-git.js'
+import { registry, review, decision, validMinutesDecision } from './format.js'
 import { unfinished, type History } from './archive-git.js'
 
 export function readBytes(path: string, max = 65536) {
@@ -36,6 +37,13 @@ const minutes = z.strictObject({
   evidence: FormatEvidence.optional(),
   review: review.optional(),
   decision: decision.optional(),
+  publication: z
+    .strictObject({
+      ref: z.literal(formatRef),
+      candidate: PlanTurn.shape.inputSha,
+      attribution: z.string().max(64),
+    })
+    .optional(),
   failed: z.literal(true).optional(),
 })
 export const records = z.strictObject({
@@ -60,7 +68,7 @@ export function readMinutes(root: string) {
   }
   const { base, run, repo, inode } = registry.parse(get('registry'))
   ensure(repo === join(path, 'repo') && String(lstatSync(directory(repo)).ino) === inode)
-  return minutes.parse({
+  const m = minutes.parse({
     project: { base, run },
     start: get('start'),
     gate: get('gate'),
@@ -69,6 +77,18 @@ export function readMinutes(root: string) {
     decision: get('decision'),
     failed: get('failed'),
   })
+  if (
+    m.decision?.action === 'approve' &&
+    !m.failed &&
+    validMinutesDecision(m.project, m.gate, m.decision, m.evidence, m.review)
+  ) {
+    try {
+      m.publication = confirm(repo, run, m.decision.candidate, base)
+    } catch {
+      // The authorization was consumed. Preserve history without claiming delivery.
+    }
+  }
+  return m
 }
 // Build the required set from replayed journals, never from filenames or a manifest-provided path.
 export function histories(db: ReturnType<typeof inventory>, data: Records, root?: string) {
@@ -147,8 +167,7 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
   if (m) {
     const { run, base } = m.project
     const h = repo('minutes', base)
-    for (const event of [m.start, m.gate, m.decision])
-      if (event) ensure(event.base === base && event.run === run)
+    if (m.start) ensure(m.start.base === base && m.start.run === run)
     if (m.evidence) {
       ensure(!!m.start && m.evidence.implementation.inputSha === base)
       h.commits.push(m.evidence.candidate)
@@ -166,15 +185,27 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
             ('reason' in m.review ? m.review.reason : undefined),
       )
     }
-    if (m.gate) ensure(!!m.review?.pass && m.gate.candidate === m.evidence?.candidate)
-    if (m.decision)
-      ensure(
-        !!m.gate &&
-          m.decision.candidate === m.gate.candidate &&
-          m.decision.expiresAt === m.gate.expiresAt,
-      )
-    if (m.decision?.action === 'approve') h.refs[formatRef] = m.decision.candidate
-    else if (m.start && !m.decision && !m.failed) unresolved++
+    if (m.decision) {
+      const valid =
+        !m.failed && validMinutesDecision(m.project, m.gate, m.decision, m.evidence, m.review)
+      if (!valid) unresolved++
+      else if (m.decision.action === 'approve') {
+        // Older copies contain only a decision. A matching SHA alone does
+        // not attribute the original publication to this Minutes run.
+        if (isDeepStrictEqual(m.publication, deliveryProof(run, m.decision.candidate)))
+          h.refs[formatRef] = m.decision.candidate
+        else unresolved++
+      }
+    } else {
+      if (m.gate)
+        ensure(
+          m.gate.run === run &&
+            m.gate.base === base &&
+            !!m.review?.pass &&
+            m.gate.candidate === m.evidence?.candidate,
+        )
+      if (m.start && !m.failed) unresolved++
+    }
   }
   for (const project of db.projects)
     for (const run of project.runs) {
@@ -212,11 +243,21 @@ export function histories(db: ReturnType<typeof inventory>, data: Records, root?
         if (out.verdict === 'written') h.refs['refs/forgecrade/attempts/' + a.id] = out.commit
         if (out.turn) {
           const role = a.task === 'examples' ? 'examples' : a.task === 'review' ? 'audit' : 'module'
-          const verdict =
-            out.verdict === 'approved'
-              ? 'APPROVE ' + a.input
-              : 'REJECT ' + a.input + (out.reason ? ' ' + out.reason : '')
-          turn(h, a.id + '-' + role, out.turn, role === 'audit' ? verdict : 'DONE', 2)
+          const text = turn(
+            h,
+            a.id + '-' + role,
+            out.turn,
+            role === 'audit' ? /^(?:APPROVE|REJECT) / : 'DONE',
+            2,
+          )
+          if (role === 'audit') {
+            const verdict = parseMinutesVerdict(text, a.input)
+            ensure(
+              verdict.pass
+                ? out.verdict === 'approved'
+                : out.verdict === 'rejected' && (verdict.reason ?? 'OTHER') === out.reason,
+            )
+          }
         }
       }
       if (flow.gate) h.commits.push(flow.gate.candidate)

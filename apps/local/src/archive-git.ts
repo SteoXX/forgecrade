@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { original } from './format-git.js'
 import { PlanTurn } from '@forgecrade/contracts'
 import { directory, env, ensure, gitOptions } from '@forgecrade/runtime'
 
@@ -30,6 +31,12 @@ export type History = {
 function verify(repo: string, h: History, restored = false) {
   for (const [name, id] of Object.entries(h.refs)) {
     if (!restored && name === h.published) continue
+    // Minutes permits subsequent commits on the original draft. Validate
+    // ancestry but only ever pack the recorded base and its requested tips.
+    if (!restored && h.area === 'minutes' && name === 'refs/heads/main') {
+      original(repo, h.base, true)
+      continue
+    }
     ensure(
       git(repo, [
         'for-each-ref',

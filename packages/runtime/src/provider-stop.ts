@@ -22,11 +22,16 @@ export class ProviderStop extends Error {
     super('Provider paused')
   }
 }
-export function checkProvider(report: unknown) {
+export function checkProvider(report: unknown, onStop?: (error: ProviderStop) => void) {
   if (report === null) return
   const code = typeof report === 'object' && report && 'code' in report ? report.code : report
   const reason = typeof code === 'string' ? known.get(code) : undefined
-  if (reason) throw new ProviderStop(reason)
+  if (reason) {
+    const error = new ProviderStop(reason)
+    // Fence sibling authorizations before yielding back through the async adapter.
+    onStop?.(error)
+    throw error
+  }
   throw new Error('Unconfirmed provider result')
 }
 export function stopReason(error: unknown, signal: AbortSignal) {

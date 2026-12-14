@@ -1,6 +1,6 @@
 import { join, dirname } from 'node:path'
 import { writeFileSync, readFileSync } from 'node:fs'
-import { checkStage, type CheckSlot } from '@forgecrade/runtime'
+import { checkStage, type CheckSlot, type ProviderStop } from '@forgecrade/runtime'
 import {
   parseMinutesVerdict,
   workFiles,
@@ -13,7 +13,14 @@ import { directory, ensure, runNode, T3Turns } from '@forgecrade/runtime'
 import { t3Session } from './t3-session.js'
 import { outputFile, namesFor, checkSource, type WorkGit } from './work-git.js'
 
-type Job = { git: WorkGit; run: IntakeRun; a: WorkAttempt; signal: AbortSignal; guard: () => void }
+type Job = {
+  git: WorkGit
+  run: IntakeRun
+  a: WorkAttempt
+  signal: AbortSignal
+  guard: () => void
+  onStop: (error: ProviderStop) => void
+}
 const examples = ['  Alba  ', '', 'notte', 'un  due', '  a\tb\nc ', 'città', '   ']
 function expressions(run: IntakeRun) {
   const spec = run.proposal?.binding?.selection
@@ -115,7 +122,7 @@ function prompt(run: IntakeRun, a: WorkAttempt) {
       ' in place by direct shell redirection. The directory is read-only. No temporary files or renames. The coordinator runs the tests separately. Reply only DONE.',
   ].join('\n')
 }
-async function live({ run, git, a, signal, guard }: Job) {
+async function live({ run, git, a, signal, guard, onStop }: Job) {
   const lifetime = new AbortController()
   const cancel = () => lifetime.abort()
   signal.addEventListener('abort', cancel, { once: true })
@@ -130,10 +137,17 @@ async function live({ run, git, a, signal, guard }: Job) {
       )
     })
     const intent = binding(a)
-    const result = await turns.result(intent, prompt(run, a), signal, false, () => {
-      guard()
-      return { token: 1, expiresAt: Date.now() + 8000 }
-    })
+    const result = await turns.result(
+      intent,
+      prompt(run, a),
+      signal,
+      false,
+      () => {
+        guard()
+        return { token: 1, expiresAt: Date.now() + 8000 }
+      },
+      onStop,
+    )
     ensure(JSON.stringify(turns.stored(intent)) === JSON.stringify(result))
     const path = join(port.worktrees, result.turn.worktree)
     await git.verifyBranch(path, a, 'factory/' + a.id + '/' + role(a))
