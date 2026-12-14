@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import runpy
+import subprocess
 import tempfile
 import time
 from unittest.mock import patch
@@ -12,6 +13,35 @@ bridge = runpy.run_path(str(Path(__file__).with_name("t3-codex.py")))
 
 
 class BridgeTests(unittest.TestCase):
+    def test_minutes_expiry_with_refs_locked(self):
+        publish = runpy.run_path(str(Path(__file__).with_name("publish-invoice.py")))["publish"]
+        with tempfile.TemporaryDirectory() as repo, patch.dict(os.environ, {
+            "PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+        }, clear=True):
+            options = ["-C", repo, "-c", "user.name=Minutes", "-c", "user.email=minutes@example.invalid"]
+            def git(*args):
+                return subprocess.check_output(["git", *options, *args], text=True).strip()
+
+            git("init", "--template=", "-q", "-b", "main")
+            git("commit", "-qm", "seed", "--allow-empty")
+            target = "refs/forgecrade/private/minutes"
+            sha = git("rev-parse", "HEAD")
+            request = {
+                "project": "minutes", "gate": "example", "options": options,
+                "updates": f"verify refs/heads/main {sha}\ncreate {target} {sha}",
+                "snapshot": [], "expiresAt": 2000,
+            }
+
+            def at_expiry():
+                self.assertTrue((Path(repo) / ".git" / (target + ".lock")).exists())
+                return 2000 * 1000000
+
+            with patch("time.time_ns", side_effect=at_expiry) as clock:
+                self.assertEqual(publish(request), 2)
+                clock.assert_called_once()
+            self.assertEqual(git("for-each-ref", target), "")
+            self.assertFalse((Path(repo) / ".git" / (target + ".lock")).exists())
+
     def test_dispatch_deadline(self):
         valid = runpy.run_path(str(Path(__file__).with_name("t3-private.py")))["valid_lease"]
         now = time.time_ns() // 1000000
@@ -56,9 +86,25 @@ class BridgeTests(unittest.TestCase):
     def test_permissions(self):
         result = {"approvalPolicy": "never", "sandbox": {"type": "readOnly"}, "thread": {"id": "t"}}
         self.assertEqual(bridge["thread_result"]({"result": result}), "t")
+        writable = {**result, "sandbox": {"type": "workspaceWrite"}}
+        self.assertEqual(bridge["thread_result"]({"result": writable}, True), "t")
+        with self.assertRaises(ValueError):
+            bridge["thread_result"]({"result": result}, True)
         for bad in (None, [], "unexpected", {"type": "workspaceWrite"}):
             with self.assertRaises(ValueError):
                 bridge["thread_result"]({"result": {**result, "sandbox": bad}})
+
+    def test_minutes_role_binding(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            checkout = root / "worktrees" / "repo" / "factory-1234"
+            checkout.mkdir(parents=True)
+            with patch("subprocess.check_output", return_value="factory/id/minutes"):
+                with self.assertRaisesRegex(ValueError, "role"):
+                    bridge["format_checkout"](root, "inspect")
+            (checkout.parent / "factory-4567").mkdir()
+            with self.assertRaises(ValueError):
+                bridge["format_checkout"](root, "minutes")
 
     def test_provider_notifications(self):
         for method, status in (("turn/started", "inProgress"), ("turn/completed", "completed")):

@@ -1,3 +1,4 @@
+import { Minutes } from './Minutes'
 import { useCallback, useRef, useState } from 'react'
 import {
   Activity,
@@ -331,7 +332,8 @@ const sections = ['Piano', 'Diff e test', 'Log'] as const
 const titles = { atlas: 'Prova di esecuzione', invoice: 'Calcolo della fattura' }
 type Selection = keyof typeof titles
 export default function Beta() {
-  const { data, now, state, refresh, decide, runPlanCommand, notice } = useDashboard()
+  const { data, now, state, refresh, decide, runPlanCommand, notice, minutesCommand } =
+    useDashboard()
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -385,6 +387,14 @@ export default function Beta() {
             {notice}
           </p>
         )}
+        {data?.minutes && (
+          <Minutes
+            view={data.minutes}
+            send={minutesCommand}
+            online={state === 'online'}
+            now={now}
+          />
+        )}
         {!data ? (
           <p className="loading">
             {state === 'loading'
@@ -403,7 +413,7 @@ export default function Beta() {
         <footer className="between">
           <p>
             {data?.planner
-              ? 'Dashboard locale · Codex per la fixture Invoice'
+              ? 'Dashboard locale · Codex per progetti di prova'
               : 'Solo su questo computer · Nessun provider esterno'}
           </p>
           <a href="/workspace">

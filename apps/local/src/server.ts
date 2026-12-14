@@ -7,6 +7,7 @@ import { z } from 'zod'
 import {
   Dashboard,
   DashboardStart,
+  FormatCommand,
   IntegrationDecision,
   ProjectId,
   Projection,
@@ -27,6 +28,7 @@ export function createServer(
   port: number,
   task?: TaskService,
   beta?: ReturnType<typeof dashboard>,
+  minutes?: import('./format.js').FormatService,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1024, exposeHeadRoutes: false })
   const host = '127.0.0.1:' + port
@@ -118,8 +120,22 @@ export function createServer(
       const schema: FastifySchema = {
         response: { 200: z.toJSONSchema(Dashboard, { target: 'draft-7' }) },
       }
-      routes.get(betaPath, { schema }, async (request) => beta.read(request.signal))
+      const snapshot = async (signal: AbortSignal) =>
+        Dashboard.parse({
+          ...(await beta.read(signal)),
+          ...(minutes && { minutes: minutes.view() }),
+        })
+      routes.get(betaPath, { schema }, async (request) => snapshot(request.signal))
       routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
+        const format = z.strictObject({ minutes: FormatCommand }).safeParse(request.body)
+        if (minutes && format.success) {
+          try {
+            await minutes.command(format.data.minutes)
+          } catch {
+            return reply.code(409).send({ code: 'conflict' })
+          }
+          return reply.send(await snapshot(request.signal))
+        }
         const command = DashboardStart.safeParse(request.body)
         if (command.success) {
           try {
@@ -128,7 +144,7 @@ export function createServer(
             if (error instanceof Conflict) return reply.code(409).send({ code: 'conflict' })
             throw error
           }
-          return reply.send(await beta.read(request.signal))
+          return reply.send(await snapshot(request.signal))
         }
         const decision = IntegrationDecision.safeParse(request.body)
         if (!decision.success) return reply.code(400).send({ code: 'invalid_decision' })
@@ -139,7 +155,7 @@ export function createServer(
           if (error instanceof Conflict) return reply.code(409).send({ code: 'conflict' })
           throw error
         }
-        return reply.send(await beta.read(request.signal))
+        return reply.send(await snapshot(request.signal))
       })
     })
   if (task) app.register(async (routes) => taskRoutes(routes, task, taskCookie))

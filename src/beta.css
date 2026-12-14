@@ -464,3 +464,26 @@
     width: 14px;
   }
 }
+.minutes {
+  background: var(--panel);
+  border: 1px solid var(--stroke);
+  padding: var(--space);
+  margin-bottom: var(--space);
+  border-radius: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.minutes > button {
+  justify-self: start;
+}
+.minutes summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.minutes pre {
+  overflow: auto;
+  max-height: 22rem;
+  padding: 1rem 0;
+  font-size: 13px;
+}

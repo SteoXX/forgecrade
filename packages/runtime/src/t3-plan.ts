@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { setTimeout } from 'node:timers/promises'
 import { z } from 'zod'
-import { CandidateReview, PlanTurn, type Job } from '@forgecrade/contracts'
+import { CandidateReview, PlanTurn, parseMinutesVerdict, type Job } from '@forgecrade/contracts'
 import { same, type Plan } from '@forgecrade/domain'
 import { withFixtureLock } from './fixture-lock.js'
 import { InvoiceRepository, agentBranch } from './invoice.js'
@@ -26,6 +26,20 @@ const row = z.object({
   projectId: PlanTurn.shape.projectId,
   threadId: PlanTurn.shape.threadId,
   latestRunId: PlanTurn.shape.runId.nullable(),
+})
+// A title is only a selector. Reject ambiguous identities even under unrelated titles.
+const threadList = z.array(row).transform((rows) => {
+  const threads = new Set<string>()
+  const owners = new Map<string, string>()
+  for (const item of rows) {
+    ensure(!threads.has(item.threadId))
+    threads.add(item.threadId)
+    if (item.latestRunId !== null) {
+      ensure(!owners.has(item.latestRunId))
+      owners.set(item.latestRunId, item.threadId)
+    }
+  }
+  return { rows, owners }
 })
 const detail = z.object({
   thread: row.extend({
@@ -48,7 +62,7 @@ const detail = z.object({
 })
 const intent = z.strictObject({
   version: z.literal(1),
-  key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review)$/),
+  key: z.string().regex(/^[0-9a-f-]{36}-(net-[12]|tax-[12]|total-[12]|review|minutes|inspect)$/),
   sha: PlanTurn.shape.inputSha,
   model: z.literal('gpt-6-luna'),
   dispatchVersion: z.literal(2).optional(),
@@ -71,7 +85,7 @@ export interface T3PlanPort {
   interval(worktree: string): { startedAt: number; completedAt: number }
 }
 
-function durable(path: string, value: unknown, replace = false) {
+export function durable(path: string, value: unknown, replace = false) {
   // Stage in the same directory. link publishes without overwriting an existing intent.
   const staging = path + '.' + randomUUID() + '.tmp'
   const fd = openSync(staging, 'wx', 0o600)
@@ -113,32 +127,21 @@ const producers = {
   summary: '',
 }
 
-export class T3InvoiceRepository extends InvoiceRepository {
+export class T3Turns {
   readonly #receipts: string
   #availability: Promise<void> | undefined
-
   constructor(
-    root: string,
+    private readonly root: string,
     private readonly port: T3PlanPort,
     private readonly lifetime: AbortSignal,
+    private readonly verifyAgentWorktree: (path: string, branch: string, sha: string) => void,
   ) {
-    super(root, lifetime)
     this.#receipts = join(root, 't3-receipts')
     mkdirSync(this.#receipts, { mode: 0o700, recursive: true })
     directory(this.#receipts)
   }
 
-  #intent(plan: Plan, key: string, sha: string) {
-    return intent.parse({
-      version: 1,
-      key: plan.seed.run + '-' + key,
-      sha,
-      model: 'gpt-6-luna',
-      ...(plan.seed.dispatchVersion && { dispatchVersion: plan.seed.dispatchVersion }),
-    })
-  }
-
-  #stored(binding: Intent) {
+  stored(binding: Intent) {
     const path = join(this.#receipts, binding.key)
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const result = receipt.parse(JSON.parse(receiptBytes(path + '.receipt')))
@@ -153,8 +156,8 @@ export class T3InvoiceRepository extends InvoiceRepository {
 
   async #verifyProject() {
     this.#availability ??= (async () => {
-      const probe = ['thread', 'list', '--project', this.toy.repo, '--json']
-      z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
+      const probe = ['thread', 'list', '--project', join(this.root, 'repo'), '--json']
+      threadList.parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
     })()
     try {
       await this.#availability
@@ -164,13 +167,14 @@ export class T3InvoiceRepository extends InvoiceRepository {
     }
   }
 
-  async #result(
+  async result(
     binding: Intent,
     message: string,
     signal: AbortSignal,
     recovering: boolean,
     check?: () => void,
   ) {
+    intent.parse(binding)
     const path = join(this.#receipts, binding.key)
     const file = path + '.receipt'
     let incomplete: string | undefined
@@ -185,7 +189,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
         if (!(error instanceof SyntaxError)) throw error
         incomplete = bytes
       }
-      if (incomplete === undefined) return this.#stored(binding)
+      if (incomplete === undefined) return this.stored(binding)
     }
 
     const title = 'forgecrade ' + binding.key + ' ' + binding.sha
@@ -222,7 +226,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
           [
             'thread',
             'start',
-            this.toy.repo,
+            join(this.root, 'repo'),
             message,
             '--title',
             title,
@@ -249,14 +253,15 @@ export class T3InvoiceRepository extends InvoiceRepository {
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(submit ? 150_000 : 15_000)])
     while (!deadline.aborted) {
-      const matches = z
-        .array(row)
-        .parse(
-          JSON.parse(
-            await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], deadline),
+      const { rows, owners } = threadList.parse(
+        JSON.parse(
+          await this.port.cli(
+            ['thread', 'list', '--project', join(this.root, 'repo'), '--json'],
+            deadline,
           ),
-        )
-        .filter((item) => item.title === title)
+        ),
+      )
+      const matches = rows.filter((item) => item.title === title)
       if (!submit && !matches.length) throw new Error('Unconfirmed T3 dispatch')
       ensure(matches.length <= 1)
       const found = matches[0]
@@ -279,10 +284,18 @@ export class T3InvoiceRepository extends InvoiceRepository {
             thread.pendingRequestCount === 0 &&
             error === null,
         )
+        // List and detail may straddle the start of a turn. A newly visible run
+        // must not already belong to a different thread in this same snapshot.
+        if (thread.latestRunId !== null) {
+          const owner = owners.get(thread.latestRunId)
+          ensure(
+            (owner === undefined || owner === found.threadId) &&
+              (found.latestRunId === null || found.latestRunId === thread.latestRunId),
+          )
+        }
         if (thread.status === 'completed') {
           ensure(thread.runCount === 1 && thread.branch === branch)
           const runId = PlanTurn.shape.runId.parse(thread.latestRunId)
-          if (found.latestRunId !== null) ensure(found.latestRunId === runId)
           const worktreePath = z.string().parse(thread.worktreePath)
           const worktree = PlanTurn.shape.worktree.parse(basename(worktreePath))
           ensure(worktreePath === join(this.port.worktrees, worktree))
@@ -306,6 +319,8 @@ export class T3InvoiceRepository extends InvoiceRepository {
               completedAt,
             },
           })
+          // Never persist arbitrary reviewer prose as a Minutes receipt.
+          if (binding.key.endsWith('-inspect')) parseMinutesVerdict(result.output, binding.sha)
           withFixtureLock(
             this.root,
             () => {
@@ -313,7 +328,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
               else if (incomplete !== undefined && receiptBytes(file) === incomplete) {
                 ensure(JSON.stringify(result).startsWith(incomplete))
                 durable(file, result, true)
-              } else ensure(same(this.#stored(binding), result))
+              } else ensure(same(this.stored(binding), result))
             },
             deadline,
           )
@@ -324,6 +339,30 @@ export class T3InvoiceRepository extends InvoiceRepository {
       await setTimeout(1000, undefined, { signal: deadline })
     }
     throw new Error('Unconfirmed T3 result')
+  }
+}
+export class T3InvoiceRepository extends InvoiceRepository {
+  readonly #receipts: string
+  readonly #turns: T3Turns
+
+  constructor(
+    root: string,
+    private readonly port: T3PlanPort,
+    private readonly lifetime: AbortSignal,
+  ) {
+    super(root, lifetime)
+    this.#receipts = join(root, 't3-receipts')
+    this.#turns = new T3Turns(root, port, lifetime, this.verifyAgentWorktree.bind(this))
+  }
+
+  #intent(plan: Plan, key: string, sha: string) {
+    return intent.parse({
+      version: 1,
+      key: plan.seed.run + '-' + key,
+      sha,
+      model: 'gpt-6-luna',
+      ...(plan.seed.dispatchVersion && { dispatchVersion: plan.seed.dispatchVersion }),
+    })
   }
 
   recoverPreparation(plan: Plan, job: Job, check: () => void) {
@@ -343,7 +382,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
     const { sha } = this.prepared(job)
     const binding = this.#intent(plan, key, sha)
     ensure(job.task !== 'summary')
-    const result = await this.#result(
+    const result = await this.#turns.result(
       binding,
       producers[job.task] +
         ' Do not edit any file. Reply with the integer alone, without units, Markdown or explanation.',
@@ -364,7 +403,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
       JSON.parse(readFileSync(join(this.#receipts, plan.seed.run + '-' + key + '.intent'), 'utf8')),
     )
     ensure(sent.sha === this.reviewedInput(review.sha))
-    const result = this.#stored(this.#intent(plan, key, sent.sha))
+    const result = this.#turns.stored(this.#intent(plan, key, sent.sha))
     return { ...review, turn: result.turn }
   }
 
@@ -380,7 +419,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
   override testedCandidate(plan: Plan) {
     const candidate = super.testedCandidate(plan)
     if (plan.candidate) {
-      const observed = this.#stored(this.#intent(plan, 'review', candidate.sha))
+      const observed = this.#turns.stored(this.#intent(plan, 'review', candidate.sha))
       ensure(
         same(observed.turn, plan.candidate.turn) &&
           observed.output === (plan.candidate.pass ? 'APPROVE ' : 'REJECT ') + candidate.sha,
@@ -402,14 +441,13 @@ export class T3InvoiceRepository extends InvoiceRepository {
       const binding = intent.parse(JSON.parse(readFileSync(path, 'utf8')))
       ensure(binding.key === plan.seed.run + '-' + key)
       const title = 'forgecrade ' + binding.key + ' ' + binding.sha
-      const rows = z
-        .array(row)
+      const rows = threadList
         .parse(
           JSON.parse(
             await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], signal),
           ),
         )
-        .filter((r) => r.title === title)
+        .rows.filter((r) => r.title === title)
       const found = rows[0]
       if (rows.length !== 1 || !found || !found.latestRunId) return false
       const { thread } = detail.parse(
@@ -438,7 +476,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
 
   async reviewCandidate(plan: Plan, signal: AbortSignal, check: () => void) {
     const { sha } = this.testedCandidate(plan)
-    const result = await this.#result(
+    const result = await this.#turns.result(
       this.#intent(plan, 'review', sha),
       `Independently verify the synthetic invoice at commit ${sha}. Read net.txt, tax.txt, and total.txt in your checkout. The expected net is 100 cents for four units at 25 cents and the tax is 22 percent of the net. Check that the total equals net plus tax. Make no changes. Your entire final answer must be APPROVE ${sha} if these checks pass or REJECT ${sha} if a check fails.`,
       AbortSignal.any([signal, this.lifetime]),

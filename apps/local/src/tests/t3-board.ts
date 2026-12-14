@@ -35,6 +35,8 @@ if (
     'index',
     'replace',
     'postindex',
+    'duplicate',
+    'claimed',
   ].includes(scenario ?? '')
 )
   throw new Error('Invalid controlled fixture configuration')
@@ -116,6 +118,23 @@ const peer: T3PlanPort = {
     }
     const ids = readdirSync(effects).map((name) => name.slice(0, -5))
     if (noun === 'thread' && verb === 'list') {
+      if (scenario === 'claimed')
+        return JSON.stringify(
+          ids.flatMap((id) => {
+            const item = load(id)
+            return [
+              { ...item, latestRunId: null },
+              { ...item, title: 'Other task', threadId: 'other-' + id },
+            ]
+          }),
+        )
+      if (scenario === 'duplicate' && ids[0]) {
+        const rows = ids.map(load)
+        return JSON.stringify([
+          ...rows,
+          { ...load(ids[0]), title: 'Unrelated task', latestRunId: null },
+        ])
+      }
       if (failPreflight) {
         failPreflight = false
         return '{}'
