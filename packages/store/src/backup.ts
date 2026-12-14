@@ -29,9 +29,13 @@ function inspect(db: DatabaseSync) {
   const keys = TaskReceipts.parse(
     db.prepare('SELECT key,hash FROM task_events ORDER BY sequence').all(),
   )
+  const registry = db.prepare('SELECT * FROM project_registry ORDER BY id').all()
+  const intake = db.prepare('SELECT * FROM project_events ORDER BY project,version').all()
   return BackupSummary.parse({
     version: schemaVersion(db),
-    fingerprint: digest(JSON.stringify({ projects, task, events, receipts, keys })),
+    fingerprint: digest(
+      JSON.stringify({ projects, task, events, receipts, keys, registry, intake }),
+    ),
     runs: projects.flatMap((p) =>
       p.runs.map((r) => ({ project: p.projectId, run: r.runId, status: r.status })),
     ),

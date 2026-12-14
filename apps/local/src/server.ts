@@ -1,3 +1,4 @@
+import { projectRoutes, projectsPath } from './project-routes.js'
 import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -29,6 +30,7 @@ export function createServer(
   task?: TaskService,
   beta?: ReturnType<typeof dashboard>,
   minutes?: import('./format.js').FormatService,
+  projects?: import('./projects.js').Projects,
 ) {
   const app = Fastify({ logger: false, bodyLimit: 1024, exposeHeadRoutes: false })
   const host = '127.0.0.1:' + port
@@ -57,11 +59,13 @@ export function createServer(
       return reply.code(403).send({ code: 'forbidden' })
     }
     const writeScope =
-      task && request.url === taskPath
-        ? 'task-v1'
-        : beta && request.url === betaPath
-          ? 'invoice-v1'
-          : null
+      projects && (request.url === projectsPath || request.url.startsWith(projectsPath + '/'))
+        ? 'projects-v1'
+        : task && request.url === taskPath
+          ? 'task-v1'
+          : beta && request.url === betaPath
+            ? 'invoice-v1'
+            : null
     if (writeScope && request.method === 'POST') {
       if (
         origin !== 'http://' + host ||
@@ -124,6 +128,7 @@ export function createServer(
         Dashboard.parse({
           ...(await beta.read(signal)),
           ...(minutes && { minutes: minutes.view() }),
+          ...(projects && { projectsEnabled: true }),
         })
       routes.get(betaPath, { schema }, async (request) => snapshot(request.signal))
       routes.post(betaPath, { schema, bodyLimit: 2048 }, async (request, reply) => {
@@ -158,6 +163,7 @@ export function createServer(
         return reply.send(await snapshot(request.signal))
       })
     })
+  if (projects) app.register(async (routes) => projectRoutes(routes, projects, betaCookie))
   if (task) app.register(async (routes) => taskRoutes(routes, task, taskCookie))
   const pages = [{ path: '/workspace', session: cookie, scopePath: '/api/' }]
   if (task) pages.push({ path: '/task', session: taskCookie, scopePath: taskPath })

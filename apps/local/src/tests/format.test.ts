@@ -441,3 +441,20 @@ test('Minutes rechecks the publication and its attribution after reading objects
   }
   assert.equal(current.view().status, 'delivered')
 })
+
+test('Minutes distinguishes a later draft from the delivered commit', async (t) => {
+  const { current, start, repo, service, git } = await fixture(t)
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  const result = await current.command({ ...gate, action: 'approve' })
+  assert.equal(result.status, 'delivered')
+  assert.equal(result.draftChanged, undefined)
+  writeFileSync(join(repo, 'format.mjs'), '// next local edit\n')
+  const view = service().view()
+  assert.equal(view.status, 'delivered')
+  assert.equal(view.draftChanged, true)
+  assert.equal(view.evidence?.candidate, gate.candidate)
+  assert.equal(git('rev-parse', formatRef), gate.candidate)
+})

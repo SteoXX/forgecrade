@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { execFile, spawnSync } from 'node:child_process'
+import { runNode } from '@forgecrade/runtime'
+import { spawnSync } from 'node:child_process'
 import {
   existsSync,
   lstatSync,
@@ -52,18 +53,26 @@ export function register(root: string) {
   writeFileSync(join(repo, 'format.mjs'), seed[0] + '// Local draft\n')
   return sha.parse(git(repo, ['rev-parse', 'HEAD']))
 }
-export function original(repo: string, base: string) {
+export function original(repo: string, base: string, historical = false) {
   directory(join(repo, '.git'))
   ensure(
     git(repo, ['rev-parse', '--show-toplevel']) === repo &&
       git(repo, ['symbolic-ref', 'HEAD']) === 'refs/heads/main' &&
       git(repo, ['rev-parse', 'HEAD']) === base &&
-      git(repo, ['remote']) === '' &&
+      git(repo, ['remote']) === '',
+  )
+  try {
+    ensure(
       git(repo, ['status', '--porcelain', '--ignored', '--untracked-files=all']) ===
         ' M format.mjs',
-  )
-  regular(join(repo, 'format.mjs'), seed[0] + '// Local draft\n')
-  regular(join(repo, 'format.test.mjs'), seed[1] ?? '')
+    )
+    regular(join(repo, 'format.mjs'), seed[0] + '// Local draft\n')
+    regular(join(repo, 'format.test.mjs'), seed[1] ?? '')
+    return { draftChanged: false }
+  } catch (error) {
+    if (!historical) throw error
+    return { draftChanged: true }
+  }
 }
 export function verifyTree(
   repo: string,
@@ -146,61 +155,7 @@ export async function runTests(repo: string, commit: string, signal?: AbortSigna
         { flag: 'wx' },
       )
     writeFileSync(join(stage, 'acceptance.mjs'), acceptance, { flag: 'wx' })
-    const run = (args: string[]) =>
-      new Promise<{ status: number; stdout: string }>((resolve) => {
-        signal?.throwIfAborted()
-        execFile(
-          '/usr/bin/bwrap',
-          [
-            '--die-with-parent',
-            '--unshare-all',
-            '--new-session',
-            '--clearenv',
-            '--ro-bind',
-            '/usr',
-            '/usr',
-            '--symlink',
-            'usr/bin',
-            '/bin',
-            '--symlink',
-            'usr/lib',
-            '/lib',
-            '--symlink',
-            'usr/lib64',
-            '/lib64',
-            '--dev',
-            '/dev',
-            '--proc',
-            '/proc',
-            '--ro-bind',
-            stage,
-            '/check',
-            '--chdir',
-            '/check',
-            '/usr/bin/prlimit',
-            '--cpu=4',
-            '--as=2147483648',
-            '--nproc=1024',
-            '--',
-            '/usr/bin/node',
-            ...args,
-          ],
-          {
-            cwd: stage,
-            env,
-            encoding: 'utf8',
-            signal,
-            timeout: 8000,
-            killSignal: 'SIGKILL',
-            maxBuffer: 65536,
-          },
-          (error, stdout) =>
-            resolve({
-              status: error ? (typeof error.code === 'number' ? error.code : -1) : 0,
-              stdout,
-            }),
-        ).stdin?.end()
-      })
+    const run = (args: string[]) => runNode(stage, args, signal)
     const test = await run(['--test', 'format.test.mjs'])
     const summary =
       test.stdout?.split('\n').filter((line) => /^# (tests|pass|fail) \d{1,4}$/.test(line)) ?? []

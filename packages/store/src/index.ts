@@ -1,3 +1,5 @@
+import { ProjectJournal } from './projects.js'
+export { ProjectJournal } from './projects.js'
 import { temporaryBackup } from './backup.js'
 import { decode, projection } from './projection.js'
 import { PlanJournal } from './plan.js'
@@ -23,6 +25,7 @@ export class Store {
   readonly version: number
   readonly journal: Journal
   readonly plans: PlanJournal
+  readonly projects: ProjectJournal
   constructor(
     private readonly path: string,
     private readonly clock: () => number = Date.now,
@@ -34,6 +37,7 @@ export class Store {
       schemaVersion(this.#db)
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL')
       this.version = migrate(this.#db)
+      this.projects = new ProjectJournal(this.#db, clock)
       this.plans = new PlanJournal(this.#db, clock)
       this.journal = new Journal(this.#db, clock)
     } catch (error) {

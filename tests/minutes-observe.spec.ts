@@ -100,8 +100,10 @@ test('Minutes · revisione sospesa conserva il diff e ritira i comandi', async (
   const panel = page.getByRole('region', { name: 'Minutes' })
   await expect(panel.getByRole('button', { name: 'Approva consegna locale' })).toBeEnabled()
   await panel.getByText('Diff del modulo e del test').press('Enter')
+  await panel.getByRole('button', { name: 'Approva consegna locale' }).focus()
   status = 'invalidated'
   await expect(panel.getByRole('status')).toContainText('Approvazione sospesa')
+  await expect(panel.getByRole('status')).toBeFocused()
   await expect(panel.getByRole('button')).toHaveCount(0)
   await expect(panel.locator('pre')).toHaveText(evidence.diff)
   await expect(panel.getByText(/SHA candidato/)).toContainText(candidate)

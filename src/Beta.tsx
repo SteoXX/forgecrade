@@ -1,5 +1,5 @@
 import { Minutes } from './Minutes'
-import { useCallback, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useRef, useState } from 'react'
 import {
   Activity,
   ArrowUpRight,
@@ -23,6 +23,7 @@ import { useDashboard } from './useDashboard'
 import { PlanReview } from './PlanReview'
 import './beta.css'
 
+const Projects = lazy(() => import('./Projects'))
 const connection = {
   loading: 'Lettura del registro…',
   online: 'Connesso · ogni 2 s',
@@ -334,6 +335,7 @@ type Selection = keyof typeof titles
 export default function Beta() {
   const { data, now, state, refresh, decide, runPlanCommand, notice, minutesCommand } =
     useDashboard()
+  const [projects, showProjects] = useState(false)
   const [compact, setCompact] = useState(false)
   const reopen = state === 'expired' || state === 'unknown'
   return (
@@ -353,11 +355,17 @@ export default function Beta() {
         <div className="between heading">
           <div>
             <div className="eyebrow">
-              <Activity /> Beta locale · Fixture sintetiche
+              <Activity /> Beta locale · {projects ? 'Progetti Git' : 'Fixture sintetiche'}
             </div>
             <h1>Attività locali</h1>
           </div>
           <div className="actions">
+            {data?.projectsEnabled && (
+              <Button variant="outline" onClick={() => showProjects((v) => !v)}>
+                <GitFork />
+                {projects ? 'Torna alle fixture' : 'Progetti Git'}
+              </Button>
+            )}
             <span role="status" className={state === 'online' ? 'positive' : 'warning'}>
               {connection[state]}
             </span>
@@ -387,28 +395,36 @@ export default function Beta() {
             {notice}
           </p>
         )}
-        {data?.minutes && (
-          <Minutes
-            view={data.minutes}
-            send={minutesCommand}
-            online={state === 'online'}
-            now={now}
-          />
-        )}
-        {!data ? (
-          <p className="loading">
-            {state === 'loading'
-              ? 'Lettura di task e piano…'
-              : 'Registro non disponibile. Verifica il servizio locale e aggiorna.'}
-          </p>
+        {projects ? (
+          <Suspense fallback={<p>Caricamento progetti…</p>}>
+            <Projects />
+          </Suspense>
         ) : (
-          <Board
-            data={data}
-            now={now}
-            state={state}
-            decide={decide}
-            runPlanCommand={runPlanCommand}
-          />
+          <>
+            {data?.minutes && (
+              <Minutes
+                view={data.minutes}
+                send={minutesCommand}
+                online={state === 'online'}
+                now={now}
+              />
+            )}
+            {!data ? (
+              <p className="loading">
+                {state === 'loading'
+                  ? 'Lettura di task e piano…'
+                  : 'Registro non disponibile. Verifica il servizio locale e aggiorna.'}
+              </p>
+            ) : (
+              <Board
+                data={data}
+                now={now}
+                state={state}
+                decide={decide}
+                runPlanCommand={runPlanCommand}
+              />
+            )}
+          </>
         )}
         <footer className="between">
           <p>

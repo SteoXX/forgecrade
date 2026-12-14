@@ -65,6 +65,7 @@ export const FormatView = z.strictObject({
   evidence: FormatEvidence.optional(),
   reviewer: PlanTurn.optional(),
   reason: MinutesReason.optional(),
+  draftChanged: z.literal(true).optional(),
   gate: FormatGate.optional(),
 })
 export type FormatView = z.infer<typeof FormatView>

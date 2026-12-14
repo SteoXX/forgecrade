@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useCallback, useRef } from 'react'
 import { formatBrief, type FormatCommand, type FormatView } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
@@ -35,6 +35,12 @@ export function Minutes({
 }) {
   const { status, project, evidence, gate, reviewer } = view
   const label = useRef<HTMLElement>(null)
+  const gateFocus = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return
+    return () => {
+      if (element.contains(document.activeElement)) label.current?.focus({ preventScroll: true })
+    }
+  }, [])
   function submit(command: FormatCommand) {
     label.current?.focus({ preventScroll: true })
     send(command)
@@ -105,6 +111,11 @@ export function Minutes({
           Review indipendente in sola lettura · <code>{reviewer.inputSha}</code>
         </p>
       )}
+      {view.draftChanged && (
+        <p className="warning">
+          La bozza locale è cambiata. Lo SHA e i test mostrati riguardano la revisione storica.
+        </p>
+      )}
       {view.reason && (
         <p>
           Veto del reviewer · {reasons[view.reason]} ({view.reason})
@@ -116,7 +127,7 @@ export function Minutes({
             Solo creazione locale di <code>{gate.destination}</code> · Scade alle{' '}
             {new Date(gate.expiresAt).toLocaleTimeString('it-IT')}
           </p>
-          <div className="actions">
+          <div className="actions" ref={gateFocus}>
             <Button
               disabled={!online || now >= gate.expiresAt}
               onClick={() => submit({ ...gate, action: 'approve' })}

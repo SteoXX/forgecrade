@@ -206,8 +206,10 @@ export const Dashboard = z.strictObject({
   schema: z.literal(1),
   planner: z.literal('t3').optional(),
   minutes: FormatView.optional(),
+  projectsEnabled: z.literal(true).optional(),
   task: BrowserTask,
   plan: BrowserPlan.nullable(),
 })
 export type Dashboard = z.infer<typeof Dashboard>
 export * from './format.js'
+export * from './intake.js'
