@@ -1,3 +1,4 @@
+import { PlannerReceipts } from './planner-receipts.js'
 import { suggest, verifySuggestion, peerSuggestion, type PeerSuggestion } from './suggestion.js'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -8,7 +9,6 @@ import {
   type IntakeCommand,
   type IntakeRun,
   type WorkStep,
-  type SuggestionResult,
 } from '@forgecrade/contracts'
 import {
   readyTasks,
@@ -25,6 +25,7 @@ import { performWork, verifyReceipts } from './work-provider.js'
 
 type Step = WorkStep['step']
 export class Workflows {
+  readonly receipts: PlannerReceipts
   private readonly root: string
   private active: { run: string; controller: AbortController; work: Promise<void> } | undefined
   constructor(
@@ -34,6 +35,7 @@ export class Workflows {
     readonly live: boolean,
     private peer: PeerSuggestion = peerSuggestion,
   ) {
+    this.receipts = new PlannerReceipts(journal, local.scope, lifetime)
     this.root = join(dirname(journal.databasePath), 'workflows')
     mkdirSync(this.root, { recursive: true, mode: 0o700 })
     directory(this.root)
@@ -165,13 +167,23 @@ export class Workflows {
       })
       .catch(async () => {
         controller.abort()
-        for (let n = 0; n < 12; n++) {
+        if (cmd.action === 'suggest') {
           try {
             const request = this.journal
               .read(this.local.scope, project)
               .state.runs.find((r) => r.id === run)
             if (request?.status === 'planning')
-              this.recordPlan(project, request, { issue: 'unconfirmed' })
+              this.receipts.reconcile(project, request, { issue: 'unconfirmed' })
+          } catch {
+            // Preserve any existing evidence. Observation can retry without dispatch.
+          }
+          return
+        }
+        for (let n = 0; n < 12; n++) {
+          try {
+            const request = this.journal
+              .read(this.local.scope, project)
+              .state.runs.find((r) => r.id === run)
             const current = request?.workflow
             if (current && ['running', 'approved'].includes(current.status))
               this.step(project, run, { kind: 'hold', reason: 'ambiguous' })
@@ -186,18 +198,10 @@ export class Workflows {
       })
     this.active = { run, controller, work }
   }
-  private recordPlan(project: string, run: IntakeRun, result: SuggestionResult['result']) {
-    const p = run.planning
-    if (!p) throw new Error('Missing reservation')
-    this.journal.suggested(this.local.scope, {
-      action: 'suggested',
-      project,
-      run: run.id,
-      id: p.id,
-      context: p.context,
-      token: p.token,
-      result,
-    })
+  observePlanning(project: string, run: IntakeRun) {
+    if (run.planning && this.journal.now() >= run.planning.expiresAt && this.active?.run === run.id)
+      this.active.controller.abort()
+    this.receipts.reconcile(project, run)
   }
   private async plan(project: string, id: string, signal: AbortSignal) {
     const { git, run } = this.context(project, id)
@@ -207,13 +211,15 @@ export class Workflows {
       signal.throwIfAborted()
       const current = this.context(project, id).run
       ensure(
-        current.status === 'planning' && sameWork(current.planning, p) && Date.now() < p.expiresAt,
+        current.status === 'planning' &&
+          sameWork(current.planning, p) &&
+          this.journal.now() < p.expiresAt,
       )
     }
     guard()
     const result = await suggest(project, git, p, signal, guard, this.peer)
     guard()
-    this.recordPlan(project, run, result)
+    this.receipts.reconcile(project, run, result)
   }
   async preview(project: string, run: IntakeRun) {
     try {
@@ -277,7 +283,7 @@ export class Workflows {
     }
   }
   recover(project: string, run: IntakeRun) {
-    if (run.status === 'planning') this.recordPlan(project, run, { issue: 'unconfirmed' })
+    if (this.active?.run !== run.id) this.receipts.reconcile(project, run, { issue: 'unconfirmed' })
     const flow = run.workflow
     if (!flow) return
     // No automatic re-dispatch after process loss, including an uncertain publication.
@@ -288,5 +294,6 @@ export class Workflows {
   }
   async wait() {
     await this.active?.work
+    await this.receipts.wait()
   }
 }

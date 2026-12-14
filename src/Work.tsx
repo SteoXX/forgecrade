@@ -215,10 +215,12 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
       <section className="work" aria-label="Stato del planner">
         <h3>{planning.mode === 't3' ? 'T3 · Codex' : 'Peer locale'} · Tentativo 1 di 1</h3>
         <p role="status">
-          {run.status === 'planning'
-            ? 'Analisi in sola lettura. Nessun worker avviato.'
-            : run.pending +
-              ' Nessun nuovo invio per questa richiesta. Crea una nuova richiesta per precisare il testo.'}
+          {run.plannerPersisting
+            ? 'Esito conservato. Registrazione in attesa. Nessun nuovo invio.'
+            : run.status === 'planning'
+              ? 'Analisi in sola lettura. Nessun worker avviato.'
+              : run.pending +
+                ' Nessun nuovo invio per questa richiesta. Crea una nuova richiesta per precisare il testo.'}
         </p>
       </section>
     )
@@ -273,6 +275,12 @@ export function Work({ run, scope, send, disabled, live }: WorkProps) {
             {JSON.stringify(plan.binding.selection.input)} →{' '}
             {JSON.stringify(plan.binding.selection.expected)}
           </code>
+        </p>
+      )}
+      {plan.nodes.some((n) => n.id === 'spaces') && (
+        <p>
+          Spazi · Elimina quelli esterni e riduce ogni sequenza interna di spazi bianchi a uno
+          spazio.
         </p>
       )}
       <ol>

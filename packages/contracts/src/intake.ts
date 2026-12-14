@@ -152,6 +152,7 @@ export const IntakeRun = z.strictObject({
     'workflow',
   ]),
   planning: Planning.optional(),
+  plannerPersisting: z.literal(true).optional(),
   previewBlocked: z.literal(true).optional(),
   selection: TextSelection.optional(),
   proposal: WorkPlan.optional(),

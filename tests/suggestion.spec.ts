@@ -10,6 +10,7 @@ import { textRepository, namespacesAvailable } from '../apps/local/dist/tests/pr
 test('Planner · suggerimento, digest, riavvio e decisione da altra scheda', async ({
   page,
 }, info) => {
+  test.setTimeout(55000)
   test.skip(!namespacesAvailable(), 'Requires Bubblewrap')
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-projects-'))
   const port = info.project.name === 'desktop' ? 4188 : 4189
@@ -63,19 +64,25 @@ test('Planner · suggerimento, digest, riavvio e decisione da altra scheda', asy
     await start()
     await open()
     await register('Books', 'test')
-    const ask = async (text: string) => {
+    const ask = async (text: string, criterion = '"  LuNa  BLU " → "luna  blu"') => {
       await panel.getByLabel('Richiesta originale').fill(text)
-      await panel.getByLabel('Criteri di accettazione').fill('"  LuNa  BLU " → "luna  blu"')
+      await panel.getByLabel('Criteri di accettazione').fill(criterion)
       await button('Avvia richiesta').press('Enter')
       await expect(button('Suggerisci con peer locale')).toBeDisabled()
       await detail.getByRole('checkbox', { name: /Autorizzo la lettura/ }).check()
       await button('Suggerisci con peer locale').press('Enter')
     }
-    for (const [request, issue] of [
+    for (const [request, issue, criterion] of [
+      [
+        'Togli gli spazi esterni e le lettere.',
+        'Operazione non univoca',
+        '"  Luna  Blu " → "Luna  Blu"',
+      ],
+      ['Compatta solo gli spazi interni.', 'Operazione non univoca', '"  Luna  Blu " → "Luna Blu"'],
       ['Sistema il testo.', 'Operazione non univoca'],
       ['Ordina i titoli per anno.', 'fuori dal profilo'],
     ] as const) {
-      await ask(request)
+      await ask(request, criterion)
       await expect(detail).toContainText(issue)
       await expect(button('Suggerisci con peer locale')).toHaveCount(0)
       await expect(button('Avvia piano locale')).toHaveCount(0)
@@ -83,6 +90,11 @@ test('Planner · suggerimento, digest, riavvio e decisione da altra scheda', asy
       expect(sample.snapshot()).toEqual(before)
       await button('Nuova richiesta').press('Enter')
     }
+    await ask('Togli gli spazi esterni e compatta quelli interni.', '"  Luna  Blu " → "Luna Blu"')
+    await expect(detail).toContainText('Elimina quelli esterni e riduce ogni sequenza interna')
+    await expect(button('Avvia piano locale')).toBeDisabled()
+    await fits()
+    await button('Nuova richiesta').press('Enter')
     await ask(
       'Per le etichette della biblioteca togli gli spazi esterni e converti il testo in minuscolo.',
     )

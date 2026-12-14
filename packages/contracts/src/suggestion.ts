@@ -8,7 +8,7 @@ const fields = {
   token: z.int().positive(),
   context: digest,
   role: z.literal('suggest'),
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   turns: z.literal(1),
 }
 export const Reservation = z.strictObject(fields)
@@ -45,6 +45,7 @@ export const SuggestionResult = z.strictObject({
   id: fields.id,
   token: fields.token,
   context: digest,
+  verifiedAt: z.int().nonnegative().optional(),
   result: z.union([
     z.strictObject({ issue: problem }),
     z.strictObject({

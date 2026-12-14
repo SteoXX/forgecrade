@@ -19,7 +19,12 @@ function check(value: unknown): asserts value {
   if (!value) throw new Conflict('Unconfirmed planner evidence')
 }
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex')
-export function plannerContext(scope: Scope, run: IntakeRun, cmd: Command) {
+export function plannerContext(
+  scope: Scope,
+  run: IntakeRun,
+  cmd: Command,
+  version: Reservation['version'] = 2,
+) {
   check(
     scope.identity &&
       scope.root &&
@@ -28,7 +33,7 @@ export function plannerContext(scope: Scope, run: IntakeRun, cmd: Command) {
       cmd.run === run.id,
   )
   return hash([
-    'suggest-v1',
+    'suggest-v' + version,
     scope.root,
     scope.identity,
     scope.id,
@@ -50,7 +55,7 @@ export function plannerContext(scope: Scope, run: IntakeRun, cmd: Command) {
 }
 export function suggestionDigest(planning: Planning, plan: WorkPlan) {
   return hash([
-    'preview-v1',
+    'preview-v' + planning.version,
     planning.context,
     planning.id,
     planning.token,
@@ -63,7 +68,7 @@ export function suggestionDigest(planning: Planning, plan: WorkPlan) {
 
 // Only a small vocabulary of text-formatting instructions can enter a provider prompt.
 // No user examples, identifiers, answers, filesystem paths or arbitrary text leave this boundary.
-const words = new Set(
+const legacyWords = new Set(
   (
     'per le la il lo un una gli i della del delle nel nelle di in da e poi prima quindi anche alla alle con solo soltanto tutti tutte ' +
     'etichette etichetta titoli titolo biblioteca scheda schede rubrica elenco catalogo testo testi riga righe parole lettere caratteri frase frasi ' +
@@ -71,20 +76,9 @@ const words = new Set(
     'converti trasforma metti rendi porta usa scrivi tutto minuscolo minuscole maiuscolo maiuscole sistema migliora formatta uniforma'
   ).split(' '),
 )
-export function plannerInput(run: IntakeRun) {
-  const text = run.request
-    .trim()
-    .toLowerCase()
-    .replace(/[.,;:!]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (
-    !text ||
-    run.request.length > 240 ||
-    run.question.trim() ||
-    text.split(' ').some((word) => !words.has(word))
-  )
-    return { issue: 'scope' } as const
+const words = new Set([...legacyWords, 'quelli'])
+// Frozen for replay of v1 reservations only.
+function grammarV1(text: string): Ops | undefined {
   const has = (p: RegExp) => p.test(text)
   const trim = has(/\b(esterni|iniziali e finali|finali e iniziali)\b/)
   const compact = has(/\b(compatta|normalizza|riduci|comprimi)\b/)
@@ -100,11 +94,69 @@ export function plannerInput(run: IntakeRun) {
     (has(/\b(interni|doppi|multipli|ripetuti|singoli)\b/) && !compact) ||
     (!trim && !compact && !lower && !upper)
   )
-    return { issue: 'unclear' } as const
+    return undefined
   const ops: Ops = []
   if (compact) ops.push('spaces')
   else if (trim) ops.push('trim')
   if (lower || upper) ops.push(lower ? 'lower' : 'upper')
+  return ops
+}
+
+// Grammar v2 consumes the entire request. In particular, "spaces" requires
+// explicit permission for both removing outer and collapsing inner whitespace.
+const context =
+  /^(?:per (?:le etichette|i titoli|le schede|le righe)(?: della (?:biblioteca|rubrica)| del (?:catalogo|testo))?),? /
+const outer =
+  /^(?:rimuovi|togli|elimina|taglia) (?:gli )?spazi (?:esterni|iniziali e finali|finali e iniziali)$/
+const onlyOuter =
+  /^(?:rimuovi|togli|elimina|taglia) (?:solo|soltanto) (?:gli )?spazi (?:esterni|iniziali e finali|finali e iniziali)$/
+const inner = /^(?:compatta|comprimi) (?:gli spazi|quelli) interni$/
+const letterCase =
+  /^(?:converti|trasforma|metti|porta|scrivi) (?:(?:il testo|i titoli|le etichette|tutto) )?in (minuscolo|maiuscolo)$/
+function grammarV2(text: string): Ops | undefined {
+  const body = text.replace(context, '')
+  // An "e" between the two ends of the string is part of the qualifier.
+  const clauses = body.split(
+    / (?:e |e poi |e quindi |poi |quindi )(?=rimuovi |togli |elimina |taglia |compatta |comprimi |converti |trasforma |metti |porta |scrivi )/,
+  )
+  const ops: Ops = []
+  const first = clauses[0] ?? ''
+  if (outer.test(first) || (clauses.length === 1 && onlyOuter.test(first))) {
+    clauses.shift()
+    if (outer.test(first) && inner.test(clauses[0] ?? '')) {
+      clauses.shift()
+      ops.push('spaces')
+    } else ops.push('trim')
+  }
+  if (clauses.length) {
+    const match = letterCase.exec(clauses.shift() ?? '')
+    if (!match) return undefined
+    ops.push(match[1] === 'minuscolo' ? 'lower' : 'upper')
+  }
+  return !clauses.length && ops.length ? ops : undefined
+}
+
+export function plannerInput(run: IntakeRun) {
+  const legacy = run.planning?.version === 1
+  const raw = run.request.trim().toLowerCase().replace(/\s+/g, ' ')
+  const text = legacy
+    ? raw
+        .replace(/[.,;:!]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : raw.replace(/[.!]$/, '')
+  if (
+    !text ||
+    run.request.length > 240 ||
+    run.question.trim() ||
+    text
+      .replace(/,/g, '')
+      .split(' ')
+      .some((word) => !(legacy ? legacyWords : words).has(word))
+  )
+    return { issue: 'scope' } as const
+  const ops = legacy ? grammarV1(text) : grammarV2(text)
+  if (!ops) return { issue: 'unclear' } as const
   const criterion = run.criteria.trim() || run.answers[0]?.answer.trim() || ''
   const match =
     /^"([A-Za-z0-9 À-ÖØ-öø-ÿ-]{1,80})"\s*(?:->|→)\s*"([A-Za-z0-9 À-ÖØ-öø-ÿ-]{0,80})"$/u.exec(
@@ -133,7 +185,7 @@ export function openPlanning(
       !run.selection &&
       run.status === 'ready' &&
       run.profile === 'test' &&
-      reservation.context === plannerContext(scope, run, cmd) &&
+      reservation.context === plannerContext(scope, run, cmd, reservation.version) &&
       reservation.id !== run.id &&
       reservation.id !== cmd.key,
   )
@@ -158,6 +210,12 @@ export function finishPlanning(run: IntakeRun, data: SuggestionResult, at: numbe
       p.id === data.id &&
       at >= p.startedAt,
   )
+  const verifiedAt = data.verifiedAt ?? at
+  check(
+    (p.version === 1) === (data.verifiedAt === undefined) &&
+      verifiedAt >= p.startedAt &&
+      verifiedAt <= at,
+  )
   const { result } = data
   const input = plannerInput(run)
   if ('issue' in result) {
@@ -168,7 +226,7 @@ export function finishPlanning(run: IntakeRun, data: SuggestionResult, at: numbe
   }
   check(
     !('issue' in input) &&
-      at < p.expiresAt &&
+      verifiedAt < p.expiresAt &&
       sameWork(result.suggestion.ops, input.selection.operations) &&
       sameWork(result.selection, input.selection) &&
       result.plan.binding?.source === 'standard',
@@ -180,7 +238,7 @@ export function finishPlanning(run: IntakeRun, data: SuggestionResult, at: numbe
       turn.inputSha === run.sha &&
         turn.startedAt >= p.startedAt &&
         turn.completedAt >= turn.startedAt &&
-        turn.completedAt <= at,
+        turn.completedAt <= verifiedAt,
     )
     p.turn = turn
   }

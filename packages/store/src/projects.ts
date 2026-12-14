@@ -55,8 +55,19 @@ export class ProjectJournal {
   read(root: string, id: string) {
     return readProject(this.db, root, id)
   }
+  now() {
+    return this.clock()
+  }
   suggested(root: string, data: SuggestionResult) {
-    return this.write(() => this.append(root, data))
+    return this.write(() => {
+      const { events, state } = this.read(root, data.project)
+      const prior = events.find((e) => e.data.action === 'suggested' && e.data.run === data.run)
+      if (prior) {
+        if (!isDeepStrictEqual(prior.data, data)) throw new Conflict('Different planner outcome')
+        return state
+      }
+      return this.append(root, data)
+    })
   }
   step(root: string, project: string, run: string, make: (at: number) => WorkStep['step']) {
     return this.write(() => {
@@ -112,7 +123,7 @@ export class ProjectJournal {
           ...cmd,
           reservation: {
             role: 'suggest',
-            version: 1,
+            version: 2,
             turns: 1,
             id: randomUUID(),
             token: randomInt(1, 2147483647),

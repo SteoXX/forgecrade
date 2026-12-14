@@ -376,7 +376,8 @@ function Project({ data, disabled, send }: { data: ProjectView; disabled: boolea
             <option value="">Nuova richiesta</option>
             {data.runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.id.slice(0, 8)} · {r.branch} · {statuses[r.status]}
+                {r.id.slice(0, 8)} · {r.branch} ·{' '}
+                {r.plannerPersisting ? 'Salvataggio in attesa' : statuses[r.status]}
               </option>
             ))}
           </select>
@@ -503,7 +504,9 @@ function Run({
   const profile = run.profile
   return (
     <section className="project-run" aria-label="Dettaglio richiesta">
-      <h3 aria-live="polite">{statuses[run.status]}</h3>
+      <h3 aria-live="polite">
+        {run.plannerPersisting ? 'Salvataggio in attesa' : statuses[run.status]}
+      </h3>
       <p className="actions">
         <GitBranch />
         {run.branch} · {priorities[run.priority]} · {run.seconds} s

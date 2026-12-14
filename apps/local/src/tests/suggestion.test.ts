@@ -1,13 +1,14 @@
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WorkGit } from '../work-git.js'
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { IntakeCommand, parseSuggestion, workFiles } from '@forgecrade/contracts'
-import { projectState, selectionIssue } from '@forgecrade/domain'
+import { IntakeCommand, SuggestionResult, parseSuggestion, workFiles } from '@forgecrade/contracts'
+import { projectState, selectionIssue, plannerContext, suggestionDigest } from '@forgecrade/domain'
 import { LocalProjects } from '@forgecrade/runtime'
 import { Store } from '@forgecrade/store'
 import { Projects } from '../projects.js'
@@ -22,12 +23,14 @@ async function setup(
   text = request,
   criterion = criteria,
   peer: PeerSuggestion = peerSuggestion,
+  clock = Date.now,
 ) {
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-suggest-'))
   const sample = textRepository(root, 'Books')
-  const store = new Store(join(root, 'state.sqlite'))
+  const store = new Store(join(root, 'state.sqlite'), clock)
   const git = new LocalProjects(root, root)
-  const signal = new AbortController().signal
+  const controller = new AbortController()
+  const signal = controller.signal
   const calls: string[] = []
   const service: Projects = new Projects(store.projects, git, signal, false, (value) => {
     const p = current()?.planning
@@ -69,6 +72,7 @@ async function setup(
   const ask = { ...scope(), action: 'suggest', mode: 'local', run, sha, files: workFiles } as const
   const cmd = IntakeCommand.parse(ask)
   return {
+    controller,
     service,
     store,
     signal,
@@ -177,6 +181,15 @@ test('one planner reservation, exact preview and digest survive restart before e
   }
 })
 for (const [text, criterion, issue] of [
+  ['Togli gli spazi esterni e le lettere.', '"  Luna  Blu " → "Luna  Blu"', 'unclear'],
+  ['Compatta solo gli spazi interni.', '"  Luna  Blu " → "Luna Blu"', 'unclear'],
+  ['Compatta gli spazi.', '"  Luna  Blu " → "Luna Blu"', 'unclear'],
+  [
+    'Togli solo gli spazi esterni e compatta quelli interni.',
+    '"  Luna  Blu " → "Luna Blu"',
+    'unclear',
+  ],
+  ['Converti il testo in minuscolo e togli gli spazi esterni.', criteria, 'unclear'],
   ['Sistema il testo.', criteria, 'unclear'],
   ['Ordina i titoli per anno.', criteria, 'scope'],
   [request, '"  LuNa  BLU " → "LUNA BLU"', 'example'],
@@ -296,4 +309,172 @@ test('prior whitespace clarification still replays and trim can now return the e
   await service.command(project, cmd)
   await service.wait()
   assert.deepEqual(record().state.runs[0]?.selection, selection)
+})
+
+test('explicit outer and inner clauses compose in order with a case change', async (t) => {
+  const { service, project, cmd, calls, current } = await setup(
+    t,
+    'Elimina gli spazi iniziali e finali e comprimi gli spazi interni poi converti il testo in maiuscolo.',
+    '"  Luna  Blu " → "LUNA BLU"',
+  )
+  await service.command(project, cmd)
+  await service.wait()
+  assert.deepEqual(current()?.selection?.operations, ['spaces', 'upper'])
+  assert.equal(calls.length, 1)
+})
+
+test('replay applies the recorded grammar even when a legacy partial match would now be refused', async (t) => {
+  const { service, project, cmd, record, git } = await setup(
+    t,
+    'Togli gli spazi esterni.',
+    '" Luna " → "Luna"',
+  )
+  await service.command(project, cmd)
+  await service.wait()
+  for (const version of [1, 2] as const) {
+    const { events, entry } = record()
+    const scope = { ...entry, root: git.scope }
+    const start = events[1]?.data,
+      ask = events[2]?.data,
+      end = events[3]?.data
+    assert.ok(
+      start?.action === 'start' &&
+        ask?.action === 'suggest' &&
+        end?.action === 'suggested' &&
+        'plan' in end.result,
+    )
+    assert.ok('reservation' in ask)
+    assert.equal(ask.reservation.version, 2)
+    start.request = 'Togli gli spazi esterni e le lettere.'
+    const ready = projectState(scope, events.slice(0, 2)).runs[0]
+    assert.ok(ready)
+    ask.reservation.version = version
+    ask.reservation.context = plannerContext(scope, ready, ask, version)
+    end.context = ask.reservation.context
+    const p = projectState(scope, events.slice(0, 3)).runs[0]?.planning
+    assert.ok(p)
+    end.result.digest = suggestionDigest(p, end.result.plan)
+    if (version === 1) {
+      delete end.verifiedAt
+      assert.equal(projectState(scope, events).runs[0]?.planning?.digest, end.result.digest)
+    } else assert.throws(() => projectState(scope, events))
+  }
+})
+
+for (const kind of ['short', 'long', 'restart'] as const)
+  test('planner persists one verified receipt under SQLite contention: ' + kind, async (t) => {
+    let now = Date.now()
+    let writer: DatabaseSync
+    const { store, service, project, cmd, current, calls, record, controller, git } = await setup(
+      t,
+      request,
+      criteria,
+      (text) => {
+        writer.exec('BEGIN IMMEDIATE')
+        return peerSuggestion(text)
+      },
+      () => now,
+    )
+    writer = new DatabaseSync(store.projects.databasePath)
+    let final = service
+    let receipt: SuggestionResult
+    let file: string
+    try {
+      await service.command(project, cmd)
+      file = store.projects.databasePath + '.suggest-' + current()?.planning?.id + '.json'
+      for (let i = 0; !existsSync(file) && i < 300; i++) await delay(10)
+      receipt = SuggestionResult.parse(JSON.parse(readFileSync(file, 'utf8')))
+      assert.equal(receipt.verifiedAt, now)
+      assert.equal(current()?.status, 'planning')
+      if (kind === 'long') await delay(1350)
+      if (kind !== 'short') now += 180001
+      if (kind === 'restart') {
+        controller.abort()
+        await service.wait()
+        final = new Projects(store.projects, git, new AbortController().signal)
+        final.recover()
+        final.recover()
+      }
+      const views = await Promise.all([
+        final.read(project),
+        final.command(project, cmd),
+        final.read(project),
+      ])
+      for (const view of views) assert.equal(view.runs[0]?.plannerPersisting, true)
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), receipt)
+    } finally {
+      writer.close()
+    }
+    await final.wait()
+    assert.ok('digest' in receipt.result)
+    assert.equal(current()?.planning?.digest, receipt.result.digest)
+    assert.equal(current()?.status, 'ready')
+    assert.equal(existsSync(file), false)
+    // Process loss just after COMMIT can leave an identical receipt next to the journal.
+    writeFileSync(file, JSON.stringify(receipt))
+    final.recover()
+    assert.equal(existsSync(file), false)
+    assert.throws(() =>
+      store.projects.suggested(git.scope, { ...receipt, result: { issue: 'unconfirmed' } }),
+    )
+    assert.equal(record().events.filter((e) => e.data.action === 'suggested').length, 1)
+    assert.equal(calls.length, 1)
+    assert.equal(current()?.workflow, undefined)
+    const backup = store.backup()
+    try {
+      backup.restore()
+    } finally {
+      backup.dispose()
+    }
+  })
+
+test('observation closes an expired intent once, even without restarting the server', async (t) => {
+  let now = Date.now()
+  const { store, service, git, project, cmd, current, record, calls } = await setup(
+    t,
+    request,
+    criteria,
+    peerSuggestion,
+    () => now,
+  )
+  store.projects.command(git.scope, cmd, () => {})
+  now += 179999
+  assert.equal((await service.read(project)).runs[0]?.status, 'planning')
+  now++
+  for (const view of await Promise.all([
+    service.read(project),
+    service.read(project),
+    service.command(project, cmd),
+  ])) {
+    assert.equal(view.runs[0]?.status, 'needs_input')
+    assert.equal(view.runs[0]?.planning?.issue, 'unconfirmed')
+  }
+  assert.equal(current()?.workflow, undefined)
+  assert.equal(record().events.filter((e) => e.data.action === 'suggested').length, 1)
+  assert.equal(calls.length, 0)
+})
+
+test('recovery requires the same intent and verification strictly before expiry', async (t) => {
+  const { store, service, project, cmd, current, record, calls, git } = await setup(t)
+  await service.command(project, cmd)
+  await service.wait()
+  const p = current()?.planning
+  const { entry, events } = record()
+  const last = events.at(-1)
+  assert.ok(p && last?.data.action === 'suggested')
+  const file = store.projects.databasePath + '.suggest-' + p.id + '.json'
+  writeFileSync(file, JSON.stringify({ ...last.data, context: '0'.repeat(64) }))
+  assert.throws(() => service.recover(), /receipt mismatch/)
+  assert.equal(existsSync(file), true)
+  assert.equal(calls.length, 1)
+  last.at = p.expiresAt + 1
+  for (const time of [undefined, p.startedAt - 1, p.expiresAt, last.at + 1]) {
+    last.data.verifiedAt = time
+    assert.throws(() => projectState({ ...entry, root: git.scope }, events))
+  }
+  last.data.verifiedAt = p.expiresAt - 1
+  assert.equal(
+    projectState({ ...entry, root: git.scope }, events).runs[0]?.planning?.digest,
+    p.digest,
+  )
 })

@@ -1,3 +1,4 @@
+import { busy } from './planner-receipts.js'
 import type { PeerSuggestion } from './suggestion.js'
 import { Workflows } from './workflow.js'
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs'
@@ -19,14 +20,6 @@ import type { ProjectJournal } from '@forgecrade/store'
 const interrupted = { exit: -1, durationMs: 0, outcome: 'interrupted' } as const
 const receipt = ProjectResult.extend({ root: Registration.shape.root, sha: LocalBranch.shape.sha })
 type Inputs = Awaited<ReturnType<LocalProjects['inputs']>>
-function busy(error: unknown) {
-  return (
-    error instanceof Error &&
-    'errcode' in error &&
-    typeof error.errcode === 'number' &&
-    (error.errcode & 255) === 5
-  )
-}
 export class Projects {
   private readonly active = new Set<Promise<void>>()
   private readonly failed = new Set<string>()
@@ -66,7 +59,11 @@ export class Projects {
       this.git.identify(entry.name, entry.identity)
     }
     validate()
-    return { repo, branches, validate, state: this.journal.read(this.git.scope, id).state }
+    let state = this.journal.read(this.git.scope, id).state
+    const planning = state.runs.filter((run) => run.status === 'planning')
+    for (const run of planning) this.workflows.observePlanning(id, run)
+    if (planning.length) state = this.journal.read(this.git.scope, id).state
+    return { repo, branches, validate, state }
   }
   async read(id: string) {
     const { state, branches } = await this.open(id, this.deadline())
@@ -76,9 +73,16 @@ export class Projects {
     const verified = new Set<string>()
     for (const run of preview) if (await this.workflows.preview(id, run)) verified.add(run.id)
     const current = gated || preview.length ? this.journal.read(this.git.scope, id).state : state
-    for (const run of current.runs)
+    for (const run of current.runs) {
+      if (
+        run.status === 'planning' &&
+        run.planning &&
+        this.workflows.receipts.saving(run.planning.id)
+      )
+        run.plannerPersisting = true
       if (run.status === 'ready' && run.planning?.digest && !verified.has(run.id))
         run.previewBlocked = true
+    }
     const reviewed = current.runs.find((run) => run.id === gated?.id)?.workflow
     if (diff && reviewed?.status === 'gate' && reviewed.gate?.id === gated?.workflow?.gate?.id)
       reviewed.diff = diff
