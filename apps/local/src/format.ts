@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { fstatSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -19,7 +20,7 @@ import {
   directory,
   durable,
   ensure,
-  withFixtureLock,
+  withFixtureLockAsync,
   type T3PlanPort,
 } from '@forgecrade/runtime'
 import {
@@ -102,6 +103,35 @@ export class FormatService {
       dispatchVersion: 2,
     } as const
   }
+  // The caller holds the Minutes directory lease. Re-read all persisted
+  // inputs after yielding to the isolated runner, before allowing any effect.
+  private async checkCommit(p: Project, sha: string, fd: number) {
+    const snapshot = () => ({
+      project: this.project(),
+      start: this.read('start', FormatStart),
+      gate: this.read('gate', FormatGate),
+      evidence: this.read('evidence', FormatEvidence),
+      review: this.read('review', review),
+      choice: this.read('decision', decision),
+      failed: this.read('failed', z.literal(true)),
+    })
+    const before = snapshot()
+    ensure(
+      isDeepStrictEqual(p, before.project) &&
+        !before.choice &&
+        !before.failed &&
+        before.start?.run === p.run &&
+        before.start.base === p.base,
+    )
+    const result = await this.testCommit(this.repo, sha, this.signal)
+    this.signal.throwIfAborted()
+    const held = fstatSync(fd, { bigint: true })
+    const current = statSync(directory(this.root), { bigint: true })
+    ensure(
+      held.dev === current.dev && held.ino === current.ino && isDeepStrictEqual(before, snapshot()),
+    )
+    return result
+  }
   private async execute(p: Project) {
     const request = this.read('start', FormatStart)
     ensure(request?.run === p.run && request.base === p.base)
@@ -127,18 +157,29 @@ export class FormatService {
     const path = join(this.port('minutes').worktrees, implementation.turn.worktree)
     if (existing) verifyCandidate(path, p.base, existing.candidate, existing.diff)
     const result = existing ?? candidate(this.root, path, p.base)
-    const test = this.testCommit(this.repo, result.candidate)
-    const evidence = FormatEvidence.parse({
-      ...result,
-      implementation: implementation.turn,
-      exit: test.exit,
-      output: test.output,
-    })
-    this.put('evidence', evidence)
-    if (!test.accepted) {
-      this.put('failed', true)
-      return
-    }
+    const evidence = await withFixtureLockAsync(
+      this.root,
+      async (fd) => {
+        const test = await this.checkCommit(p, result.candidate, fd)
+        const stored = this.turns('minutes').stored(this.binding(p, 'minutes', p.base))
+        ensure(isDeepStrictEqual(stored, implementation))
+        verifyCandidate(path, p.base, result.candidate, result.diff)
+        const evidence = FormatEvidence.parse({
+          ...result,
+          implementation: implementation.turn,
+          exit: test.exit,
+          output: test.output,
+        })
+        this.put('evidence', evidence)
+        if (!test.accepted) {
+          this.put('failed', true)
+          return
+        }
+        return evidence
+      },
+      this.signal,
+    )
+    if (!evidence) return
     const sha = result.candidate
     const reviewer = await this.turns('inspect').result(
       this.binding(p, 'inspect', sha),
@@ -175,8 +216,9 @@ export class FormatService {
   }
   private verify(p: Project, e: z.infer<typeof FormatEvidence>) {
     const start = this.read('start', FormatStart)
+    this.signal.throwIfAborted()
     ensure(
-      this.project()?.run === p.run &&
+      isDeepStrictEqual(this.project(), p) &&
         e.exit === 0 &&
         start?.run === p.run &&
         start.base === p.base,
@@ -205,28 +247,42 @@ export class FormatService {
     )
   }
   view(): FormatView {
+    const view: FormatView = { status: 'paused' }
     try {
-      const p = this.project()
+      const p = this.read('registry', registry)
       if (!p) return { status: 'empty' }
-      const view: FormatView = { status: 'registered', project: { run: p.run, base: p.base } }
-      if (!this.read('start', FormatStart)) return view
+      view.project = { run: p.run, base: p.base }
+      const choice = this.read('decision', decision)
+      if (choice?.action === 'approve') view.status = 'uncertain'
       const evidence = this.read('evidence', FormatEvidence)
       if (evidence) view.evidence = evidence
       const reviewer = this.read('review', review)
       if (reviewer) view.reviewer = reviewer.turn
+      ensure(isDeepStrictEqual(p, this.project()))
+      if (!choice) view.status = 'registered'
+      if (!this.read('start', FormatStart)) return view
       const gate = this.read('gate', FormatGate)
-      const choice = this.read('decision', decision)
       if (this.active) view.status = 'running'
       else if (this.read('failed', z.literal(true))) view.status = 'failed'
       else if (choice?.action === 'reject') view.status = 'rejected'
       else if (choice) {
         ensure(
-          gate?.candidate === choice.candidate &&
+          !!gate &&
+            evidence?.candidate === choice.candidate &&
+            reviewer?.pass === true &&
+            reviewer.turn.inputSha === choice.candidate &&
+            isDeepStrictEqual(gate, {
+              run: choice.run,
+              base: choice.base,
+              candidate: choice.candidate,
+              expiresAt: choice.expiresAt,
+              destination: choice.destination,
+            }) &&
             choice.run === p.run &&
             choice.base === p.base &&
             choice.at < choice.expiresAt,
         )
-        confirm(this.repo, p.run, choice.candidate)
+        confirm(this.repo, p.run, choice.candidate, p.base)
         view.status = 'delivered'
       } else if (
         !gate ||
@@ -244,14 +300,24 @@ export class FormatService {
       }
       return view
     } catch {
-      return { status: 'paused' }
+      return { ...view, status: view.status === 'uncertain' ? 'uncertain' : 'paused' }
     }
   }
-  command(input: FormatCommand) {
+  async command(input: FormatCommand) {
     const cmd = FormatCommand.parse(input)
-    withFixtureLock(
+    await withFixtureLockAsync(
       this.root,
-      () => {
+      async (fd) => {
+        if (cmd.action === 'observe') {
+          const choice = this.read('decision', decision)
+          ensure(
+            choice?.action === 'approve' &&
+              choice.run === cmd.run &&
+              choice.base === cmd.base &&
+              choice.candidate === cmd.candidate,
+          )
+          return // view() below observes Git without running or publishing anything.
+        }
         const p = this.project()
         if (cmd.action === 'register') {
           if (!p) {
@@ -302,7 +368,12 @@ export class FormatService {
           this.verify(p, evidence)
           const reviewer = this.read('review', review)
           ensure(!!reviewer && gate.expiresAt === reviewer.turn.completedAt + approvalLifetimeMs)
-          const test = this.testCommit(this.repo, evidence.candidate)
+          const test = await this.checkCommit(p, evidence.candidate, fd)
+          ensure(
+            this.view().status === 'review' &&
+              isDeepStrictEqual(this.read('gate', FormatGate), gate) &&
+              isDeepStrictEqual(this.read('evidence', FormatEvidence), evidence),
+          )
           ensure(test.accepted && test.exit === evidence.exit && test.output === evidence.output)
           this.verify(p, evidence)
         }
@@ -311,7 +382,7 @@ export class FormatService {
         this.put('decision', { ...cmd, at })
         if (cmd.action === 'approve') {
           ensure(Date.now() < gate.expiresAt)
-          publish(this.repo, p.run, p.base, gate.candidate, gate.expiresAt)
+          publish(this.repo, p.run, p.base, gate.candidate, gate.expiresAt, fd)
         }
       },
       this.signal,

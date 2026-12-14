@@ -1,4 +1,6 @@
-import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { execFile, spawnSync } from 'node:child_process'
 import {
   existsSync,
   lstatSync,
@@ -29,7 +31,7 @@ function git(
   const result = spawnSync('/usr/bin/git', [...gitOptions, ...identity, ...args], {
     cwd: directory(cwd),
     input,
-    env: { ...env, ...extra, GIT_NO_REPLACE_OBJECTS: '1' },
+    env: { ...env, ...extra, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 65536,
@@ -134,7 +136,7 @@ for(let m=0;m<6000;m++){
  const pad=n=>String(n).padStart(2,'0')
  assert.equal(formatMinutes(m),pad(Math.floor(m/60))+':'+pad(m%60))
 }`
-export function runTests(repo: string, commit: string) {
+export async function runTests(repo: string, commit: string, signal?: AbortSignal) {
   const stage = mkdtempSync(join(repo, '..', '.tests-'))
   try {
     for (const name of files)
@@ -145,56 +147,65 @@ export function runTests(repo: string, commit: string) {
       )
     writeFileSync(join(stage, 'acceptance.mjs'), acceptance, { flag: 'wx' })
     const run = (args: string[]) =>
-      spawnSync(
-        '/usr/bin/bwrap',
-        [
-          '--die-with-parent',
-          '--unshare-all',
-          '--new-session',
-          '--clearenv',
-          '--ro-bind',
-          '/usr',
-          '/usr',
-          '--symlink',
-          'usr/bin',
-          '/bin',
-          '--symlink',
-          'usr/lib',
-          '/lib',
-          '--symlink',
-          'usr/lib64',
-          '/lib64',
-          '--dev',
-          '/dev',
-          '--proc',
-          '/proc',
-          '--ro-bind',
-          stage,
-          '/check',
-          '--chdir',
-          '/check',
-          '/usr/bin/prlimit',
-          '--cpu=4',
-          '--as=2147483648',
-          '--nproc=1024',
-          '--',
-          '/usr/bin/node',
-          ...args,
-        ],
-        {
-          cwd: stage,
-          env,
-          encoding: 'utf8',
-          timeout: 8000,
-          killSignal: 'SIGKILL',
-          maxBuffer: 65536,
-        },
-      )
-    const test = run(['--test', 'format.test.mjs'])
+      new Promise<{ status: number; stdout: string }>((resolve) => {
+        signal?.throwIfAborted()
+        execFile(
+          '/usr/bin/bwrap',
+          [
+            '--die-with-parent',
+            '--unshare-all',
+            '--new-session',
+            '--clearenv',
+            '--ro-bind',
+            '/usr',
+            '/usr',
+            '--symlink',
+            'usr/bin',
+            '/bin',
+            '--symlink',
+            'usr/lib',
+            '/lib',
+            '--symlink',
+            'usr/lib64',
+            '/lib64',
+            '--dev',
+            '/dev',
+            '--proc',
+            '/proc',
+            '--ro-bind',
+            stage,
+            '/check',
+            '--chdir',
+            '/check',
+            '/usr/bin/prlimit',
+            '--cpu=4',
+            '--as=2147483648',
+            '--nproc=1024',
+            '--',
+            '/usr/bin/node',
+            ...args,
+          ],
+          {
+            cwd: stage,
+            env,
+            encoding: 'utf8',
+            signal,
+            timeout: 8000,
+            killSignal: 'SIGKILL',
+            maxBuffer: 65536,
+          },
+          (error, stdout) =>
+            resolve({
+              status: error ? (typeof error.code === 'number' ? error.code : -1) : 0,
+              stdout,
+            }),
+        ).stdin?.end()
+      })
+    const test = await run(['--test', 'format.test.mjs'])
     const summary =
       test.stdout?.split('\n').filter((line) => /^# (tests|pass|fail) \d{1,4}$/.test(line)) ?? []
     const tests = summary.some((line) => /^# pass [1-9]/.test(line))
-    const check = test.status === 0 && tests ? run(['acceptance.mjs']) : null
+    const check = test.status === 0 && tests ? await run(['acceptance.mjs']) : null
     return { exit: test.status ?? -1, output: summary.join(' · '), accepted: check?.status === 0 }
   } finally {
     rmSync(stage, { recursive: true, force: true })
@@ -206,30 +217,68 @@ export function publish(
   base: string,
   commit: string,
   expiresAt: number,
+  fd: number,
 ) {
-  const message = 'Minutes ' + run
-
   ensure(!existsSync(join(repo, '.git', formatRef)))
   const updates = [
-    'start',
-    'option no-deref',
     'verify refs/heads/main ' + base,
     'verify refs/heads/factory/' + run + '/minutes ' + base,
     'verify refs/heads/factory/' + run + '/inspect ' + commit,
     'create ' + formatRef + ' ' + commit,
-    'prepare',
-    'commit',
-    '',
   ].join('\n')
   ensure(Date.now() < expiresAt)
-  git(repo, ['update-ref', '--no-deref', '--create-reflog', '-m', message, '--stdin'], updates)
-  confirm(repo, run, commit)
+  const script = fileURLToPath(new URL('../../../scripts/publish-invoice.py', import.meta.url))
+  // Exit status alone cannot prove delivery. The caller observes Git even after a timeout.
+  spawnSync('/usr/bin/python3', [script], {
+    cwd: directory(repo),
+    env,
+    timeout: 5000,
+    stdio: ['pipe', 'ignore', 'ignore', fd],
+    input: JSON.stringify({
+      project: 'minutes',
+      gate: run,
+      options: [...gitOptions, ...identity],
+      updates,
+      expiresAt,
+      snapshot: [],
+    }),
+  })
 }
-export function confirm(repo: string, run: string, commit: string) {
+function object(repo: string, kind: 'commit' | 'tree' | 'blob', id: string) {
+  const result = spawnSync('/usr/bin/git', [...gitOptions, 'cat-file', kind, sha.parse(id)], {
+    cwd: directory(repo),
+    env: { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+    timeout: 5000,
+    maxBuffer: 65536,
+  })
+  ensure(!result.error && result.status === 0)
+  const bytes = result.stdout
+  ensure(
+    createHash('sha1')
+      .update(kind + ' ' + bytes.length + '\0')
+      .update(bytes)
+      .digest('hex') === id,
+  )
+  return bytes
+}
+
+export function confirm(repo: string, run: string, commit: string, base: string) {
   const message = 'Minutes ' + run
   ensure(
     git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', formatRef]) ===
       formatRef + ' ' + commit &&
       git(repo, ['reflog', 'show', '--format=%gs', formatRef]) === message,
   )
+
+  const header = object(repo, 'commit', commit).toString('utf8').split('\n')
+  ensure(header[1] === 'parent ' + base && header[2]?.startsWith('author ') === true)
+  const tree = sha.parse(/^tree ([0-9a-f]{40})$/.exec(header[0] ?? '')?.[1])
+  object(repo, 'tree', tree)
+  const entries = git(repo, ['ls-tree', tree]).split('\n')
+  ensure(entries.length === files.length)
+  for (const [index, name] of files.entries()) {
+    const match = /^100644 blob ([0-9a-f]{40})\t(.+)$/.exec(entries[index] ?? '')
+    ensure(match?.[2] === name)
+    object(repo, 'blob', sha.parse(match?.[1]))
+  }
 }

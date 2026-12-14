@@ -25,6 +25,7 @@ export const FormatCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('register') }),
   FormatStart,
   FormatProject.extend({ action: z.literal('reconcile') }),
+  FormatProject.extend({ action: z.literal('observe'), candidate: sha }),
   FormatGate.extend({ action: z.enum(['approve', 'reject']) }),
 ])
 export type FormatCommand = z.infer<typeof FormatCommand>
@@ -41,6 +42,7 @@ export const FormatView = z.strictObject({
     'registered',
     'running',
     'paused',
+    'uncertain',
     'failed',
     'review',
     'expired',

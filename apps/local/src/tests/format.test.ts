@@ -3,9 +3,19 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs'
+import {
+  renameSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  unlinkSync,
+} from 'node:fs'
 import { FormatCommand, formatBrief, formatRef } from '@forgecrade/contracts'
-import { env, gitOptions, type T3PlanPort } from '@forgecrade/runtime'
+import { Planner } from '../plan.js'
+import { Store } from '@forgecrade/store'
+import { InvoiceRepository, env, gitOptions, type T3PlanPort } from '@forgecrade/runtime'
 import { FormatService } from '../format.js'
 import { runTests } from '../format-git.js'
 
@@ -18,7 +28,12 @@ import assert from 'node:assert/strict'
 import {formatMinutes} from './format.mjs'
 test('minutes',()=>assert.equal(formatMinutes(65),'01:05'))
 `
-function fixture(t: TestContext, uncertain = false) {
+async function fixture(
+  t: TestContext,
+  fault?: 'uncertain' | 'duplicate' | 'duplicate-run',
+  runner: typeof runTests = async () => ({ exit: 0, output: 'synthetic', accepted: true }),
+  testSource = spec,
+) {
   const root = mkdtempSync(join(tmpdir(), 'minutes-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const repo = join(root, 'repo')
@@ -50,13 +65,17 @@ function fixture(t: TestContext, uncertain = false) {
           git('worktree', 'add', '-q', '-b', branch, worktreePath, sha)
           if (role === 'minutes') {
             writeFileSync(join(worktreePath, 'format.mjs'), source)
-            writeFileSync(join(worktreePath, 'format.test.mjs'), spec)
+            writeFileSync(join(worktreePath, 'format.test.mjs'), testSource)
           }
           time = Date.now()
           throw new Error('Dropped CLI response')
         }
-        if (uncertain && title) throw new Error('Peer unavailable')
+        if (fault === 'uncertain' && title) throw new Error('Peer unavailable')
         const row = { title, threadId: role, projectId: 'test', latestRunId: role }
+        if (args[1] === 'list' && title && fault === 'duplicate-run')
+          return JSON.stringify([row, { ...row, threadId: 'other', title: 'Unrelated' }])
+        if (args[1] === 'list' && title && fault === 'duplicate')
+          return JSON.stringify([row, { ...row, title: 'Other thread', latestRunId: null }])
         if (args[1] === 'list') return JSON.stringify(title ? [row] : [])
         return JSON.stringify({
           thread: {
@@ -83,24 +102,19 @@ function fixture(t: TestContext, uncertain = false) {
     sessions.set(dir, port)
     return port
   }
-  const service = () =>
-    new FormatService(root, new AbortController().signal, peer, () => ({
-      exit: 0,
-      output: 'synthetic',
-      accepted: true,
-    }))
+  const service = () => new FormatService(root, new AbortController().signal, peer, runner)
   const current = service()
-  const project = current.command({ action: 'register' }).project
+  const project = (await current.command({ action: 'register' })).project
   assert.ok(project)
   const start = { action: 'start', ...project, ...formatBrief } as const
   return { root, repo, git, calls, current, service, project, start }
 }
 
 test('Minutes peer recovers a missing receipt without repeating a turn or commit', async (t) => {
-  const { root, git, calls, current, service, project, start, repo } = fixture(t)
+  const { root, git, calls, current, service, project, start, repo } = await fixture(t)
   const draft = readFileSync(join(repo, 'format.mjs'))
-  current.command(start)
-  current.command(start)
+  await current.command(start)
+  await current.command(start)
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
@@ -109,50 +123,52 @@ test('Minutes peer recovers a missing receipt without repeating a turn or commit
   unlinkSync(join(root, 't3-receipts', project.run + '-minutes.receipt'))
   const restarted = service()
   assert.equal(restarted.view().status, 'paused')
-  restarted.command({ action: 'reconcile', ...project })
+  await restarted.command({ action: 'reconcile', ...project })
   await restarted.wait()
   assert.deepEqual(restarted.view().gate, gate)
   assert.deepEqual(calls, ['minutes', 'inspect'])
-  assert.throws(() => restarted.command({ ...gate, action: 'approve', candidate: project.base }))
+  await assert.rejects(() =>
+    restarted.command({ ...gate, action: 'approve', candidate: project.base }),
+  )
   assert.equal(git('for-each-ref', formatRef), '')
   const approve = { ...gate, action: 'approve' } as const
-  assert.equal(restarted.command(approve).status, 'delivered')
-  assert.equal(service().command(approve).status, 'delivered')
+  assert.equal((await restarted.command(approve)).status, 'delivered')
+  assert.equal((await service().command(approve)).status, 'delivered')
   assert.equal(git('rev-parse', formatRef), gate.candidate)
   assert.equal(git('rev-list', '--all'), commits)
   assert.equal(git('rev-parse', 'HEAD'), project.base)
   assert.deepEqual(readFileSync(join(repo, 'format.mjs')), draft)
   assert.equal(git('remote'), '')
-  assert.throws(() => restarted.command({ ...gate, action: 'reject' }))
+  await assert.rejects(() => restarted.command({ ...gate, action: 'reject' }))
 })
 
 test('Minutes rejects other commands and changes outside the two files', async (t) => {
-  const { root, git, current, start, calls } = fixture(t)
+  const { root, git, current, start, calls } = await fixture(t)
   for (const extra of [{ command: 'node --version' }, { request: 'Other' }, { repo: 'different' }])
     assert.equal(FormatCommand.safeParse({ ...start, ...extra }).success, false)
-  assert.throws(() => current.command({ ...start, base: '0'.repeat(40) }))
+  await assert.rejects(() => current.command({ ...start, base: '0'.repeat(40) }))
   assert.deepEqual(calls, [])
-  current.command(start)
+  await current.command(start)
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
   writeFileSync(join(root, 'minutes', 'trees', 'minutes', 'notes.txt'), 'draft')
-  assert.throws(() => current.command({ ...gate, action: 'approve' }))
+  await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
 })
 
 test('Minutes pauses on uncertain dispatch and never resends', async (t) => {
-  const { current, start, calls, service, project } = fixture(t, true)
-  current.command(start)
+  const { current, start, calls, service, project } = await fixture(t, 'uncertain')
+  await current.command(start)
   await current.wait()
   const restarted = service()
-  restarted.command({ action: 'reconcile', ...project })
+  await restarted.command({ action: 'reconcile', ...project })
   await restarted.wait()
   assert.equal(restarted.view().status, 'paused')
   assert.deepEqual(calls, ['minutes'])
 })
 
-test('Minutes offline runner checks the candidate and suppresses arbitrary output', async (t) => {
+test('Slow Minutes runner keeps the Invoice lease alive and filters output', async (t) => {
   if (
     spawnSync('bwrap', [
       '--unshare-all',
@@ -171,36 +187,153 @@ test('Minutes offline runner checks the candidate and suppresses arbitrary outpu
     t.skip('Requires local Bubblewrap namespaces')
     return
   }
-  const { current, start, repo, project } = fixture(t)
-  current.command(start)
+  const { current, start, repo, project, root } = await fixture(
+    t,
+    undefined,
+    undefined,
+    spec + '\nawait new Promise(resolve=>setTimeout(resolve,300))\n',
+  )
+  await current.command(start)
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
-  const result = runTests(repo, gate.candidate)
-  assert.equal(result.accepted, true)
-  assert.match(result.output, /^# tests 1 · # pass 1 · # fail 0$/)
-  assert.equal(runTests(repo, project.base).accepted, false)
+  const invoice = join(root, 'invoice')
+  mkdirSync(invoice)
+  let now = 1000
+  const store = new Store(join(invoice, 'state.sqlite'), () => now)
+  let renewed = false
+  class ConcurrentInvoice extends InvoiceRepository {
+    override async compute(...args: Parameters<InvoiceRepository['compute']>) {
+      const value = await super.compute(...args)
+      if (args[1].task === 'net') {
+        now += 4100
+        const result = await runTests(repo, gateSha)
+        renewed =
+          result.accepted &&
+          result.output === '# tests 1 · # pass 1 · # fail 0' &&
+          store.plans.events().some((event) => event.kind === 'heartbeat')
+        now += 4100
+      }
+      return value
+    }
+  }
+  const gateSha = gate.candidate
+  try {
+    const plan = await new Planner(store.plans, new ConcurrentInvoice(invoice)).run()
+    assert.equal(renewed, true)
+    assert.equal(plan.status, 'awaiting_approval')
+  } finally {
+    store.close()
+  }
+  assert.equal((await runTests(repo, project.base)).accepted, false)
 })
 
 test('Minutes rejection is final and the checkout remains dirty', async (t) => {
-  const { current, start, git } = fixture(t)
-  current.command(start)
+  const { current, start, git } = await fixture(t)
+  await current.command(start)
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
-  assert.equal(current.command({ ...gate, action: 'reject' }).status, 'rejected')
-  assert.throws(() => current.command({ ...gate, action: 'approve' }))
+  assert.equal((await current.command({ ...gate, action: 'reject' })).status, 'rejected')
+  await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
   assert.equal(git('status', '--porcelain'), 'M format.mjs')
 })
 
 test('Minutes detects edits within scope after review', async (t) => {
-  const { current, start, root, git } = fixture(t)
-  current.command(start)
+  const { current, start, root, git } = await fixture(t)
+  await current.command(start)
   await current.wait()
   const gate = current.view().gate
   assert.ok(gate)
   writeFileSync(join(root, 'minutes', 'trees', 'minutes', 'format.mjs'), source + '// updated\n')
-  assert.throws(() => current.command({ ...gate, action: 'approve' }))
+  await assert.rejects(() => current.command({ ...gate, action: 'approve' }))
   assert.equal(git('for-each-ref', formatRef), '')
+})
+
+for (const fault of ['duplicate', 'duplicate-run'] as const)
+  test('Minutes pauses for ' + fault + ' even under another title', async (t) => {
+    const { current, start, calls, git } = await fixture(t, fault)
+    await current.command(start)
+    await current.wait()
+    assert.equal(current.view().status, 'paused')
+    assert.deepEqual(calls, ['minutes'])
+    assert.equal(git('for-each-ref', formatRef), '')
+  })
+
+test('Minutes rechecks the persisted gate after yielding to the runner', async (t) => {
+  let onTest = () => {}
+  const { root, current, start, git } = await fixture(t, undefined, async () => {
+    await Promise.resolve()
+    onTest()
+    return { exit: 0, output: 'synthetic', accepted: true }
+  })
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  onTest = () =>
+    writeFileSync(
+      join(root, 'gate.json'),
+      JSON.stringify({ ...gate, expiresAt: gate.expiresAt - 1 }),
+    )
+  await assert.rejects(current.command({ ...gate, action: 'approve' }))
+  assert.equal(git('for-each-ref', formatRef), '')
+})
+
+test('Minutes keeps evidence while observing an unconfirmed decision without publishing', async (t) => {
+  const { current, start, service, root, project, git, calls } = await fixture(t)
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  const approve = { ...gate, action: 'approve' } as const
+  writeFileSync(join(root, 'decision.json'), JSON.stringify({ ...approve, at: Date.now() }))
+  const restart = service()
+  const observed = await restart.command({
+    ...project,
+    action: 'observe',
+    candidate: gate.candidate,
+  })
+  assert.equal(observed.status, 'uncertain')
+  assert.deepEqual(observed.project, project)
+  assert.equal(observed.evidence?.candidate, gate.candidate)
+  assert.equal(observed.reviewer?.inputSha, gate.candidate)
+  assert.equal(observed.gate, undefined)
+  assert.equal((await restart.command(approve)).status, 'uncertain')
+  await assert.rejects(restart.command({ ...project, action: 'reconcile' }))
+  assert.equal(git('for-each-ref', formatRef), '')
+  assert.deepEqual(calls, ['minutes', 'inspect'])
+})
+
+test('Minutes needs readable commit, tree and both blobs at the delivered SHA', async (t) => {
+  const { current, start, service, project, git, repo } = await fixture(t)
+  await current.command(start)
+  await current.wait()
+  const gate = current.view().gate
+  assert.ok(gate)
+  const approved = await current.command({ ...gate, action: 'approve' })
+  assert.equal(approved.status, 'delivered')
+  const objects = ['', '^{tree}', ':format.mjs', ':format.test.mjs'].map((suffix) =>
+    git('rev-parse', gate.candidate + suffix),
+  )
+  const reflog = git('reflog', 'show', formatRef)
+  for (const id of objects) {
+    const path = join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2))
+    renameSync(path, path + '.saved')
+    try {
+      const observed = await service().command({
+        ...project,
+        action: 'observe',
+        candidate: gate.candidate,
+      })
+      assert.equal(observed.status, 'uncertain')
+      assert.deepEqual(observed.evidence, approved.evidence)
+      assert.equal(observed.gate, undefined)
+    } finally {
+      renameSync(path + '.saved', path)
+    }
+    assert.equal(service().view().status, 'delivered')
+    assert.equal(git('reflog', 'show', formatRef), reflog)
+  }
 })

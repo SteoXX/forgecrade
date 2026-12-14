@@ -4,7 +4,7 @@ import { directory, env, ensure } from './toy.js'
 
 // An inherited open file description keeps the directory lock alive even if the
 // coordinator dies while its synchronous child is still using the checkout.
-export function withFixtureLock<T>(root: string, run: (fd: number) => T, signal?: AbortSignal) {
+function acquire(root: string, signal?: AbortSignal) {
   const fd = openSync(directory(root), 'r')
   try {
     signal?.throwIfAborted()
@@ -15,6 +15,16 @@ export function withFixtureLock<T>(root: string, run: (fd: number) => T, signal?
     })
     ensure(!lock.error && lock.status === 0)
     signal?.throwIfAborted()
+    return fd
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+}
+
+export function withFixtureLock<T>(root: string, run: (fd: number) => T, signal?: AbortSignal) {
+  const fd = acquire(root, signal)
+  try {
     return run(fd)
   } finally {
     closeSync(fd)
@@ -31,4 +41,18 @@ export const localOwner = {
       return error instanceof Error && 'code' in error && error.code === 'ESRCH'
     }
   },
+}
+
+// Keep the open description (and flock) until the asynchronous operation settles.
+export async function withFixtureLockAsync<T>(
+  root: string,
+  run: (fd: number) => Promise<T>,
+  signal?: AbortSignal,
+) {
+  const fd = acquire(root, signal)
+  try {
+    return await run(fd)
+  } finally {
+    closeSync(fd)
+  }
 }

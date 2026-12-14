@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { formatBrief, type FormatCommand, type FormatView } from '@forgecrade/contracts'
 import { Button } from './components/ui/button'
 
@@ -6,6 +7,7 @@ const labels = {
   registered: 'Pronto',
   running: 'Codex in esecuzione',
   paused: 'Da riconciliare',
+  uncertain: 'Decisione registrata · Consegna da verificare',
   failed: 'Verifica non superata',
   review: 'In attesa di approvazione',
   expired: 'Approvazione scaduta',
@@ -24,11 +26,18 @@ export function Minutes({
   now: number
 }) {
   const { status, project, evidence, gate, reviewer } = view
+  const label = useRef<HTMLElement>(null)
+  function submit(command: FormatCommand) {
+    label.current?.focus({ preventScroll: true })
+    send(command)
+  }
   return (
     <section className="minutes" aria-label="Minutes">
       <div className="between">
         <h2>Minutes · Formattazione orari</h2>
-        <strong role="status">{labels[status]}</strong>
+        <strong role="status" tabIndex={-1} ref={label}>
+          {labels[status]}
+        </strong>
       </div>
       <p>{formatBrief.request}</p>
       <p>{formatBrief.criterion}</p>
@@ -41,22 +50,33 @@ export function Minutes({
         </p>
       )}
       {status === 'empty' && (
-        <Button disabled={!online} onClick={() => send({ action: 'register' })}>
+        <Button disabled={!online} onClick={() => submit({ action: 'register' })}>
           Crea e registra Minutes
         </Button>
       )}
       {status === 'registered' && project && (
         <Button
           disabled={!online}
-          onClick={() => send({ ...project, ...formatBrief, action: 'start' })}
+          onClick={() => submit({ ...project, ...formatBrief, action: 'start' })}
         >
           Avvia Minutes con Codex
         </Button>
       )}
       {status === 'paused' && project && (
-        <Button disabled={!online} onClick={() => send({ ...project, action: 'reconcile' })}>
+        <Button disabled={!online} onClick={() => submit({ ...project, action: 'reconcile' })}>
           Riconcilia Minutes
         </Button>
+      )}
+      {status === 'uncertain' && project && evidence && (
+        <>
+          <p>La verifica rilegge la ref e gli oggetti Git. La consegna non verrà ripetuta.</p>
+          <Button
+            disabled={!online}
+            onClick={() => submit({ ...project, action: 'observe', candidate: evidence.candidate })}
+          >
+            Verifica consegna
+          </Button>
+        </>
       )}
       {evidence && (
         <>
@@ -86,14 +106,14 @@ export function Minutes({
           <div className="actions">
             <Button
               disabled={!online || now >= gate.expiresAt}
-              onClick={() => send({ ...gate, action: 'approve' })}
+              onClick={() => submit({ ...gate, action: 'approve' })}
             >
               Approva consegna locale
             </Button>
             <Button
               variant="outline"
               disabled={!online || now >= gate.expiresAt}
-              onClick={() => send({ ...gate, action: 'reject' })}
+              onClick={() => submit({ ...gate, action: 'reject' })}
             >
               Rifiuta consegna
             </Button>

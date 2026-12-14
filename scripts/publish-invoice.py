@@ -1,4 +1,4 @@
-"""Publish only while the flat Invoice Toy checkouts still match the approved snapshot."""
+"""Publish only while the flat fixture checkouts still match the approved snapshot."""
 import json
 import os
 import subprocess
@@ -20,7 +20,8 @@ def unchanged(snapshot):
 def publish(request):
     git = ["git", *request["options"], "update-ref", "--no-deref"]
     snapshot = request["snapshot"]
-    args = [*git, "--create-reflog", "-m", "forgecrade-" + request["gate"], "--stdin"]
+    prefix = "Minutes " if request.get("project") == "minutes" else "forgecrade-"
+    args = [*git, "--create-reflog", "-m", prefix + request["gate"], "--stdin"]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tx:
         def command(text, expected):
             tx.stdin.write((text + "\n").encode())

@@ -27,6 +27,20 @@ const row = z.object({
   threadId: PlanTurn.shape.threadId,
   latestRunId: PlanTurn.shape.runId.nullable(),
 })
+// A title is only a selector. Reject ambiguous identities even under unrelated titles.
+const threadList = z.array(row).refine((rows) => {
+  const threads = new Set<string>()
+  const runs = new Set<string>()
+  for (const item of rows) {
+    if (threads.has(item.threadId)) return false
+    threads.add(item.threadId)
+    if (item.latestRunId !== null) {
+      if (runs.has(item.latestRunId)) return false
+      runs.add(item.latestRunId)
+    }
+  }
+  return true
+})
 const detail = z.object({
   thread: row.extend({
     branch: z.string().nullable(),
@@ -143,7 +157,7 @@ export class T3Turns {
   async #verifyProject() {
     this.#availability ??= (async () => {
       const probe = ['thread', 'list', '--project', join(this.root, 'repo'), '--json']
-      z.array(row).parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
+      threadList.parse(JSON.parse(await this.port.cli(probe, this.lifetime)))
     })()
     try {
       await this.#availability
@@ -239,8 +253,7 @@ export class T3Turns {
     ensure(same(intent.parse(JSON.parse(readFileSync(path + '.intent', 'utf8'))), binding))
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(submit ? 150_000 : 15_000)])
     while (!deadline.aborted) {
-      const matches = z
-        .array(row)
+      const matches = threadList
         .parse(
           JSON.parse(
             await this.port.cli(
@@ -419,8 +432,7 @@ export class T3InvoiceRepository extends InvoiceRepository {
       const binding = intent.parse(JSON.parse(readFileSync(path, 'utf8')))
       ensure(binding.key === plan.seed.run + '-' + key)
       const title = 'forgecrade ' + binding.key + ' ' + binding.sha
-      const rows = z
-        .array(row)
+      const rows = threadList
         .parse(
           JSON.parse(
             await this.port.cli(['thread', 'list', '--project', this.toy.repo, '--json'], signal),

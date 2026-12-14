@@ -130,7 +130,7 @@ export function createServer(
         const format = z.strictObject({ minutes: FormatCommand }).safeParse(request.body)
         if (minutes && format.success) {
           try {
-            minutes.command(format.data.minutes)
+            await minutes.command(format.data.minutes)
           } catch {
             return reply.code(409).send({ code: 'conflict' })
           }
