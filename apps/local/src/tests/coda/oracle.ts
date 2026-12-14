@@ -32,7 +32,7 @@ import {
 const timeoutMs = 2000
 const suiteTimeoutMs = 8000
 const marker = 'coda-node-started\n'
-const node = '/usr/bin/node'
+export const sandboxNode = '/runtime/node'
 
 type Status = 'open' | 'done'
 type Job = { id: string; owner: string; status: Status; minutes: number }
@@ -126,20 +126,33 @@ const sealed = {
   ],
 }
 
-function binaryVersion(path: string, ...args: string[]) {
-  return execFileSync(path, args, { env, encoding: 'utf8', timeout: 5000 }).trim()
+function binaryVersion(path: string) {
+  try {
+    return execFileSync(path, ['--version'], {
+      env,
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  } catch {
+    return null
+  }
 }
 
-export const environment = {
-  arch: process.arch,
-  platform: process.platform,
-  launcherNode: process.version,
-  node: binaryVersion(node, '--version'),
-  git: git('.', '--version'),
-  bubblewrap: binaryVersion('/usr/bin/bwrap', '--version'),
-  prlimit: binaryVersion('/usr/bin/prlimit', '--version'),
-  sandbox: 'private namespaces; read-only /usr and /check; no host environment',
+function inspectEnvironment() {
+  return {
+    arch: process.arch,
+    platform: process.platform,
+    launcherNode: process.version,
+    node: process.version,
+    git: git('.', '--version'),
+    bubblewrap: binaryVersion('/usr/bin/bwrap'),
+    prlimit: binaryVersion('/usr/bin/prlimit'),
+    sandbox: 'private namespaces; read-only /usr, /runtime/node and /check; no host environment',
+  }
 }
+
+let environment: ReturnType<typeof inspectEnvironment> | undefined
 
 const oracle = scriptDigest(import.meta.url)
 
@@ -149,6 +162,8 @@ function visibleDigest(checkId: keyof typeof visible, hash: (file: string) => st
 }
 
 export function manifest(caseId: CaseId) {
+  environment ??= inspectEnvironment()
+  const observed = environment
   const brief = briefs[caseId]
   const visibleChecks = {
     unit: visibleDigest('unit', (file) => fixtureHashes[file]),
@@ -179,9 +194,9 @@ export function manifest(caseId: CaseId) {
     baseSha,
     briefDigest: digest(canonical(brief)),
     suiteDigest: digest(canonical(suite)),
-    environmentDigest: digest(canonical(environment)),
+    environmentDigest: digest(canonical(observed)),
   }
-  return { case: record, brief, suite, environment, fixtureHashes }
+  return { case: record, brief, suite, environment: observed, fixtureHashes }
 }
 
 type Stopped =
@@ -211,8 +226,11 @@ async function run(
       '/check',
       '--chdir',
       '/check',
+      '--ro-bind',
+      process.execPath,
+      sandboxNode,
       ...prlimit,
-      node,
+      sandboxNode,
       '--import',
       'data:text/javascript,process.stderr.write(' + JSON.stringify(marker) + ')',
       ...args,
@@ -259,11 +277,15 @@ async function visibleScore(
 ): Promise<CheckOutcome> {
   const result = await run(stage, visible[check], '', timeoutMs, signal)
   if (result.status !== 'exited') return { ...result, passed: null, total: null }
+  return visibleOutcome(result.stdout, result.exitCode)
+}
+
+export function visibleOutcome(stdout: string, exitCode: number): CheckOutcome {
   // The pinned TAP reporter prefixes test diagnostics with "# ". Its root
   // plan and complete summary follow the test output at the end of the stream.
   const footer =
     /^1\.\.(\d+)\n# tests (\d+)\n# suites (\d+)\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)\n# todo (\d+)\n# duration_ms \d+(?:\.\d+)?\n(?![\s\S])/m.exec(
-      result.stdout,
+      stdout,
     )
   const plan = Number(footer?.[1])
   const total = Number(footer?.[2])
@@ -271,20 +293,20 @@ async function visibleScore(
   const passed = Number(footer?.[4])
   const failed = Number(footer?.[5])
   if (
-    !result.stdout.startsWith('TAP version 13\n') ||
+    !stdout.startsWith('TAP version 13\n') ||
     ![plan, total, suites, passed, failed].every(Number.isSafeInteger) ||
     plan < 1 ||
     plan > total + suites ||
     total < 2 ||
     passed + failed !== total ||
-    result.exitCode !== (failed ? 1 : 0) ||
+    exitCode !== (failed ? 1 : 0) ||
     footer?.[6] !== '0' ||
     footer?.[7] !== '0' ||
     footer?.[8] !== '0'
   ) {
     return {
       status: 'error',
-      exitCode: result.exitCode,
+      exitCode: exitCode,
       passed: null,
       total: null,
       reason: 'unverified_tap',

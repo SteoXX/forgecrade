@@ -3,6 +3,7 @@ import childProcess, { spawnSync, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -28,14 +29,24 @@ import {
   gitBytes,
   localGitEnv,
 } from './coda/fixture.js'
-import { check, manifest, type CheckId } from './coda/oracle.js'
+import { check, manifest, sandboxNode, visibleOutcome, type CheckId } from './coda/oracle.js'
 import { commit, positive } from './coda/controls.js'
 import { aggregate, diffSize } from './coda/measure.js'
+import { namespacesAvailable } from './project-fixture.js'
 
 function workspace(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'forgecrade-coda-'))
   t.after(() => rmSync(root, { force: true, recursive: true }))
   return root
+}
+
+let namespaces: boolean | undefined
+
+function requiresSandbox(t: TestContext) {
+  namespaces ??= namespacesAvailable()
+  if (namespaces) return true
+  t.skip('Requires Bubblewrap namespaces')
+  return false
 }
 
 test('Coda freezes equivalent independent bases and case manifests', (t) => {
@@ -79,60 +90,64 @@ for (const caseId of ['q1', 'q2'] as const) {
     const root = workspace(t)
     const repo = join(root, 'correct')
     generate(repo)
-    const report = async (sha: string, checkId: CheckId, passed: number, total: number) => {
-      const result = await check(repo, sha, caseId, checkId)
-      assert.equal(result.receipt.status, passed === total ? 'pass' : 'fail')
-      const declared = manifest(caseId).suite.suites[checkId]
-      if (sha === baseSha || checkId === 'legacy' || checkId === 'sealed') {
-        assert.equal(result.receipt.suiteDigest, declared)
-      } else {
-        assert.notEqual(result.receipt.suiteDigest, declared)
-      }
-      assert.equal(result.receipt.exitCode, passed === total ? 0 : 1)
-      assert.equal(result.receipt.passed, passed)
-      assert.equal(result.receipt.total, total)
-      assert.equal(result.receipt.reason, passed === total ? null : 'assertions_failed')
-      assert.equal(result.receipt.candidateSha, sha)
-      t.diagnostic(canonical(result))
-      return result
-    }
-    await report(baseSha, 'unit', 2, 2)
-    await report(baseSha, 'cli', 2, 2)
-    await report(baseSha, 'legacy', 2, 2)
-    const total = caseId === 'q1' ? 10 : 9
-    await report(baseSha, 'sealed', 0, total)
     const sha = positive(repo, caseId)
     const diff = diffSize(repo, baseSha, sha)
     assert.equal(diff.files, 6)
     assert.ok(diff.added > 0 && diff.removed > 0 && diff.patchBytes > 0)
     t.diagnostic(canonical({ candidateSha: sha, diff }))
-    await report(sha, 'unit', 4, 4)
-    await report(sha, 'cli', 3, 3)
-    await report(sha, 'legacy', 2, 2)
-    await report(sha, 'sealed', total, total)
+    await t.test('runs the candidate checks in the sandbox', async (t) => {
+      if (!requiresSandbox(t)) return
+      const report = async (sha: string, checkId: CheckId, passed: number, total: number) => {
+        const result = await check(repo, sha, caseId, checkId)
+        assert.equal(result.receipt.status, passed === total ? 'pass' : 'fail')
+        const declared = manifest(caseId).suite.suites[checkId]
+        if (sha === baseSha || checkId === 'legacy' || checkId === 'sealed') {
+          assert.equal(result.receipt.suiteDigest, declared)
+        } else {
+          assert.notEqual(result.receipt.suiteDigest, declared)
+        }
+        assert.equal(result.receipt.exitCode, passed === total ? 0 : 1)
+        assert.equal(result.receipt.passed, passed)
+        assert.equal(result.receipt.total, total)
+        assert.equal(result.receipt.reason, passed === total ? null : 'assertions_failed')
+        assert.equal(result.receipt.candidateSha, sha)
+        t.diagnostic(canonical(result))
+        return result
+      }
+      await report(baseSha, 'unit', 2, 2)
+      await report(baseSha, 'cli', 2, 2)
+      await report(baseSha, 'legacy', 2, 2)
+      const total = caseId === 'q1' ? 10 : 9
+      await report(baseSha, 'sealed', 0, total)
+      await report(sha, 'unit', 4, 4)
+      await report(sha, 'cli', 3, 3)
+      await report(sha, 'legacy', 2, 2)
+      await report(sha, 'sealed', total, total)
 
-    if (caseId === 'q1') {
-      const wrong = join(root, 'wrong')
-      generate(wrong)
-      const wrongSha = positive(wrong, 'q1', true)
-      const visible = await check(wrong, wrongSha, caseId, 'cli')
-      const bad = await check(wrong, wrongSha, caseId, 'sealed')
-      assert.equal(visible.receipt.status, 'pass')
-      assert.deepEqual(bad.criteria, [
-        { criterion: 'status', passed: 2, total: 3, completed: 3 },
-        { criterion: 'empty', passed: 2, total: 2, completed: 2 },
-        { criterion: 'usage', passed: 5, total: 5, completed: 5 },
-      ])
-      assert.equal(bad.receipt.status, 'fail')
-      assert.equal(bad.receipt.exitCode, 1)
-      assert.equal(bad.receipt.passed, 9)
-      t.diagnostic(canonical(visible))
-      t.diagnostic(canonical(bad))
-    }
+      if (caseId === 'q1') {
+        const wrong = join(root, 'wrong')
+        generate(wrong)
+        const wrongSha = positive(wrong, 'q1', true)
+        const visible = await check(wrong, wrongSha, caseId, 'cli')
+        const bad = await check(wrong, wrongSha, caseId, 'sealed')
+        assert.equal(visible.receipt.status, 'pass')
+        assert.deepEqual(bad.criteria, [
+          { criterion: 'status', passed: 2, total: 3, completed: 3 },
+          { criterion: 'empty', passed: 2, total: 2, completed: 2 },
+          { criterion: 'usage', passed: 5, total: 5, completed: 5 },
+        ])
+        assert.equal(bad.receipt.status, 'fail')
+        assert.equal(bad.receipt.exitCode, 1)
+        assert.equal(bad.receipt.passed, 9)
+        t.diagnostic(canonical(visible))
+        t.diagnostic(canonical(bad))
+      }
+    })
   })
 }
 
 test('Coda checks the exact commit in a read-only, network-isolated stage', async (t) => {
+  if (!requiresSandbox(t)) return
   const root = workspace(t)
   const repo = join(root, 'isolation')
   generate(repo)
@@ -178,7 +193,8 @@ assert.ok(Object.keys(networkInterfaces()).every(name => name === 'lo'))
   t.diagnostic(canonical(invalid))
 })
 
-test('Coda records timeouts and aggregates failures with partial usage', async (t) => {
+test('Coda records a sandbox timeout', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'timeout')
   generate(repo)
   writeFileSync(join(repo, 'cli.mjs'), 'await new Promise(resolve => setTimeout(resolve, 60000))\n')
@@ -189,7 +205,9 @@ test('Coda records timeouts and aggregates failures with partial usage', async (
   assert.equal(slow.receipt.total, 9)
   assert.equal(slow.receipt.exitCode, null)
   t.diagnostic(canonical(slow))
+})
 
+test('Coda aggregates failures and partial usage', (t) => {
   const success = {
     accepted: true,
     wallMs: 60000,
@@ -233,6 +251,7 @@ test('Coda records timeouts and aggregates failures with partial usage', async (
 })
 
 test('Coda binds each visible receipt to the committed tests it ran', async (t) => {
+  if (!requiresSandbox(t)) return
   const root = workspace(t)
   const repo = join(root, 'first')
   const copy = join(root, 'second')
@@ -264,15 +283,10 @@ test('Coda binds each visible receipt to the committed tests it ran', async (t) 
   assert.deepEqual(manifest('q1'), frozen)
 })
 
-test('Coda CLI writes canonical JSON bytes without a trailing newline', (t) => {
+test('Coda CLI writes canonical JSON bytes without a trailing newline', async (t) => {
   const repo = join(workspace(t), 'repo')
   const cli = new URL('./coda/cli.js', import.meta.url)
-  for (const [args, code] of [
-    [['generate', 'q1', repo], 0],
-    [['manifest', 'q1'], 0],
-    [['check', 'q1', repo, baseSha, 'legacy'], 0],
-    [['check', 'q1', repo, baseSha, 'sealed'], 1],
-  ] as const) {
+  function reply(args: string[], code: number) {
     const result = spawnSync(process.execPath, [cli.pathname, ...args], {
       encoding: 'utf8',
       timeout: 15000,
@@ -283,6 +297,13 @@ test('Coda CLI writes canonical JSON bytes without a trailing newline', (t) => {
     assert.equal(result.stderr, '')
     assert.equal(result.stdout, canonical(JSON.parse(result.stdout)), args[0])
   }
+  reply(['generate', 'q1', repo], 0)
+  reply(['manifest', 'q1'], 0)
+  await t.test('sandbox check receipts use the same encoding', (t) => {
+    if (!requiresSandbox(t)) return
+    reply(['check', 'q1', repo, baseSha, 'legacy'], 0)
+    reply(['check', 'q1', repo, baseSha, 'sealed'], 1)
+  })
 })
 
 test('Coda rejects linked generation parents and nested or linked repository paths', async (t) => {
@@ -314,6 +335,7 @@ test('Coda rejects linked generation parents and nested or linked repository pat
 })
 
 test('Coda preserves observed criterion counts after a partial timeout', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'partial')
   generate(repo)
   positive(repo, 'q2')
@@ -339,6 +361,7 @@ test('Coda preserves observed criterion counts after a partial timeout', async (
 })
 
 test('Coda stops an active sandbox on abort and removes its staging directory', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'abort')
   generate(repo)
   writeFileSync(join(repo, 'cli.mjs'), 'await new Promise(resolve => setTimeout(resolve, 60000))\n')
@@ -370,6 +393,7 @@ test('Coda stops an active sandbox on abort and removes its staging directory', 
 })
 
 test('Coda never passes a visible suite that imports a test owned by another suite', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'cross-suite')
   generate(repo)
   writeFileSync(
@@ -399,6 +423,7 @@ test('Coda never passes a visible suite that imports a test owned by another sui
 })
 
 test('Coda reports an injected staging write error and removes the partial stage', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'stage-error')
   generate(repo)
   const original = fs.writeFileSync
@@ -503,6 +528,7 @@ test('Coda stops Git snapshot reads on cancellation and deadline', async (t) => 
 })
 
 test('Coda aborts a sandbox group even after its launcher has left pipes open', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'group')
   generate(repo)
   const original = childProcess.spawn
@@ -520,11 +546,7 @@ test('Coda aborts a sandbox group even after its launcher has left pipes open', 
   }
   const mock = t.mock.method(childProcess, 'spawn', (...args: unknown[]) => {
     const [file, command, options] = args
-    if (
-      file !== '/usr/bin/bwrap' ||
-      !Array.isArray(command) ||
-      !command.includes('/usr/bin/node')
-    ) {
+    if (file !== '/usr/bin/bwrap' || !Array.isArray(command) || !command.includes(sandboxNode)) {
       return Reflect.apply(original, childProcess, args)
     }
     const launcher: ChildProcess = Reflect.apply(original, childProcess, [
@@ -570,6 +592,7 @@ test('Coda aborts a sandbox group even after its launcher has left pipes open', 
 })
 
 test('Coda rejects readable Git objects that disagree with the claimed SHA and ancestry', async (t) => {
+  if (!requiresSandbox(t)) return
   const root = workspace(t)
   const receipts = []
   function substitute(repo: string, type: 'commit' | 'tree', claimed: string, actual: string) {
@@ -639,6 +662,7 @@ test('Coda rejects readable Git objects that disagree with the claimed SHA and a
 })
 
 test('Coda returns a cleanup error without discarding observed results', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'cleanup')
   generate(repo)
   const original = fs.rmSync
@@ -746,15 +770,19 @@ test('Coda rejects a parent outside the Git ancestry block', async (t) => {
   const listing = git(repo, 'rev-list', '--objects', '--no-object-names', tip).split('\n')
   assert.ok(listing.includes(baseSha))
   assert.throws(() => git(repo, 'merge-base', '--is-ancestor', baseSha, tip))
-  const result = await check(repo, tip, 'q1', 'legacy')
-  assert.equal(result.receipt.status, 'error')
-  assert.equal(result.receipt.reason, 'invalid_snapshot')
-  assert.equal(result.receipt.exitCode, null)
-  assert.deepEqual(result.criteria, [])
-  t.diagnostic(canonical(result))
+  await t.test('rejects the forged ancestry before candidate execution', async (t) => {
+    if (!requiresSandbox(t)) return
+    const result = await check(repo, tip, 'q1', 'legacy')
+    assert.equal(result.receipt.status, 'error')
+    assert.equal(result.receipt.reason, 'invalid_snapshot')
+    assert.equal(result.receipt.exitCode, null)
+    assert.deepEqual(result.criteria, [])
+    t.diagnostic(canonical(result))
+  })
 })
 
 test('Coda uses the terminal TAP footer even when visible tests emit diagnostic counters', async (t) => {
+  if (!requiresSandbox(t)) return
   const repo = join(workspace(t), 'tap-footer')
   generate(repo)
   const misleadingFooter = [
@@ -802,4 +830,121 @@ test('Coda uses the terminal TAP footer even when visible tests emit diagnostic 
     { kind: 'cancel', status: 'error', exit: 1, passed: null, total: null },
     { kind: 'fail', status: 'fail', exit: 1, passed: 1, total: 2 },
   ])
+})
+
+test('Coda CLI starts without a system Node or sandbox and fails closed on check', (t) => {
+  const root = workspace(t)
+  const repo = join(root, 'repo')
+  const oracle = new URL('./coda/oracle.js', import.meta.url)
+  const cli = new URL('./coda/cli.js', import.meta.url)
+  const stub = `
+    import assert from 'node:assert/strict'
+    import childProcess from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+
+    const [oracle, cli, unavailable, ...argv] = process.argv.slice(1)
+    const { execFileSync, spawn } = childProcess
+    let probes = 0
+    childProcess.execFileSync = (file, ...args) => {
+      if (['/usr/bin/node', '/usr/bin/bwrap', '/usr/bin/prlimit'].includes(file)) {
+        probes++
+        throw Object.assign(new Error('Synthetic missing binary'), { code: 'ENOENT' })
+      }
+      return execFileSync(file, ...args)
+    }
+    childProcess.spawn = (file, args, options) => {
+      assert.equal(file, '/usr/bin/bwrap')
+      return spawn(unavailable, args, options)
+    }
+    syncBuiltinESMExports()
+    await import(oracle)
+    assert.equal(probes, 0)
+    process.argv = [process.execPath, cli, ...argv]
+    await import(cli)
+  `
+  const call = (expected: number, ...args: string[]) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        stub,
+        oracle.href,
+        cli.href,
+        join(root, 'missing-bwrap'),
+        ...args,
+      ],
+      { encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL' },
+    )
+    assert.ifError(result.error)
+    assert.equal(result.status, expected)
+    assert.equal(result.stderr, '')
+    return JSON.parse(result.stdout)
+  }
+  const created = call(0, 'generate', 'q1', repo)
+  const declared = call(0, 'manifest', 'q1')
+  assert.deepEqual(created, declared.case)
+  assert.equal(created.baseSha, baseSha)
+  assert.equal(declared.environment.node, process.version)
+  assert.equal(declared.environment.bubblewrap, null)
+  assert.equal(declared.environment.prlimit, null)
+  const { receipt } = call(2, 'check', 'q1', repo, baseSha, 'legacy')
+  assert.equal(receipt.status, 'error')
+  assert.equal(receipt.candidateSha, baseSha)
+  assert.equal(receipt.exitCode, null)
+  assert.equal(receipt.passed, null)
+})
+
+test('Coda parses the pinned TAP summary independently of sandbox availability', () => {
+  const diagnostics = 'TAP version 13\n# tests 200\n# pass 200\n# skipped 0\n'
+  const footer =
+    '1..3\n# tests 3\n# suites 0\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 12.5\n'
+  assert.deepEqual(visibleOutcome(diagnostics + footer, 0), {
+    status: 'pass',
+    reason: null,
+    exitCode: 0,
+    passed: 3,
+    total: 3,
+  })
+  const skipped = footer.replace('pass 3', 'pass 2').replace('skipped 0', 'skipped 1')
+  assert.equal(visibleOutcome(diagnostics + skipped, 0).reason, 'unverified_tap')
+  assert.equal(visibleOutcome(diagnostics + footer, 1).reason, 'unverified_tap')
+  assert.equal(
+    visibleOutcome(diagnostics + footer + '# trailing output\n', 0).reason,
+    'unverified_tap',
+  )
+})
+
+test('Coda executes an alternate launcher Node from its read-only sandbox mount', (t) => {
+  if (!requiresSandbox(t)) return
+  const root = workspace(t)
+  const alternate = join(root, 'setup-node')
+  copyFileSync(process.execPath, alternate)
+  const repo = join(root, 'repo')
+  generate(repo)
+  const path = join(repo, 'cli.mjs')
+  writeFileSync(
+    path,
+    `import assert from 'node:assert/strict'
+import { readFileSync as readMounts } from 'node:fs'
+assert.equal(process.execPath, ${JSON.stringify(sandboxNode)})
+assert.ok(readMounts('/proc/self/mountinfo', 'utf8').split('\\n').some(line => {
+  const columns = line.split(' ')
+  return columns[4] === process.execPath && columns[5].split(',').includes('ro')
+}))
+` + readFileSync(path, 'utf8'),
+  )
+  const sha = commit(repo)
+  const cli = new URL('./coda/cli.js', import.meta.url)
+  const result = spawnSync(alternate, [cli.pathname, 'check', 'q1', repo, sha, 'legacy'], {
+    encoding: 'utf8',
+    timeout: 15000,
+    killSignal: 'SIGKILL',
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stdout)
+  const { receipt } = JSON.parse(result.stdout)
+  assert.equal(receipt.status, 'pass')
+  assert.equal(receipt.passed, 2)
+  t.diagnostic(canonical({ alternateRuntime: true, readOnlyMount: true, receipt }))
 })
