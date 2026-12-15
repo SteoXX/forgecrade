@@ -221,6 +221,8 @@ mod linux {
 
     pub(super) fn bundle_failure(error: BundleError) -> Failure {
         match error {
+            BundleError::Capacity => Failure::new(Stage::Bundle, "insufficient-storage"),
+            BundleError::Contended => Failure::new(Stage::Bundle, "staging-busy"),
             BundleError::Cancelled => Failure::new(Stage::Bundle, "cancelled"),
             BundleError::Unavailable => Failure::new(Stage::Bundle, "bundle-unavailable"),
             BundleError::Digest => Failure::new(Stage::Bundle, "unexpected-runtime-digest"),

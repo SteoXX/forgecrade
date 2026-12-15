@@ -191,7 +191,8 @@ impl CopyProof {
                 contents,
             })
         };
-        let proof = copy_all().map_err(|_| reason_now(until, cancel, Reason::TurnUnconfirmed))?;
+        let proof =
+            copy_all().map_err(|err| reason_now(until, cancel, copy_failure(err.kind())))?;
         proof.verify(until, cancel)?;
         Ok(proof)
     }
@@ -203,6 +204,15 @@ impl CopyProof {
         } else {
             Err(reason_now(until, cancel, Reason::TurnUnconfirmed))
         }
+    }
+}
+
+fn copy_failure(kind: io::ErrorKind) -> Reason {
+    match kind {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Reason::SnapshotUnavailable,
+        io::ErrorKind::WouldBlock => Reason::StateBusy,
+        io::ErrorKind::PermissionDenied => Reason::Unavailable,
+        _ => Reason::TurnUnconfirmed,
     }
 }
 
@@ -754,4 +764,14 @@ pub async fn overlay_entry(workflow: PathBuf, key: &str, sha: &str) -> Option<St
         },
     };
     serde_json::to_string(&result).ok()
+}
+
+#[test]
+fn copy_limits_are_not_provider_evidence_failures() {
+    use io::ErrorKind as K;
+    for kind in [K::QuotaExceeded, K::StorageFull] {
+        assert_eq!(copy_failure(kind), Reason::SnapshotUnavailable);
+    }
+    assert_eq!(copy_failure(K::WouldBlock), Reason::StateBusy);
+    assert_eq!(copy_failure(K::InvalidData), Reason::TurnUnconfirmed);
 }

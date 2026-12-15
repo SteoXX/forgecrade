@@ -367,6 +367,8 @@ async fn stage_inputs(
     PreparedFiles::stage(bundle.to_owned(), sidecar.to_owned(), cancel)
         .await
         .map_err(|error| match error {
+            BundleError::Capacity => ProviderError::Storage,
+            BundleError::Contended => ProviderError::Conflict,
             BundleError::Cancelled => ProviderError::Cancelled,
             BundleError::Digest => ProviderError::Protocol,
             BundleError::Unavailable | BundleError::Sidecar => ProviderError::Unavailable,

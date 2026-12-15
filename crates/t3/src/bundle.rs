@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BundleError {
     Cancelled,
+    Capacity,
+    Contended,
     Unavailable,
     Digest,
     Sidecar,
@@ -45,6 +47,8 @@ impl VerifiedBundle {
             .map_err(|_| crate::ProviderError::Unavailable)?
             .map_err(|error| match error {
                 BundleError::Cancelled => crate::ProviderError::Cancelled,
+                BundleError::Capacity => crate::ProviderError::Storage,
+                BundleError::Contended => crate::ProviderError::Conflict,
                 BundleError::Digest => crate::ProviderError::Protocol,
                 BundleError::Unavailable | BundleError::Sidecar => {
                     crate::ProviderError::Unavailable
@@ -60,6 +64,19 @@ impl VerifiedBundle {
     fn copy(bundle: &Path, cancel: &CancellationToken) -> Result<Self, BundleError> {
         check_cancel(cancel)?;
         let origin = directory(bundle).map_err(|_| BundleError::Unavailable)?;
+        // Serialize staging across processes without writing to the source.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            check_cancel(cancel)?;
+            match origin.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(BundleError::Contended),
+                Err(_) => return Err(BundleError::Unavailable),
+            }
+        }
         let private = tempfile::Builder::new()
             .prefix("forgecrade-t3-bundle-")
             .tempdir_in("/tmp")
@@ -157,6 +174,7 @@ impl PreparedFiles {
         )
         .map_err(|error| match error {
             BundleError::Cancelled => BundleError::Cancelled,
+            BundleError::Capacity => BundleError::Capacity,
             _ => BundleError::Sidecar,
         })?;
         Ok(Self(Arc::new(private)))
@@ -335,6 +353,15 @@ fn regular(parent: &File, name: &Path) -> Result<File, std::io::Error> {
     Ok(file)
 }
 
+fn staging_error(error: std::io::Error) -> BundleError {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            BundleError::Capacity
+        }
+        _ => BundleError::Unavailable,
+    }
+}
+
 fn copy_verified(
     mut source: File,
     destination: &Path,
@@ -368,9 +395,7 @@ fn copy_verified(
             return Err(BundleError::Digest);
         }
         input_digest.update(&buffer[..read]);
-        staged
-            .write_all(&buffer[..read])
-            .map_err(|_| BundleError::Unavailable)?;
+        staged.write_all(&buffer[..read]).map_err(staging_error)?;
     }
     if count != original.len()
         || !same_file(
@@ -383,7 +408,7 @@ fn copy_verified(
     staged
         .set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|_| BundleError::Unavailable)?;
-    staged.sync_all().map_err(|_| BundleError::Unavailable)?;
+    staged.sync_all().map_err(staging_error)?;
     drop(staged);
 
     let mut verified = File::open(destination)
@@ -475,4 +500,16 @@ mod tests {
         );
         assert!(!target.exists());
     }
+}
+
+#[test]
+fn distinguishes_staging_capacity_from_missing_input() {
+    use std::io::{Error, ErrorKind};
+    for kind in [ErrorKind::QuotaExceeded, ErrorKind::StorageFull] {
+        assert_eq!(staging_error(Error::from(kind)), BundleError::Capacity);
+    }
+    assert_eq!(
+        staging_error(Error::from(ErrorKind::NotFound)),
+        BundleError::Unavailable
+    );
 }
