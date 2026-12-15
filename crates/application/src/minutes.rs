@@ -78,6 +78,12 @@ impl Client {
         gate: MinutesGate,
         choice: Choice,
     ) -> Result<MinutesView, AppError> {
+        if choice == Choice::Approve
+            && !self.blocking(|s| Ok(s.checks_available)).await?
+            && self.minutes_view().await?.status != MinutesStatus::Delivered
+        {
+            return Err(AppError::Unavailable);
+        }
         Ok(self
             .minutes()
             .await?

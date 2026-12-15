@@ -171,15 +171,11 @@ pub(crate) fn Minutes(
                                 div { class: "actions",
                                     onfocusin: move |_| gate_focus.set(true),
                                     onfocusout: move |_| gate_focus.set(false),
-                                    button {
-                                        class: "btn accent", r#type: "button",
-                                        onclick: move |_| async move {
-                                            if confirm("Approva consegna locale", format!("Destinazione {}\nCandidato {}\nRischio locale.", minutes_profile::DESTINATION, gate.candidate)).await {
-                                                submit.call(Action::Decide(gate, Choice::Approve));
-                                            }
-                                        },
-                                        "Approva consegna locale"
-                                    }
+                                    MinutesApprove { checks_available, approve: move |_| async move {
+                                        if confirm("Approva consegna locale", format!("Destinazione {}\nCandidato {}\nRischio locale.", minutes_profile::DESTINATION, gate.candidate)).await {
+                                            submit.call(Action::Decide(gate, Choice::Approve));
+                                        }
+                                    } }
                                     button {
                                         class: "btn outline", r#type: "button",
                                         onclick: move |_| async move {
@@ -237,6 +233,18 @@ fn MinutesStart(busy: bool, checks_available: bool, start: EventHandler<()>) -> 
     }
 }
 
+#[component]
+fn MinutesApprove(checks_available: bool, approve: EventHandler<()>) -> Element {
+    rsx! {
+        button { class: "btn accent", r#type: "button", disabled: !checks_available,
+            onclick: move |_| approve.call(()), "Approva consegna locale"
+        }
+        if !checks_available {
+            p { role: "status", class: "notice warning", "Consegna non disponibile. Per approvare occorre ripetere i controlli isolati." }
+        }
+    }
+}
+
 fn expiry_focus(now: Option<u64>, expires_at: u64, focused: bool) -> Option<bool> {
     now.is_none_or(|time| time >= expires_at).then_some(focused)
 }
@@ -244,6 +252,20 @@ fn expiry_focus(now: Option<u64>, expires_at: u64, focused: bool) -> Option<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn approval_requires_checks_even_for_a_persisted_gate() {
+        for available in [true, false] {
+            let mut dom = VirtualDom::new_with_props(
+                |available| rsx! { MinutesApprove { checks_available: available, approve: |_| {} } },
+                available,
+            );
+            dom.rebuild_in_place();
+            let html = dioxus_ssr::render(&dom);
+            assert_eq!(html.contains("disabled"), !available);
+            assert_eq!(html.contains("Consegna non disponibile"), !available);
+        }
+    }
+
     #[test]
     fn expiry_transfers_only_focus_inside_the_gate() {
         for focused in [false, true] {
