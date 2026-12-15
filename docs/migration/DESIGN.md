@@ -1,0 +1,52 @@
+# Riferimento visivo della migrazione desktop
+
+Baseline `204c451cc65299db1721692c6fab1f063d06cfd9`. L'interfaccia operativa mantiene la lingua italiana, il marchio Forgecrade e i due temi. La landing promozionale è l'unica superficie visiva esclusa dal brief. Le demo sintetiche entrano nel desktop come superfici riconoscibili e separate dal registro operativo.
+
+## Inventario delle superfici
+
+| Vista legacy | Componenti e varianti | Comportamenti da conservare |
+| --- | --- | --- |
+| `/` · Landing | Identità, illustrazione della fabbrica, presentazione delle fasi, FAQ e collegamenti. | Rimuovere la superficie promozionale e il collegamento al sito. Conservare il marchio, gli asset pertinenti e le licenze. |
+| `/app` · Console demo | Pipeline orizzontale a fasi, badge su nodi e stati, barra con ricerca e runtime, navigazione laterale comprimibile, coda, approvazioni, storico e filtro per repository. Dettaglio run con timeline, log, artifact a fisarmonica e pannello decisione. | Esplicitare l'origine sintetica di ogni stato e decisione. Conservare ricerca anche da tastiera, creazione di run simulate, filtri, densità, stato vuoto, disconnessione e ripresa. |
+| `/workspace` · Archivio fixture M1 | Lista run, inspector con stato e tempi, richiesta di decisione, timeline e registro. | Conservare selezione alla rilettura, riconnessione, stato scaduto, errore con ultimo snapshot, distinzione tra archivio e motore attivo. |
+| `/task` · Task Atlas | Intestazione con azione, cronologia a sinistra, inspector, diff, test, SHA e scelta a destra. | Conservare avvio, evidenze, decisione su revisione esatta, scadenza, feedback in attesa, esito di una decisione concorrente o con ricevuta persa. |
+| `/beta` · Fixture Atlas e Invoice | Testata con stato, tema e densità. Lista con Attività/Inbox e inspector con Piano, Diff e test e Log. Dialog di integrazione. Variante del planner con Codex e azioni di annullamento e riconciliazione. | Mantenere stato del servizio, selezione, decisioni sulla ref e sullo SHA, esiti incerti e focus. Distinguere riconciliazione da avvio e assenza di prove da esito positivo. |
+| `/beta#projects` · Progetti Git | Barra Progetti Git/Fixture, rail con form di registrazione e storico, configurazione di branch e verifica, intake su due colonne quando c'è spazio. | Conservare registrazione, validazione, scelta della base, priorità, budget, criteri, chiarimenti, consenso e storico. Sostituire il campo cartella limitato dal web con il selettore nativo entro i limiti delle policy. |
+| `/beta#projects` · Profilo Testo | Percorsi assistito e manuale, proposta, dipendenze, preview, autorizzazione, decisione, timeline di tentativi e controlli, diff modale, esito con base, candidato e ref. | Conservare scelta del piano e digest, evidenza nello stesso contesto della decisione, dettagli e filtro dei tentativi, warning in riconnessione, approvazioni scadute e azione successiva esplicita. |
+| `/beta#projects` · Pilot e ripristino | Il Pilot apre direttamente Progetti Git. Storico espandibile con impronta SHA-256, stato di verifica e report della copia ripristinata. | Conservare il consenso e la separazione tra stato attivo e storico ripristinato. Nessun riavvio implicito di sessioni o approvazioni. |
+| `/beta` · Minutes | Sezione condizionale con brief, test consentito, stato, evidenza, diff espandibile, veto, decisione e verifica della consegna. | Mostrare dati e azioni consentiti dal runtime. A scadenza o invalidazione del gate preservare il diff e spostare il focus solo quando l'azione a fuoco perde validità. |
+| M17 · Preview, DAG e QA | La baseline offre il flusso tramite CLI, con documentazione in `docs/M17-PREVIEW.md`. | Conservare la capacità di leggere preview, digest, stati ed evidenze anche se la superficie desktop cambia. La CLI comprendeva anche riconciliazione e stop. |
+
+## Token, asset e componenti
+
+I CSS di riferimento sono `src/base.css`, `console.css`, `workspace.css`, `task.css`, `beta.css` e `projects.css`. Le parti che dipendono da utility Tailwind richiedono equivalenti CSS locali quando il markup Rust usa le stesse classi.
+
+| Token | Tema chiaro | Tema scuro |
+| --- | --- | --- |
+| Sfondo | `#f8f8f4` | `#101113` |
+| Pannello | `#fff` | `#17181b` |
+| Superficie attenuata | `#efefeb` | `#222327` |
+| Testo / secondario | `#191a18` / `#60615b` | `#f4f4f3` / `#abaeb7` |
+| Bordo / divisore | `#d9dad4` / `#c5c6bf` | `#303136` / `#46474d` |
+| Accento / selezione | `#ff6722` / `#aa3801` | `#ff702f` / `#ff874d` |
+| Positivo | `#19704e` | `#63dbaa` |
+| Avviso | `#8c5200` | `#ffbe61` |
+| Focus e informazione | `#245aa9` | `#82b5ff` |
+| Errore | `#ba3434` | `#ff8c84` |
+| Ombra | `0 6px 25px #15160a09` | Nessuna |
+
+- Geist variabile in WOFF2 per titoli e testo, 13–14 px per il corpo operativo. Titolo Console 32 px e titoli Dashboard tra 26 e 50 px. IBM Plex Mono 500 per etichette da 11 px, valori, hash e log da 12 px. Newsreader corsivo serve la landing.
+- `public/mark.svg` è il marchio arancione a strati. L'originale usa il simbolo da 32 px accanto al wordmark Geist. L'illustrazione della fabbrica è in `public/factory.webp` e `factory-small.webp`. Le licenze storiche sono in `public/licenses/`. La libreria Lucide usa icone lineari da 18 px con tratto 1,75 px. Conservare l'attribuzione Lucide per eventuali tracciati riutilizzati.
+- La Console ha rail da 226 px, area principale larga al massimo 1512 px, margini da 24 a 54 px e pannelli da 12 px di raggio. Il layout operativo arriva a 1200 px in Fixture, a 1440 px in Progetti e a 1136 px nell'archivio. La rail Progetti varia tra 222 e 268 px. In Fixture il dettaglio resta accanto alla lista sopra 850 px e si impila sotto.
+- Il pannello Fixture ha raggio da 14 px e separatori da 1 px. Spaziatura interna ordinaria 30 px, compatta 18 px. Le righe passano da 15 a 8 px di padding. I pulsanti condividono varianti pieno, accento, contorno e ghost. Altezza ordinaria 40 px, grande 48 px, piccola 32 px, quadrata 36 px.
+- Dialog con sfondo del pannello, raggio da 12 px, bordo forte e oscuramento dello sfondo. Il dialog Invoice è largo al massimo 600 px e alto al massimo il 90% della finestra. Le decisioni evidenziano destinazione, revisione, rischio, scadenza e riscontri prima dell'azione.
+
+## Accessibilità e aggiornamenti
+
+- Conservare link salta al contenuto, nomi accessibili dei controlli solo icona e outline blu di 3 px con offset di 3 px. Il cambio di pagina porta il focus al contenuto visibile. Escape chiude i dialog e riporta il focus all'azione di origine quando ancora presente.
+- Conservare i contrasti, il feedback testuale oltre al colore e le etichette di stato annunciate. Una selezione o una scheda attiva conserva il focus durante l'aggiornamento. Marcare i comandi pendenti e preservare diff, evidenza, selezione e scroll durante riconnessioni.
+- La baseline riduce animazione, transizione e scorrimento animato con `prefers-reduced-motion`. I test tastiera, axe e larghezze strette della baseline sono riferimenti per la verifica desktop. Ridimensionamento e densità di pixel vanno verificati separatamente sulla WebView di sistema.
+
+## Prove riproducibili
+
+La baseline si verifica da una copia isolata del commit, con Node 22.22.1, pnpm 11.25.0, Chrome 159.0.8154.58 e Playwright Test 1.66.0. Le fixture caricano una scheda in memoria o un database temporaneo, con repository creati dalla suite e con il provider reale disattivato. Eseguire `pnpm migrate` due volte, poi `CAPTURE=1 pnpm check`. Le schermate di riferimento coprono larghezze di 1440 × 900 e 390 × 844 a DPR 1 con movimento ridotto nella seconda configurazione. Il test Fixture verifica anche una larghezza minima di 320 px. I risultati restano nell'archivio temporaneo delle prove, fuori dall'indice Git.
