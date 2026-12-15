@@ -100,39 +100,36 @@ impl Client {
 
     /// Read the result even if the notification preceded the next UI refresh.
     pub fn invoice_activity(&self) -> InvoiceActivity {
-        *self.invoice_activity.borrow()
+        self.invoice_activity.borrow().1
     }
 
-    pub(super) fn resume_invoice(&self) {
+    pub(super) fn resume_invoice(&self, expected: Control) {
         let activity = self.invoice_activity.clone();
-        if !activity.send_if_modified(|s| {
-            if *s == InvoiceActivity::Resuming {
-                return false;
-            }
-            *s = InvoiceActivity::Resuming;
-            true
-        }) {
-            return;
-        }
+        let gate = Arc::clone(&self.invoice_resume_gate);
+        activity.send_replace((Some(expected), InvoiceActivity::Resuming));
         let session = Arc::clone(&self.session);
         let cancel = self.cancellation.child_token();
         let changes = self.changes.clone();
         let observer = self.invoice_reserved.clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| {
+                let _serial = gate.lock().map_err(|_| AppError::Storage)?;
                 let engine = {
                     let state = session.lock().map_err(|_| AppError::Storage)?;
                     Invoice::open(&state.invoice, &state.owner.root().join("invoice"))
                         .map_err(|_| AppError::Storage)?
                 };
                 let engine = engine.with_cancellation(cancel);
+                if engine.pending_resume_command()? != Some(expected) {
+                    return Ok(None);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if engine.authorized_offline() {
                     let rt = tokio::runtime::Handle::current();
                     let resumed = invoice::OfflineInvoice::reopen(engine.clone(), &rt)
-                        .and_then(|profile| profile.resume(&rt));
+                        .and_then(|profile| profile.resume_for(&rt, expected));
                     if resumed.is_err() && engine.pending_resume()? {
-                        engine.pause_failed_resume()?;
+                        engine.pause_failed_resume(expected)?;
                     }
                     return resumed.map(Some).map_err(AppError::from);
                 }
@@ -144,10 +141,16 @@ impl Client {
                     })
                     .map_err(AppError::from)
             })();
-            activity.send_replace(match result {
-                Ok(_) => InvoiceActivity::Idle,
-                Err(AppError::Unavailable) => InvoiceActivity::RuntimeUnavailable,
-                Err(_) => InvoiceActivity::Unconfirmed,
+            activity.send_if_modified(|state| {
+                if state.0 != Some(expected) {
+                    return false;
+                }
+                state.1 = match result {
+                    Ok(_) => InvoiceActivity::Idle,
+                    Err(AppError::Unavailable) => InvoiceActivity::RuntimeUnavailable,
+                    Err(_) => InvoiceActivity::Unconfirmed,
+                };
+                true
             });
             changes.send_modify(|n| *n = n.wrapping_add(1));
         });
@@ -218,20 +221,22 @@ impl Client {
                     return Ok((
                         plan,
                         command.action == invoice::ControlAction::Resume
-                            && invoice.pending_resume()?,
+                            && invoice.pending_resume_command()? == Some(command),
                     ));
                 }
                 let plan = invoice.control(command)?;
                 Ok((
                     plan,
-                    command.action == invoice::ControlAction::Resume && invoice.pending_resume()?,
+                    command.action == invoice::ControlAction::Resume
+                        && invoice.pending_resume_command()? == Some(command),
                 ))
             })
             .await?;
         if resume {
-            self.resume_invoice();
+            self.resume_invoice(command);
         } else if plan.status == invoice::Status::Cancelled {
-            self.invoice_activity.send_replace(InvoiceActivity::Idle);
+            self.invoice_activity
+                .send_replace((None, InvoiceActivity::Idle));
         }
         Ok(Some(plan))
     }

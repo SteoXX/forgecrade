@@ -252,7 +252,8 @@ struct Session {
 pub struct Client {
     session: Arc<Mutex<Session>>,
     invoice_supported: bool,
-    invoice_activity: watch::Sender<InvoiceActivity>,
+    invoice_activity: watch::Sender<(Option<invoice::Control>, InvoiceActivity)>,
+    invoice_resume_gate: Arc<Mutex<()>>,
     invoice_reserved: Option<fixtures::ReservationObserver>,
     changes: watch::Sender<u64>,
     checks: Arc<Semaphore>,
@@ -312,8 +313,8 @@ impl Client {
                 checks::recover(&mut store, &database)?;
                 suggestions::recover(&mut store, &database)?;
                 let supported = invoice::Invoice::execution_supported();
-                let resume = supported
-                    && invoice::Invoice::open(&invoice, &root.join("invoice"))
+                let resume = if supported {
+                    invoice::Invoice::open(&invoice, &root.join("invoice"))
                         .and_then(|engine| {
                             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                             {
@@ -327,9 +328,12 @@ impl Client {
                                     tracing::warn!("invoice receipt reconciliation incomplete");
                                 }
                             }
-                            engine.pending_resume()
+                            engine.pending_resume_command()
                         })
-                        .map_err(|_| AppError::Uncertain)?;
+                        .map_err(|_| AppError::Uncertain)?
+                } else {
+                    None
+                };
                 let text = TextWorkflow::new(database.clone(), root);
                 Ok::<_, AppError>((
                     Session {
@@ -357,15 +361,16 @@ impl Client {
             session: Arc::new(Mutex::new(session)),
             invoice_supported,
             invoice_reserved,
-            invoice_activity: watch::channel(InvoiceActivity::Idle).0,
+            invoice_activity: watch::channel((None, InvoiceActivity::Idle)).0,
+            invoice_resume_gate: Arc::new(Mutex::new(())),
             text: Arc::new(text),
             checks: Arc::new(Semaphore::new(STANDALONE_CHECKS)),
             changes: watch::channel(0).0,
             _lifetime: Arc::new(cancellation.clone().drop_guard()),
             cancellation,
         };
-        if resume {
-            client.resume_invoice();
+        if let Some(expected) = resume {
+            client.resume_invoice(expected);
         }
         Ok(client)
     }

@@ -457,7 +457,7 @@ impl Invoice {
     ///
     /// # Errors
     /// Refuses unbound runs or an unavailable journal.
-    pub fn pause_failed_resume(&self) -> Result<()> {
+    pub fn pause_failed_resume(&self, expected: Control) -> Result<()> {
         let _fence = self.dispatch_fence()?;
         let binding = self.binding()?;
         self.update(|current, events| {
@@ -470,6 +470,7 @@ impl Invoice {
             };
             if plan.paused
                 || plan.lease.is_some()
+                || *command != expected
                 || command.run != plan.seed.run
                 || command.action != crate::ControlAction::Resume
             {
@@ -914,7 +915,7 @@ impl OfflineInvoice {
     /// # Errors
     /// A failed observation leaves its durable reservation fenced.
     pub fn drive(&self, rt: &Handle) -> Result<Plan> {
-        self.execute(rt, false)
+        self.execute(rt, None)
     }
 
     /// Continue a durable resume after a confirmed stop. Existing role
@@ -923,17 +924,28 @@ impl OfflineInvoice {
     /// # Errors
     /// Refuses unbound or unverifiable runs.
     pub fn resume(&self, rt: &Handle) -> Result<Plan> {
-        self.invoice.expire_resume()?;
-        if !self.invoice.pending_resume()? {
+        let Some(expected) = self.invoice.pending_resume_command()? else {
             return self.snapshot();
-        }
-        self.execute(rt, true)
+        };
+        self.resume_for(rt, expected)
     }
 
-    fn execute(&self, rt: &Handle, resuming: bool) -> Result<Plan> {
+    /// Resume only the command that originally started this worker.
+    ///
+    /// # Errors
+    /// Returns storage, authorization or execution failures for that run.
+    pub fn resume_for(&self, rt: &Handle, expected: Control) -> Result<Plan> {
+        self.invoice.expire_resume()?;
+        if self.invoice.pending_resume_command()? != Some(expected) {
+            return self.snapshot();
+        }
+        self.execute(rt, Some(expected))
+    }
+
+    fn execute(&self, rt: &Handle, resuming: Option<Control>) -> Result<Plan> {
         let invoice = &self.invoice;
         let current = self.snapshot()?;
-        if (current.status != Status::Running && !(resuming && recoverable(&current)))
+        if (current.status != Status::Running && !(resuming.is_some() && recoverable(&current)))
             || current.paused
         {
             return Ok(current);
@@ -941,7 +953,7 @@ impl OfflineInvoice {
         invoice.authority()?;
         let peers = self.peers(rt, &current)?;
         let mut owned = None;
-        let result = self.waves(rt, &peers, &mut owned);
+        let result = self.waves(rt, &peers, &mut owned, resuming);
         peers.shutdown(rt)?;
         if let Some(token) = owned {
             invoice.record_reaped(self.run, token)?;
@@ -983,7 +995,13 @@ impl OfflineInvoice {
         result
     }
 
-    fn waves(&self, rt: &Handle, peers: &Peers, owned: &mut Option<u64>) -> Result<Plan> {
+    fn waves(
+        &self,
+        rt: &Handle,
+        peers: &Peers,
+        owned: &mut Option<u64>,
+        resuming: Option<Control>,
+    ) -> Result<Plan> {
         let invoice = &self.invoice;
         let repo = invoice.repo()?;
         loop {
@@ -1000,6 +1018,10 @@ impl OfflineInvoice {
             }
             let reserved = invoice.update(|current, events| {
                 invoice.authority()?;
+                if owned.is_none() && let Some(expected) = resuming
+                    && !matches!(events.last(), Some(PlanEvent::Controlled { command, .. }) if *command == expected) {
+                    return Err(InvoiceError::Conflict);
+                }
                 if current != Some(&seen) {
                     return Err(InvoiceError::Conflict);
                 }
@@ -1625,6 +1647,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_preflight_cannot_compensate_a_newer_resume() {
+        use crate::ControlAction::{Pause, Resume};
+        let state = tempfile::tempdir().unwrap();
+        let invoice = Invoice::open(&state.path().join("db"), state.path()).unwrap();
+        let seed = invoice.prepare_seed(Limits::default()).unwrap();
+        invoice
+            .bind_initial(&seed, state.path().join("absent"))
+            .unwrap();
+        invoice.recover_authorization().unwrap();
+        let first = Control::new(seed.run, Resume);
+        let second = Control::new(seed.run, Resume);
+        invoice.control_offline(first).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                assert_eq!(invoice.pending_resume_command().unwrap(), Some(first));
+                barrier.wait();
+                barrier.wait();
+                invoice.pause_failed_resume(first).unwrap();
+            });
+            barrier.wait();
+            invoice
+                .control_offline(Control::new(seed.run, Pause))
+                .unwrap();
+            invoice.control_offline(second).unwrap();
+            barrier.wait();
+            worker.join().unwrap();
+        });
+        assert_eq!(invoice.pending_resume_command().unwrap(), Some(second));
+        invoice.pause_failed_resume(second).unwrap();
+        assert!(invoice.snapshot().unwrap().unwrap().paused);
+    }
+
+    #[test]
     fn expired_resume_is_terminal_even_across_reopen_without_tools() {
         use std::sync::atomic::{AtomicU64, Ordering};
         for restart in [true, false] {
@@ -1865,7 +1921,7 @@ async fn owner_exit_between_jobs_observes_first_claim_and_preserves_charge() {
                 controller.control_offline(Control::new(plan.seed.run,crate::ControlAction::Pause)).unwrap();
             }));
             let peer = profile.peers(&rt,&profile.snapshot().unwrap()).unwrap();
-            let result = profile.waves(&rt,&peer,&mut None);
+            let result = profile.waves(&rt,&peer,&mut None,None);
             peer.shutdown(&rt).unwrap();
             assert!(result.is_err());
             // End the process before the supervisor would journal cessation.

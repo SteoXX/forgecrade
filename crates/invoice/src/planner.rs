@@ -407,23 +407,36 @@ impl Invoice {
     /// # Errors
     /// Refuses inconsistent or unavailable evidence.
     pub fn pending_resume(&self) -> Result<bool> {
+        Ok(self.pending_resume_command()?.is_some())
+    }
+
+    /// Identify the precise unconsumed durable command, including its idempotency key.
+    ///
+    /// # Errors
+    /// Refuses inconsistent or unavailable evidence.
+    pub fn pending_resume_command(&self) -> Result<Option<Control>> {
         let events = journal::load(&self.database)?;
         let Some(plan) = journal::state(&events)? else {
-            return Ok(false);
+            return Ok(None);
+        };
+        let Some(PlanEvent::Controlled { command, .. }) = events.last() else {
+            return Ok(None);
         };
         if plan.paused
-            || !matches!(events.last(), Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
+            || command.run != plan.seed.run
+            || command.action != crate::ControlAction::Resume
         {
-            return Ok(false);
+            return Ok(None);
         }
         if plan.seed.runtime.is_none() {
-            return Ok(plan.status == Status::Running);
+            return Ok((plan.status == Status::Running).then_some(*command));
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        return Ok(self.authorized_offline()
-            && (plan.status == Status::Running || offline::recoverable(&plan)));
+        return Ok((self.authorized_offline()
+            && (plan.status == Status::Running || offline::recoverable(&plan)))
+        .then_some(*command));
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Ok(false)
+        Ok(None)
     }
 
     /// Continue only a durable resume that has not yet produced a reservation.
