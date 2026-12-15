@@ -516,10 +516,11 @@ async fn observe(
         while events.changed().await.is_ok() {
             let revision = *epoch.peek();
             if let Ok(updated) = client.execute(Command::Refresh).await
-                && revision == *epoch.peek()
                 && snapshot.peek().as_ref().is_some_and(|current| {
-                    current.selected.as_ref().map(|view| view.id)
-                        == updated.selected.as_ref().map(|view| view.id)
+                    accepts_refresh(
+                        (*epoch.peek(), current.selected.as_ref().map(|view| view.id)),
+                        (revision, updated.selected.as_ref().map(|view| view.id)),
+                    )
                 })
                 && !matches!(*status.peek(), LocalStatus::Error(_))
             {
@@ -529,6 +530,13 @@ async fn observe(
         source.set(None);
         return;
     }
+}
+
+fn accepts_refresh(
+    confirmed: (u64, Option<ProjectId>),
+    observed: (u64, Option<ProjectId>),
+) -> bool {
+    confirmed == observed
 }
 
 fn reconcile_snapshot(mut snapshot: Signal<Option<Snapshot>>, next: Snapshot) {
@@ -659,8 +667,31 @@ fn Fixtures(
 }
 
 #[cfg(test)]
-mod preference_tests {
+mod desktop_tests {
     use super::*;
+    #[tokio::test]
+    async fn refresh_read_during_selection_cannot_restore_previous_project() {
+        let a = ProjectId::new();
+        let b = ProjectId::new();
+        let read = tokio::sync::Barrier::new(2);
+        let selected = tokio::sync::Barrier::new(2);
+        let confirmed = std::cell::Cell::new((1, Some(a)));
+        let observer = async {
+            let stale = confirmed.get();
+            read.wait().await;
+            selected.wait().await;
+            assert!(!accepts_refresh(confirmed.get(), stale));
+            assert!(!accepts_refresh(confirmed.get(), (0, Some(b))));
+            assert!(accepts_refresh(confirmed.get(), (1, Some(b))));
+        };
+        let selection = async {
+            read.wait().await;
+            confirmed.set((1, Some(b)));
+            selected.wait().await;
+        };
+        tokio::join!(observer, selection);
+    }
+
     #[tokio::test]
     async fn delayed_writer_coalesces_bursts_and_flushes_on_close() {
         let (sender, receiver) = tokio::sync::watch::channel(None);
