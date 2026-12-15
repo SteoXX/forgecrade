@@ -209,6 +209,23 @@ fn App() -> Element {
     let _ = use_future(move || observe(client, snapshot, status, epoch));
 
     let window = use_window();
+    let closing_window = window.clone();
+    let saves = use_hook(move || {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        spawn(async move {
+            persist_preferences(
+                receiver,
+                |prefs| prefs.save(),
+                move || {
+                    notice.set(Some("Impossibile salvare le preferenze della finestra."));
+                },
+            )
+            .await;
+            closing_window.close();
+        });
+        sender
+    });
+    let close_saves = saves.clone();
     let window_for_events = window.clone();
     let _ = use_wry_event_handler(move |event, _| {
         let Event::WindowEvent {
@@ -243,10 +260,10 @@ fn App() -> Element {
             if let Some(client) = client.peek().as_ref() {
                 client.cancel();
             }
-            if let Err(error) = save_preferences(*prefs.peek(), &window_for_events) {
-                tracing::warn!(io_kind = ?error.kind(), "window preferences could not be saved");
-            }
-            window_for_events.close();
+            close_saves.send_replace(Some((
+                window_preferences(*prefs.peek(), &window_for_events),
+                true,
+            )));
         }
     });
 
@@ -280,6 +297,7 @@ fn App() -> Element {
     let status_tone = status.read().tone();
     let status_label = status.read().label().to_owned();
     let theme_window = window.clone();
+    let theme_saves = saves.clone();
     let move_focus = use_callback(move |()| {
         let target = content.peek().clone();
         if let Some(target) = target {
@@ -370,9 +388,11 @@ fn App() -> Element {
                             aria_pressed: compact,
                             onclick: move |_| {
                                 prefs.write().compact = !compact;
-                                if save_preferences(*prefs.peek(), &window).is_err() {
-                                    notice.set(Some("Impossibile salvare le preferenze della finestra."));
-                                }
+                                saves.send_modify(|pending| {
+                                    if !matches!(pending, Some((_, true))) {
+                                        *pending = Some((window_preferences(*prefs.peek(), &window), false));
+                                    }
+                                });
                             },
                             Icon { glyph: Glyph::Rows }
                         }
@@ -381,9 +401,11 @@ fn App() -> Element {
                             label: theme_label,
                             on_click: move |_| {
                                 prefs.write().dark = !dark;
-                                if save_preferences(*prefs.peek(), &theme_window).is_err() {
-                                    notice.set(Some("Impossibile salvare le preferenze della finestra."));
-                                }
+                                theme_saves.send_modify(|pending| {
+                                    if !matches!(pending, Some((_, true))) {
+                                        *pending = Some((window_preferences(*prefs.peek(), &theme_window), false));
+                                    }
+                                });
                             },
                         }
                     }
@@ -524,16 +546,39 @@ fn reconcile_snapshot(mut snapshot: Signal<Option<Snapshot>>, next: Snapshot) {
     }
 }
 
-fn save_preferences(
+async fn persist_preferences(
+    mut receiver: tokio::sync::watch::Receiver<Option<(Preferences, bool)>>,
+    save: impl Fn(Preferences) -> std::io::Result<()> + Send + Clone + 'static,
+    mut failed: impl FnMut(),
+) {
+    while receiver.changed().await.is_ok() {
+        let Some((prefs, closing)) = *receiver.borrow_and_update() else {
+            continue;
+        };
+        let save = save.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || save(prefs)).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!("window preferences could not be saved");
+            failed();
+        }
+        if closing {
+            break;
+        }
+    }
+}
+
+fn window_preferences(
     mut prefs: Preferences,
     window: &dioxus::desktop::DesktopService,
-) -> std::io::Result<()> {
+) -> Preferences {
     if !window.is_maximized() && !window.is_minimized() {
         let size = window.inner_size().to_logical::<f64>(window.scale_factor());
         prefs.width = size.width.clamp(480.0, 7680.0);
         prefs.height = size.height.clamp(360.0, 4320.0);
     }
-    prefs.save()
+    prefs
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,5 +655,40 @@ fn Fixtures(
         if show_minutes() {
             div { hidden: page != FixturePage::Minutes, minutes::Minutes { client, checks_available, working: minutes_work } }
         }
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+    #[tokio::test]
+    async fn delayed_writer_coalesces_bursts_and_flushes_on_close() {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let (started, mut writes) = tokio::sync::mpsc::unbounded_channel();
+        let writer = async move {
+            let save = move |prefs: Preferences| {
+                started.send(prefs.width as u32).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                Ok(())
+            };
+            persist_preferences(receiver, save, || panic!("unexpected failure")).await;
+        };
+        let changes = async move {
+            let send = |width, closing| {
+                sender.send_replace(Some((
+                    Preferences {
+                        width,
+                        ..Preferences::default()
+                    },
+                    closing,
+                )));
+            };
+            send(800., false);
+            assert_eq!(writes.recv().await, Some(800));
+            send(900., false);
+            send(1000., true);
+            assert_eq!(writes.recv().await, Some(1000));
+        };
+        tokio::join!(writer, changes);
     }
 }
