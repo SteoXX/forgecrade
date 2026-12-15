@@ -336,6 +336,28 @@ struct Counts {
     unresolved: usize,
 }
 
+fn verify_logical_fingerprint(main: &mut Store, version: u8, expected: Digest) -> Result<()> {
+    if version == 1 && main.legacy_fingerprint()? != expected.as_str() {
+        return Err(ArchiveError::Invalid("legacy logical fingerprint mismatch"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_discordant_v1_logical_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(&dir.path().join("synthetic.sqlite"))?;
+    let expected = "b69b80c3eb06fa673f9d5b3e0b325308f4a4f8e81cff4fab944ed2cd8274e0bc"
+        .parse()
+        .unwrap();
+    verify_logical_fingerprint(&mut store, 1, expected)?;
+    assert!(matches!(
+        verify_logical_fingerprint(&mut store, 1, digest(b"another logical snapshot")?),
+        Err(ArchiveError::Invalid("legacy logical fingerprint mismatch"))
+    ));
+    Ok(())
+}
+
 fn materialize(
     root: &Path,
     manifest: &Manifest,
@@ -356,6 +378,7 @@ fn materialize(
         validate_history,
     )?;
     let mut main = Store::open(main.path())?;
+    verify_logical_fingerprint(&mut main, manifest.version, manifest.fingerprint)?;
     let (invoice, packs) = if manifest.invoice_database {
         let (bytes, packs) = supplemental
             .split_first()

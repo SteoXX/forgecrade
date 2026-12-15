@@ -8,6 +8,7 @@
 mod backup;
 mod fixture_run;
 mod invoice;
+mod legacy;
 mod project;
 mod schema;
 mod task;
