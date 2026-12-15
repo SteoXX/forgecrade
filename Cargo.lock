@@ -260,6 +260,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-invoice"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-persistence",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "forgecrade-persistence"
 version = "1.0.0-rc.1"
 dependencies = [
