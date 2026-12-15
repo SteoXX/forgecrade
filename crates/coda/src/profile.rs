@@ -152,6 +152,7 @@ pub(crate) async fn validate(intent: &Intent) -> Result<CodaCase, Refusal> {
 
 pub(crate) async fn executable() -> Result<(), Refusal> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || !crate::worker::available()
         || !forgecrade_runtime::probe_check_support().await
     {
         return Err(Refusal::ExecutionUnavailable);
@@ -171,7 +172,7 @@ async fn environment_digest() -> Result<Digest, Refusal> {
         "git": git,
         "bubblewrap": bwrap,
         "prlimit": prlimit,
-        "runner": "forgecrade-coda-rust-v1",
+        "runner": "forgecrade-coda-rust-v2",
         "sandbox": "private namespaces; read-only /usr and /check; no host environment",
     }))
 }

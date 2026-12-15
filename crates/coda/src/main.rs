@@ -20,6 +20,15 @@ use tokio_util::sync::CancellationToken;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, request] = args.as_slice()
+        && command == "--qa-worker"
+    {
+        return if forgecrade_coda::serve_qa_worker(Path::new(request)).await {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let result = run(&args).await.or_else(|reason| {
         output(
             &Response::Refusal {

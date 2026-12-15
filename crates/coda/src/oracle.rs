@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use forgecrade_git::Repository;
 use forgecrade_preview::{Check, CheckStatus, Digest, GitSha, PreviewId, Refusal, Version};
-use forgecrade_runtime::{CodaError, CodaInvocation, CodaOutput, run_coda_leased};
+use forgecrade_runtime::{CodaError, CodaInvocation, CodaOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::ownership;
 use crate::profile::{BASE, CodaCase, FILES};
+use crate::{ownership, worker};
 
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(2);
 const SUITE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -283,11 +283,11 @@ where
         } else {
             CodaInvocation::CliTests
         };
-        match run_coda_leased(
+        match worker::launch(
             &scoped,
             command,
             qa.budget.min(VECTOR_TIMEOUT),
-            qa.cancel.clone(),
+            &qa.cancel,
             qa.lease,
         )
         .await
@@ -339,14 +339,14 @@ where
             .min(SUITE_TIMEOUT)
             .saturating_sub(start.elapsed())
             .min(VECTOR_TIMEOUT);
-        let result = run_coda_leased(
+        let result = worker::launch(
             files,
             CodaInvocation::Cli {
                 args: &argv,
                 stdin: &stdin,
             },
             remaining,
-            qa.cancel.clone(),
+            &qa.cancel,
             qa.lease,
         )
         .await;

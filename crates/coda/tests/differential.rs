@@ -292,3 +292,391 @@ async fn stop_on_preview_without_authorization_leaves_the_sqlite_file_unchanged(
     assert_eq!(fs::read(database)?, before);
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod crash {
+    use super::*;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::fs::{File, TryLockError};
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use forgecrade_preview::ExecutionRole;
+    use rustix::fs::{Mode, OFlags, open};
+    use tokio::process::Command;
+
+    async fn available() -> bool {
+        let available = forgecrade_runtime::probe_check_support().await;
+        assert!(
+            available || std::env::var_os("FORGECRADE_REQUIRE_CODA_SANDBOX").is_none(),
+            "a qualified Coda sandbox is required for this test run"
+        );
+        if !available {
+            eprintln!("Coda process-kill tests require native Linux sandbox support.");
+        }
+        available
+    }
+
+    fn host_lock_path() -> io::Result<PathBuf> {
+        let uid = fs::metadata("/proc/self")?.uid();
+        Ok(PathBuf::from(format!("/tmp/forgecrade-m17-qa-{uid}.lock")))
+    }
+
+    fn host_lock(path: &Path) -> TestResult<File> {
+        Ok(File::from(open(
+            path,
+            OFlags::CREATE | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?))
+    }
+
+    fn descendants(root: u32) -> Vec<u32> {
+        let mut pending = VecDeque::from([root]);
+        let mut seen = BTreeSet::from([root]);
+        let mut found = Vec::new();
+        while let Some(pid) = pending.pop_front() {
+            if found.len() >= 128 {
+                break;
+            }
+            let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                continue;
+            };
+            for task in tasks.flatten() {
+                let Ok(children) = fs::read_to_string(task.path().join("children")) else {
+                    continue;
+                };
+                for child in children
+                    .split_ascii_whitespace()
+                    .filter_map(|text| text.parse::<u32>().ok())
+                {
+                    if seen.insert(child) {
+                        pending.push_back(child);
+                        found.push(child);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn command_line(pid: u32) -> Vec<String> {
+        fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .filter_map(|field| std::str::from_utf8(field).ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The kernel start time avoids mistaking a reused PID for the old sandbox.
+    #[derive(Debug, Eq, PartialEq)]
+    struct Identity {
+        pid: u32,
+        started: String,
+    }
+
+    impl Identity {
+        fn active(pid: u32) -> Option<Self> {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, values) = stat.rsplit_once(')')?;
+            let mut fields = values.split_ascii_whitespace();
+            if matches!(fields.next()?, "Z" | "X" | "x") {
+                return None;
+            }
+            let started = fields.nth(18)?.to_owned();
+            Some(Self { pid, started })
+        }
+
+        fn still_alive(&self) -> bool {
+            Self::active(self.pid).as_ref() == Some(self)
+        }
+    }
+
+    fn arguments(command: &mut Command, fixture: &Fixture, tape: &Path) {
+        command
+            .arg("plan-run")
+            .arg(&fixture.state)
+            .arg(&fixture.root)
+            .arg(fixture.key.run_id.as_str())
+            .arg(fixture.key.revision.to_string())
+            .arg(fixture.plan.as_str())
+            .arg(tape);
+    }
+
+    #[tokio::test]
+    async fn killed_during_real_qa_releases_sandbox_and_consumes_authority_once() -> TestResult {
+        if !available().await {
+            return Ok(());
+        }
+        let mut fixture = Fixture::prepare(CodaCase::Q2).await?;
+        // Limit the fault to the synthetic fixture's first visible unit suite.
+        // The check intentionally remains active until the controller is killed.
+        let first = fixture
+            .tape
+            .nodes
+            .first_mut()
+            .ok_or("missing first author")?;
+        let visible = first
+            .edits
+            .iter_mut()
+            .find(|edit| edit.path.as_str() == "test/select.test.mjs")
+            .ok_or("missing test file")?;
+        visible.text.push_str("\ntest('hold this synthetic control', async () => {\n  await new Promise(resolve => setTimeout(resolve, 10000))\n})\n");
+        let tape = fixture._temp.path().join("tape.json");
+        fs::write(&tape, serde_json::to_vec(&fixture.tape)?)?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forgecrade-coda"));
+        arguments(&mut command, &fixture, &tape);
+        let mut coordinator = command
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = coordinator.id().ok_or("coordinator without PID")?;
+
+        let (lease_owner, payload) = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if coordinator.try_wait()?.is_some() {
+                    return Err(io::Error::other(
+                        "coordinator exited before the real check started",
+                    ));
+                }
+                for child in descendants(pid) {
+                    let argv = command_line(child);
+                    let leased = argv
+                        .first()
+                        .is_some_and(|program| program.ends_with("/bwrap"))
+                        && argv.windows(2).any(|pair| pair == ["--sync-fd", "0"]);
+                    if !leased {
+                        continue;
+                    }
+                    if let Some(payload) = descendants(child).into_iter().find_map(|process| {
+                        let argv = command_line(process);
+                        (argv
+                            .first()
+                            .is_some_and(|program| program.ends_with("/node"))
+                            && argv.iter().any(|arg| arg == "--test"))
+                        .then(|| Identity::active(process))
+                        .flatten()
+                    }) {
+                        return Ok((child, payload));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        assert!(payload.still_alive());
+        let file = host_lock(&host_lock_path()?)?;
+        assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+        // A separate QA cannot start while the live namespace has the lease.
+        assert!(descendants(pid).contains(&lease_owner));
+
+        coordinator.start_kill()?;
+        let exit = coordinator.wait().await?;
+        assert_eq!(exit.signal(), Some(9));
+        let _competitor = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match file.try_lock() {
+                    Ok(()) => return Ok(file),
+                    Err(TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+            }
+        })
+        .await??;
+        assert!(
+            !payload.still_alive(),
+            "QA lease released while its original Node payload was alive"
+        );
+
+        let before = forgecrade_coda::status(&fixture.state, &fixture.key).await?;
+        let Some(last) = before.events.last() else {
+            return Err("missing check intent".into());
+        };
+        assert!(
+            matches!(last.event, ExecutionEvent::CheckIntent { .. }),
+            "{:?}",
+            last.event
+        );
+        assert!(before.candidate_sha.is_none());
+        let after = forgecrade_coda::reconcile(&fixture.state, &fixture.root, &fixture.key).await?;
+        assert_eq!(after.status, ExecutionStatus::Paused);
+        assert_eq!(after.reason, Some(ExecutionReason::UnknownResult));
+        assert_eq!(after.events.len(), before.events.len() + 1);
+        assert_eq!(&after.events[..before.events.len()], before.events);
+        assert_eq!(
+            after
+                .events
+                .iter()
+                .filter(|row| matches!(row.event, ExecutionEvent::Authorize { .. }))
+                .count(),
+            1
+        );
+        let repeated = execute(
+            &fixture.state,
+            &fixture.root,
+            &fixture.key,
+            &fixture.plan,
+            fixture.tape.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(repeated, after);
+        visible_tape_change_is_refused(&mut fixture).await?;
+        assert_eq!(
+            Repository::inspect(&fixture.project)?.head("main")?,
+            "4cdd925db90822d92c7e1d12800a21e671c6b4d6"
+        );
+        Ok(())
+    }
+
+    async fn visible_tape_change_is_refused(fixture: &mut Fixture) -> TestResult {
+        let first = fixture
+            .tape
+            .nodes
+            .first_mut()
+            .ok_or("missing first author")?;
+        let edit = first.edits.first_mut().ok_or("missing edit")?;
+        edit.text.push('\n');
+        assert_eq!(
+            execute(
+                &fixture.state,
+                &fixture.root,
+                &fixture.key,
+                &fixture.plan,
+                fixture.tape.clone(),
+                CancellationToken::new()
+            )
+            .await,
+            Err(Refusal::DigestMismatch)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_after_aggregate_receipts_confirms_only_matching_candidate_evidence()
+    -> TestResult {
+        if !available().await {
+            return Ok(());
+        }
+        let fixture = Fixture::prepare(CodaCase::Q2).await?;
+        let database = fixture.state.join("preview.sqlite");
+        let checkpoint = fs::read(&database)?;
+        let wal = fixture.state.join("preview.sqlite-wal");
+        let checkpoint_wal = match fs::read(&wal) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let result = execute(
+            &fixture.state,
+            &fixture.root,
+            &fixture.key,
+            &fixture.plan,
+            fixture.tape.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(result.status, ExecutionStatus::QaPassed);
+        let candidate = result
+            .candidate_sha
+            .as_ref()
+            .ok_or("missing verified candidate")?;
+        let aggregate = result
+            .events
+            .iter()
+            .find_map(|row| match row.event {
+                ExecutionEvent::Reserve {
+                    attempt_id,
+                    role: ExecutionRole::Aggregate,
+                    ..
+                } => Some(attempt_id),
+                _ => None,
+            })
+            .ok_or("missing aggregate reservation")?;
+        let workspace = fixture
+            .state
+            .join(format!("dag-{}", canonical_digest(&fixture.key)?))
+            .join("repo");
+        let repo = Repository::inspect(&workspace)?;
+        let reference = format!("refs/forgecrade/attempts/{aggregate}");
+        assert_eq!(repo.exact_ref(&reference)?, candidate.as_str());
+
+        // Preserve the Git artifacts and reconstruct two copies of the precise
+        // checkpoint just before Finish. The public journal writer keeps its normal
+        // transactional and validation rules active for the replayed events.
+        let events = &result.events[..result.events.len() - 1];
+        for changed_digest in [false, true] {
+            // All connections are closed here. Rebuild the transient WAL index from
+            // the checkpoint's own WAL, never from the completed run's sidecars.
+            for path in [&wal, &fixture.state.join("preview.sqlite-shm")] {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            fs::write(&database, &checkpoint)?;
+            if let Some(bytes) = &checkpoint_wal {
+                fs::write(&wal, bytes)?;
+            }
+            let mut journal =
+                PreviewJournal::open(&fixture.state, JournalMode::Execute, Some(&fixture.root))?;
+            for row in events {
+                let mut event = row.event.clone();
+                if changed_digest
+                    && let ExecutionEvent::CheckReceipt {
+                        attempt_id,
+                        ref mut check,
+                        ..
+                    } = event
+                    && attempt_id == aggregate
+                    && check.check_id.as_str() == "legacy"
+                {
+                    check.suite_digest =
+                        Digest::from_bytes(b"synthetic mismatched aggregate receipt");
+                }
+                journal.change_execution(&fixture.key, Some(&fixture.plan), |_| Ok(Some(event)))?;
+            }
+            drop(journal);
+
+            let before = forgecrade_coda::status(&fixture.state, &fixture.key).await?;
+            assert_eq!(before.status, ExecutionStatus::Running);
+            assert!(matches!(before.events.last().map(|row| &row.event),
+                Some(ExecutionEvent::Settle { attempt_id, passed: true, .. }) if *attempt_id == aggregate
+            ));
+            let observed =
+                forgecrade_coda::reconcile(&fixture.state, &fixture.root, &fixture.key).await?;
+            assert_eq!(&observed.events[..before.events.len()], before.events);
+            assert_eq!(observed.events.len(), before.events.len() + 1);
+            if changed_digest {
+                assert_eq!(observed.status, ExecutionStatus::Paused);
+                assert_eq!(observed.reason, Some(ExecutionReason::UnknownResult));
+                assert!(observed.candidate_sha.is_none());
+            } else {
+                assert_eq!(observed.status, ExecutionStatus::QaPassed);
+                assert_eq!(observed.reason, Some(ExecutionReason::Completed));
+                assert_eq!(observed.candidate_sha.as_ref(), Some(candidate));
+            }
+            let replay = execute(
+                &fixture.state,
+                &fixture.root,
+                &fixture.key,
+                &fixture.plan,
+                fixture.tape.clone(),
+                CancellationToken::new(),
+            )
+            .await?;
+            assert_eq!(replay, observed);
+            assert_eq!(repo.exact_ref(&reference)?, candidate.as_str());
+        }
+        Ok(())
+    }
+}

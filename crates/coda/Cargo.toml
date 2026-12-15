@@ -21,8 +21,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process", "time"] }
