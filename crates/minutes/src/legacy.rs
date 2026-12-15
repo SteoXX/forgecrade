@@ -50,9 +50,9 @@ struct Review {
     reason: Option<Reason>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-enum Reason {
+pub enum Reason {
     Logic,
     Tests,
     Scope,
@@ -61,7 +61,19 @@ enum Reason {
 }
 
 impl Reason {
-    const fn as_str(self) -> &'static str {
+    /// Operator-facing description for a verified veto.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Logic => "Risultato non conforme",
+            Self::Tests => "Test di regressione insufficienti",
+            Self::Scope => "Modifiche fuori ambito",
+            Self::Unreadable => "File non leggibili",
+            Self::Other => "Altro problema bloccante",
+        }
+    }
+
+    /// Original code from the review receipt.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Logic => "LOGIC",
             Self::Tests => "TESTS",
@@ -252,6 +264,10 @@ pub(crate) fn view(root: &Path) -> Result<MinutesView, MinutesError> {
             )
         {
             view.status = MinutesStatus::Failed;
+            view.veto = Some(crate::ReviewVeto {
+                sha: candidate,
+                reason: review.reason,
+            });
         }
         return Ok(view);
     }
@@ -304,4 +320,61 @@ pub(crate) fn view(root: &Path) -> Result<MinutesView, MinutesError> {
                 .map_or(true, |head| head != registry.base.as_str());
     }
     Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn veto_keeps_only_the_proven_review_sha_and_optional_reason() {
+        let area = tempfile::tempdir().unwrap();
+        let root = area.path().canonicalize().unwrap();
+        let run = Uuid::new_v4();
+        let base = "1".repeat(40);
+        let candidate = "2".repeat(40);
+        let write = |name: &str, value: serde_json::Value| {
+            std::fs::write(root.join(name), value.to_string()).unwrap()
+        };
+        write(
+            "registry.json",
+            json!({"run":run,"base":base,"repo":root.join("repo"),"inode":"1"}),
+        );
+        write(
+            "start.json",
+            json!({"action":"start","run":run,"base":base,"request":REQUEST,"criterion":CRITERION,"command":COMMAND}),
+        );
+        let turn = |name: &str, sha: &str| json!({"projectId":"fixture","threadId":name,"runId":format!("{name}-turn"),"worktree":format!("{name}-checkout"),"inputSha":sha,"startedAt":100,"completedAt":105});
+        write(
+            "evidence.json",
+            json!({"candidate":candidate,"diff":"+test","exit":0,"output":"","implementation":turn("author",&base)}),
+        );
+        std::fs::create_dir(root.join("t3-receipts")).unwrap();
+        let key = format!("{run}-inspect");
+        write(
+            &format!("t3-receipts/{key}.intent"),
+            json!({"version":1,"dispatchVersion":2,"key":key,"sha":candidate,"model":"gpt-6-luna"}),
+        );
+        let reviewer = turn("reviewer", &candidate);
+        for reason in [Some(Reason::Tests), None] {
+            write(
+                "review.json",
+                json!({"turn":reviewer,"pass":false,"reason":reason}),
+            );
+            assert!(view(&root).unwrap().veto.is_none());
+            let suffix = reason.map_or("", |_| " TESTS");
+            write(
+                &format!("t3-receipts/{key}.receipt"),
+                json!({"turn":reviewer,"output":format!("REJECT {candidate}{suffix}")}),
+            );
+            let veto = view(&root).unwrap().veto.unwrap();
+            assert_eq!(veto.sha.as_str(), candidate);
+            assert_eq!(veto.reason, reason);
+        }
+        assert_eq!(
+            Reason::Tests.description(),
+            "Test di regressione insufficienti"
+        );
+    }
 }

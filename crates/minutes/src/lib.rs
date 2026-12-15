@@ -6,7 +6,17 @@ mod journal;
 mod legacy;
 mod service;
 
+pub use legacy::Reason as VetoReason;
 pub use service::Minutes;
+
+/// Independently verified historical review rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewVeto {
+    /// Exact reviewed candidate.
+    pub sha: Sha,
+    /// Optional reason supplied by the reviewer.
+    pub reason: Option<VetoReason>,
+}
 
 use forgecrade_domain::Sha;
 use serde::{Deserialize, Serialize};
@@ -95,6 +105,8 @@ pub struct MinutesView {
     pub project: Option<MinutesProject>,
     /// Historical QA evidence, retained after gate invalidation.
     pub evidence: Option<MinutesEvidence>,
+    /// A veto appears only when the independent receipt matches.
+    pub veto: Option<ReviewVeto>,
     /// Decision scope, present only for a currently valid review.
     pub gate: Option<MinutesGate>,
     /// The original working files no longer match their initial local draft.
@@ -107,6 +119,7 @@ impl MinutesView {
             status,
             project: None,
             evidence: None,
+            veto: None,
             gate: None,
             draft_changed: false,
         }

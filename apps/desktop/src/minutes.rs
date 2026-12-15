@@ -131,6 +131,15 @@ pub(crate) fn Minutes(
                             pre { class: "diff evidence", "{evidence.diff}" }
                         }
                     }
+                    if let Some(veto) = data.veto {
+                        ShaLine { value: veto.sha.to_string(), label: "SHA della review" }
+                        p { class: "notice warning",
+                            "Review respinta"
+                            if let Some(reason) = veto.reason {
+                                " · {reason.as_str()} · {reason.description()}"
+                            }
+                        }
+                    }
                     if let Some(gate) = data.gate {
                         div { class: "gate-summary",
                             div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Consegna locale" }
