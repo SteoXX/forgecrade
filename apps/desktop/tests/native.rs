@@ -36,10 +36,11 @@ fn native_atlas_approval() -> TestResult<()> {
     )?;
     display.check_geometry(window)?;
 
+    // Let WebKit attach the first interactive render, as in mapped().
+    thread::sleep(Duration::from_secs(1));
     // These clicks address the native window at its fixed 1280 × 820 logical size.
     // The title and process predicates above and the geometry check fence the coordinates.
     wait_for_stage_after(&mut desktop, &journal, "registered", || {
-        // X11 can map the window before WebKit has attached the click handlers.
         display.click(window, 403, 34)?; // Fixture
         display.click(window, 230, 99)?; // Atlas Toy
         display.click(window, 503, 405) // Registra Atlas Toy
@@ -59,7 +60,7 @@ fn native_atlas_approval() -> TestResult<()> {
         "approval must require a separate native dialog"
     );
     assert_eq!(
-        stage(&journal)?.as_deref(),
+        stage(&journal, Instant::now() + WAIT)?.as_deref(),
         Some("awaiting_approval"),
         "showing the confirmation alone must leave the approval unconsumed"
     );
@@ -374,57 +375,121 @@ fn wait_for<T>(
     label: &str,
     mut observation: impl FnMut() -> TestResult<Option<T>>,
 ) -> TestResult<T> {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(value) = observation()? {
-            return Ok(value);
-        }
-        if Instant::now() >= deadline {
-            return Err(
-                io::Error::new(io::ErrorKind::TimedOut, format!("waiting for {label}")).into(),
-            );
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_until(label, Instant::now() + WAIT, |_| observation())
 }
 
-fn stage(database: &Path) -> TestResult<Option<String>> {
-    let sqlite = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    sqlite.busy_timeout(Duration::from_millis(200))?;
-    Ok(sqlite
-        .query_row(
+fn wait_until<T>(
+    label: &str,
+    deadline: Instant,
+    mut observation: impl FnMut(Instant) -> TestResult<Option<T>>,
+) -> TestResult<T> {
+    while Instant::now() < deadline {
+        if let Some(value) = observation(deadline)? {
+            return Ok(value);
+        }
+        thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("waiting for {label}")).into())
+}
+
+// Retry the SELECT alone. Neither a UI action nor a transaction with side
+// effects belongs inside this closure.
+fn observe_sqlite<T>(
+    path: &Path,
+    deadline: Instant,
+    mut select: impl FnMut(&Connection) -> rusqlite::Result<T>,
+) -> TestResult<T> {
+    while Instant::now() < deadline {
+        let read =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|db| {
+                db.busy_timeout(Duration::ZERO)?;
+                select(&db)
+            });
+        match read {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                thread::sleep(
+                    Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "SQLite observation remained busy").into())
+}
+
+fn stage(database: &Path, deadline: Instant) -> TestResult<Option<String>> {
+    observe_sqlite(database, deadline, |sqlite| {
+        sqlite.query_row(
             "SELECT json_extract(body, '$.status') FROM task_events ORDER BY sequence DESC LIMIT 1",
             [],
             |row| row.get(0),
-        )
-        .optional()?)
+        ).optional()
+    })
 }
 
 fn wait_for_stage(desktop: &mut Desktop, journal: &Path, expected: &str) -> TestResult<()> {
-    wait_for(expected, || {
-        desktop.running()?;
-        Ok((stage(journal)?.as_deref() == Some(expected)).then_some(()))
-    })
+    wait_for_stage_after(desktop, journal, expected, || Ok(()))
 }
 
 fn wait_for_stage_after(
     desktop: &mut Desktop,
     journal: &Path,
     expected: &str,
-    mut action: impl FnMut() -> TestResult<()>,
+    action: impl FnOnce() -> TestResult<()>,
 ) -> TestResult<()> {
-    let mut next_retry = Instant::now();
-    wait_for(expected, || {
+    let deadline = Instant::now() + WAIT;
+    desktop.running()?;
+    action()?;
+    wait_until(expected, deadline, |end| {
         desktop.running()?;
-        if stage(journal)?.as_deref() == Some(expected) {
-            return Ok(Some(()));
-        }
-        if Instant::now() >= next_retry {
-            action()?;
-            next_retry = Instant::now() + Duration::from_secs(1);
-        }
-        Ok(None)
+        Ok((stage(journal, end)?.as_deref() == Some(expected)).then_some(()))
     })
+}
+
+#[test]
+fn sqlite_observation_retries_only_contention_within_original_deadline() -> TestResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("observation.db");
+    let writer = Connection::open(&path)?;
+    writer.execute_batch(
+        "CREATE TABLE sample(value INTEGER); INSERT INTO sample VALUES (42); BEGIN EXCLUSIVE",
+    )?;
+    let short = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        writer.execute_batch("ROLLBACK").unwrap();
+        writer
+    });
+    let query =
+        |db: &Connection| db.query_row("SELECT value FROM sample", [], |row| row.get::<_, i64>(0));
+    assert_eq!(observe_sqlite(&path, Instant::now() + WAIT, query)?, 42);
+    let writer = short.join().unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE")?;
+    let end = Instant::now() + Duration::from_millis(90);
+    let err = observe_sqlite(&path, end, query).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(Instant::now() >= end);
+    writer.execute_batch("ROLLBACK")?;
+    let mut reads = 0;
+    let err = observe_sqlite(&path, Instant::now() + WAIT, |db| {
+        reads += 1;
+        db.query_row("SELECT value FROM absent", [], |r| r.get::<_, i64>(0))
+    })
+    .unwrap_err();
+    assert!(err.is::<rusqlite::Error>());
+    assert_eq!(reads, 1);
+    Ok(())
 }
 
 fn git_at(path: &Path, args: &[&str]) -> TestResult<String> {
@@ -518,14 +583,11 @@ fn mapped(display: &IsolatedDisplay, desktop: &mut Desktop) -> TestResult<u32> {
     Ok(window)
 }
 
-fn latest_text(desktop: &mut Desktop) -> TestResult<String> {
+fn latest_text(desktop: &mut Desktop, deadline: Instant) -> TestResult<String> {
     desktop.running()?;
-    let db = Connection::open_with_flags(
-        desktop.state.join("forgecrade.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    db.busy_timeout(Duration::from_millis(200))?;
-    Ok(db.query_row("SELECT COALESCE(json_extract(body,'$.step.reason'),json_extract(body,'$.step.kind'),json_extract(body,'$.action')) FROM project_events ORDER BY version DESC LIMIT 1", [], |row| row.get(0))?)
+    observe_sqlite(&desktop.state.join("forgecrade.sqlite"), deadline, |db| {
+        db.query_row("SELECT COALESCE(json_extract(body,'$.step.reason'),json_extract(body,'$.step.kind'),json_extract(body,'$.action')) FROM project_events ORDER BY version DESC LIMIT 1", [], |row| row.get(0))
+    })
 }
 
 fn text_case(cancel: bool) -> TestResult<()> {
@@ -549,29 +611,34 @@ fn text_case(cancel: bool) -> TestResult<()> {
     for key in ["Tab", "space", "Tab", "Return"] {
         display.focus_and_key(window, key)?;
     }
-    wait_for("durable suggestion", || {
-        Ok((latest_text(&mut desktop)? == "suggested").then_some(()))
+    wait_until("durable suggestion", Instant::now() + WAIT, |end| {
+        Ok((latest_text(&mut desktop, end)? == "suggested").then_some(()))
     })?;
     thread::sleep(Duration::from_millis(250));
     display.focus_and_key(window, "End")?;
     display.click(window, 410, 612)?;
     if cancel {
-        wait_for("stop acknowledgement", || {
-            if latest_text(&mut desktop)? == "stopped" {
-                return Ok(Some(()));
+        wait_until("stop acknowledgement", Instant::now() + WAIT, |end| {
+            match latest_text(&mut desktop, end)?.as_str() {
+                "stopped" => return Ok(Some(())),
+                "stopping" => return Ok(None),
+                _ => {}
             }
             display.focus_and_key(window, "End")?;
             for y in [430, 366, 302, 494, 558] {
                 display.click(window, 404, y)?;
-                if matches!(latest_text(&mut desktop)?.as_str(), "stopping" | "stopped") {
+                if matches!(
+                    latest_text(&mut desktop, end)?.as_str(),
+                    "stopping" | "stopped"
+                ) {
                     break;
                 }
             }
             Ok(None)
         })?;
     } else {
-        wait_for("candidate gate", || {
-            Ok((latest_text(&mut desktop)? == "gate").then_some(()))
+        wait_until("candidate gate", Instant::now() + WAIT, |end| {
+            Ok((latest_text(&mut desktop, end)? == "gate").then_some(()))
         })?;
         thread::sleep(Duration::from_secs(2));
         desktop.stop()?;
@@ -586,7 +653,7 @@ fn text_case(cancel: bool) -> TestResult<()> {
         let window = mapped(&display, &mut history)?;
         display.click(window, 99, 180)?;
         observed(&mut history, arena.path(), "historical")?;
-        assert_eq!(latest_text(&mut history)?, "gate");
+        assert_eq!(latest_text(&mut history, Instant::now() + WAIT)?, "gate");
         assert!(!marker.exists());
         history.stop()?;
         fs::rename(saved, marker)?;
@@ -633,10 +700,14 @@ fn text_case(cancel: bool) -> TestResult<()> {
     let mut reopened = Desktop::start(&display, arena.path())?;
     let window = mapped(&display, &mut reopened)?;
     display.click(window, 99, 180)?;
-    wait_for("terminal journal after restart", || {
-        let expected = if cancel { "stopped" } else { "delivered" };
-        Ok((latest_text(&mut reopened)? == expected).then_some(()))
-    })?;
+    wait_until(
+        "terminal journal after restart",
+        Instant::now() + WAIT,
+        |end| {
+            let expected = if cancel { "stopped" } else { "delivered" };
+            Ok((latest_text(&mut reopened, end)? == expected).then_some(()))
+        },
+    )?;
     reopened.stop()?;
     let view = runtime
         .block_on(async {
@@ -1345,7 +1416,10 @@ fn pinned_proposal(offline: bool) -> TestResult<()> {
     let window = mapped(&display, &mut desktop)?;
     display.click(window, 99, 180)?;
     observed(&mut desktop, root, "proposed")?;
-    assert_eq!(latest_text(&mut desktop)?, "suggested");
+    assert_eq!(
+        latest_text(&mut desktop, Instant::now() + WAIT)?,
+        "suggested"
+    );
     if offline {
         display.focus_and_key(window, "shift+Tab")?;
         display.focus_and_key(window, "Return")?;
@@ -1373,14 +1447,14 @@ fn pinned_proposal(offline: bool) -> TestResult<()> {
         display.focus_and_key(window, "Return")?;
         observed(&mut desktop, root, "review")?;
     }
-    assert_eq!(latest_text(&mut desktop)?, "gate");
+    assert_eq!(latest_text(&mut desktop, Instant::now() + WAIT)?, "gate");
     display.focus_and_key(window, "Return")?;
     let dialog = wait_for("delivery", || {
         display.visible_window(desktop.child.id(), "^Integra nella ref locale$")
     })?;
     display.focus_and_key(dialog, "alt+y")?;
-    wait_for("delivery receipt", || {
-        Ok((latest_text(&mut desktop)? == "delivered").then_some(()))
+    wait_until("delivery receipt", Instant::now() + WAIT, |end| {
+        Ok((latest_text(&mut desktop, end)? == "delivered").then_some(()))
     })?;
     desktop.stop()?;
     let client = runtime.block_on(Client::open_at(state.clone()))?;
