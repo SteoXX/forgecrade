@@ -1472,6 +1472,95 @@ impl OfflineInvoice {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+    async fn one_original_turn_survives_both_atomic_install_boundaries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+        tokio::task::spawn_blocking(move || {
+            let rt = Handle::current();
+            let temp = tempfile::tempdir().unwrap();
+            let area = temp.path().join("invoice");
+            let open = || Invoice::open(&temp.path().join("db"), &area).unwrap();
+            let mut first = OfflineInvoice::authorize(
+                open(),
+                bundle.into(),
+                Limits {
+                    concurrency: 1,
+                    turns: 1,
+                    ..Limits::default()
+                },
+                &rt,
+            )
+            .unwrap();
+            let run = first.run;
+            let file = area.join("net-1/net.txt");
+            let receipt = area
+                .join("t3-receipts")
+                .join(format!("{run}-net-1.receipt"));
+            let observed = receipt.clone();
+            let controller = open();
+            let boundaries = AtomicUsize::new(0);
+            first.invoice.before_git = Some(Arc::new(move || {
+                // Receipt retained, commit entry, then the synced private file.
+                if observed.is_file() && boundaries.fetch_add(1, Ordering::SeqCst) == 2 {
+                    controller
+                        .control_offline(Control::new(run, crate::ControlAction::Pause))
+                        .unwrap();
+                }
+            }));
+            let held = first.drive(&rt).unwrap();
+            assert!(held.paused && recoverable(&held) && !file.exists());
+            let original = std::fs::read(&receipt).unwrap();
+            drop(first);
+            open()
+                .control_offline(Control::new(run, crate::ControlAction::Resume))
+                .unwrap();
+            let mut second = OfflineInvoice::reopen(open(), &rt).unwrap();
+            let installed = file.clone();
+            let controller = open();
+            second.invoice.before_git = Some(Arc::new(move || {
+                if installed.exists() {
+                    controller
+                        .control_offline(Control::new(run, crate::ControlAction::Pause))
+                        .unwrap();
+                }
+            }));
+            let held = second.resume(&rt).unwrap();
+            assert!(held.paused && recoverable(&held));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "100\n");
+            assert_eq!(
+                open().repo().unwrap().head(&held.pending[0]).unwrap(),
+                held.seed.base_sha
+            );
+            drop(second);
+            open()
+                .control_offline(Control::new(run, crate::ControlAction::Resume))
+                .unwrap();
+            let done = OfflineInvoice::reopen(open(), &rt)
+                .unwrap()
+                .resume(&rt)
+                .unwrap();
+            assert_eq!(done.status, Status::BudgetExhausted);
+            assert_eq!((done.turns, done.reviews.len()), (1, 1));
+            assert_eq!(
+                open().repo().unwrap().parent(done.reviews[0].sha).unwrap(),
+                done.seed.base_sha
+            );
+            assert_eq!(std::fs::read(&receipt).unwrap(), original);
+            assert_eq!(
+                std::fs::read_dir(area.join("t3-receipts"))
+                    .unwrap()
+                    .flatten()
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "intent"))
+                    .count(),
+                1
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn exact_write_and_staged_index_recover_one_commit_on_original_charge() {
         for cut in [2, 3, 4] {
