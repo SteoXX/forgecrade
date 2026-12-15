@@ -1266,3 +1266,65 @@ async fn window_reopens_its_own_intent_and_retries_without_a_second_start() {
     assert!(done.pending.is_empty());
     assert_eq!(done.selected, Some(view));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires pinned T3 bundle, sibling sidecar and networkless Bubblewrap"]
+async fn one_networkless_suggestion_survives_lost_window_reply() {
+    let bundle = PathBuf::from(std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("state");
+    let source = repository(&dir, "Planner");
+    let client = Client::open_at(root.clone()).await.unwrap();
+    let initial = client
+        .execute(Command::Register(source.clone()))
+        .await
+        .unwrap();
+    let configured = client
+        .execute_for(
+            initial.selected.as_ref().unwrap(),
+            Command::Configure(Profile::Test),
+        )
+        .await
+        .unwrap();
+    let mut request = intake(&configured, r#""  LuNa  BLU " → "LuNa  BLU""#);
+    request.request = "Per le etichette della biblioteca togli gli spazi esterni.".into();
+    let view = client
+        .execute_for(
+            configured.selected.as_ref().unwrap(),
+            Command::Start(request),
+        )
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    let intent = scope(&view);
+    let id = view.runs[0].id;
+    let before = planning_journal(&root);
+    assert!(view.runs[0].planning.is_none());
+    let result = client
+        .execute_window(intent, Command::SuggestOffline(id, bundle))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    let plan = result.runs[0].planning.as_ref().unwrap();
+    assert_eq!(plan.mode, WorkMode::T3);
+    assert_eq!(plan.issue, None);
+    let turn = plan.turn.as_ref().unwrap();
+    assert!(turn.valid());
+    assert_eq!(turn.input_sha, view.runs[0].sha);
+    drop(client);
+    let client = Client::open_at(root.clone()).await.unwrap();
+    client.execute(Command::Select(view.id)).await.unwrap();
+    let after = client
+        .recover_window(intent)
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(after, result);
+    assert_eq!(planning_journal(&root).len(), before.len() + 2);
+    assert!(git(&source, &["status", "--porcelain"]).is_empty());
+    assert!(git(&source, &["for-each-ref", "refs/forgecrade"]).is_empty());
+}

@@ -49,6 +49,9 @@ Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 
 
 ```sh
 cargo build --locked -p forgecrade-t3 --bins
+# Il test applicativo richiede il sidecar accanto al binario di test.
+install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t3-sidecar
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact
 FORGECRADE_OBSERVER_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-observer --test observed recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored --exact

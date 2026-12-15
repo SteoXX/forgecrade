@@ -678,7 +678,7 @@ fn Run(
             }
             if run.profile == Profile::Test && run.status == IntakeStatus::Ready {
                 if run.planning.is_none() {
-                    Suggest { disabled, run_id: id, on_action }
+                    Suggest { disabled, run_id: id, on_action, pilot:mode.is_pilot() }
                 }
                 Compose { disabled, run_id: id, pilot: mode.is_pilot(), on_action }
             }
@@ -709,7 +709,7 @@ fn Run(
 }
 
 #[component]
-fn Suggest(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Element {
+fn Suggest(disabled: bool, pilot: bool, run_id: RunId, on_action: Callback<Command>) -> Element {
     let mut authorized = use_signal(|| false);
     rsx! {
         details { class: "compose",
@@ -723,6 +723,17 @@ fn Suggest(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Eleme
                 r#type: "button", class: "btn outline", disabled: disabled || !authorized(),
                 onclick: move |_| on_action.call(Command::Suggest(run_id)),
                 "Suggerisci con peer locale"
+            }
+            if !pilot && forgecrade_application::T3Diagnostic::SUPPORTED {
+                p { class:"muted", "T3 0.1.16 esegue un solo turno di prova senza rete né credenziali su una copia isolata. Il peer sintetico propone solo la rimozione degli spazi esterni." }
+                button { r#type:"button",class:"btn outline",disabled: disabled || !authorized(),
+                    onclick: move |_| async move {
+                        if let Some(bundle)=choose_directory("Autorizza un turno offline scegliendo il bundle T3 0.1.16").await {
+                            on_action.call(Command::SuggestOffline(run_id,bundle));
+                        }
+                    },
+                    "Scegli T3 e autorizza un turno offline"
+                }
             }
         }
     }

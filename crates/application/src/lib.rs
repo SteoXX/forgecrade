@@ -66,6 +66,8 @@ pub enum Command {
     Compose(RunId, TextSelection),
     /// Ask the deterministic peer for a single proposal based on the request text.
     Suggest(RunId),
+    /// Authorize one pinned networkless T3 suggestion against the standard pair.
+    SuggestOffline(RunId, PathBuf),
     /// Stop a still-open planner reservation without redispatch.
     CancelPlanner(RunId, AttemptId),
     /// Confirm the displayed proposal and authorize a local workflow.

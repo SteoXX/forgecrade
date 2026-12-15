@@ -37,6 +37,14 @@ pub(super) fn repeats(command: &Command, action: &ProjectAction) -> bool {
         }
         (Command::Authorize(id), A::Authorize { run, .. })
         | (
+            Command::SuggestOffline(id, _),
+            A::Suggest {
+                run,
+                mode: WorkMode::T3,
+                ..
+            },
+        )
+        | (
             Command::Suggest(id),
             A::Suggest {
                 run,
@@ -296,9 +304,14 @@ impl Session {
                     resolution: Some(resolution),
                 }
             }
-            Command::Suggest(id) => {
+            Command::Suggest(id) | Command::SuggestOffline(id, _) => {
+                let bundle = match command {
+                    Command::SuggestOffline(_, path) if T3Diagnostic::SUPPORTED => Some(path),
+                    Command::SuggestOffline(..) => return Err(AppError::Unavailable),
+                    _ => None,
+                };
                 let run = find_run(&project, id)?;
-                let job = suggestions::reserve(&mut self.store, repo, &entry, scope, run)?;
+                let job = suggestions::reserve(&mut self.store, repo, &entry, scope, run, bundle)?;
                 return Ok(Prepared::Planning(Box::new(job)));
             }
             Command::CancelPlanner(run, attempt) => ProjectAction::CancelPlanner {

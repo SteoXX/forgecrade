@@ -107,6 +107,28 @@ impl OfflineCheck {
         }
     }
 
+    /// Run one read-only planner attempt in a dedicated, networkless T3 state.
+    /// The caller owns a freshly reproduced project and the durable reservation.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unbound roles, expired authority and unverified evidence.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn suggest(
+        &self,
+        state: tempfile::TempDir,
+        intent: crate::TurnIntent,
+        lease: crate::DispatchLease,
+        message: String,
+        cancel: CancellationToken,
+    ) -> Result<crate::TurnReceipt, crate::ProviderError> {
+        if intent.role() != "suggest" {
+            return Err(crate::ProviderError::Scope);
+        }
+        lease.check()?;
+        linux::suggest(&self.staged, state, intent, lease, message, cancel).await
+    }
+
     /// Runs one fixture and returns its verified turn count. State and Git
     /// activity are confined to newly created temporary directories.
     ///
@@ -492,6 +514,68 @@ mod linux {
         }
         fixture.verify_source(cancel).await?;
         Ok(1)
+    }
+
+    pub(super) async fn suggest(
+        files: &PreparedFiles,
+        state: tempfile::TempDir,
+        intent: TurnIntent,
+        lease: DispatchLease,
+        message: String,
+        cancel: CancellationToken,
+    ) -> Result<TurnReceipt, ProviderError> {
+        let fixture = Fixture {
+            repo: state.path().join("repo"),
+            seed: intent.sha().to_owned(),
+            state,
+        };
+        fixture
+            .verify_source(&cancel)
+            .await
+            .map_err(|_| ProviderError::Scope)?;
+        let session = OfflineT3Session::launch_prepared(
+            fixture.state.path(),
+            files,
+            &cancel,
+            FixtureProfile::Invoice,
+        )
+        .await?;
+        let journal = session.journal.clone();
+        let trees = session.worktrees().to_owned();
+        let adapter = T3Adapter::prepared(session, journal, trees, fixture.verify(&cancel));
+        let result = tokio::time::timeout(OBSERVATION_BUDGET, async {
+            let mut observed = adapter
+                .start(&intent, &message, &mut || Ok(lease), &cancel)
+                .await?;
+            loop {
+                match observed {
+                    Observation::Completed(receipt) => return Ok(receipt),
+                    Observation::Stopped => return Err(ProviderError::Cancelled),
+                    Observation::Pending | Observation::Uncertain => {}
+                }
+                lease.check()?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                observed = adapter.observe(&intent, &cancel).await?;
+            }
+        })
+        .await
+        .unwrap_or(Err(ProviderError::Expired));
+        if result.is_err() {
+            // Even a lost interrupt reply is followed by mandatory full session shutdown.
+            let _interrupt = tokio::time::timeout(
+                Duration::from_secs(3),
+                adapter.interrupt(&intent, &CancellationToken::new()),
+            )
+            .await;
+        }
+        adapter.into_transport().shutdown().await?;
+        let receipt = result?;
+        fixture
+            .verify_source(&cancel)
+            .await
+            .map_err(|_| ProviderError::Scope)?;
+        lease.check()?;
+        Ok(receipt)
     }
 
     pub(super) async fn invoice(

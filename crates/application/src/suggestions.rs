@@ -28,6 +28,7 @@ fn propose(
     project: ProjectId,
     run: &IntakeRun,
     planning: &Planning,
+    response: Option<Result<forgecrade_t3::TurnReceipt, PlanningIssue>>,
 ) -> Result<SuggestionProposal, PlanningIssue> {
     let PlannerInput { text, selection } = planner_input(run)?;
     let source = || match forgecrade_text::inspect_source(repo, run, &selection) {
@@ -35,7 +36,34 @@ fn propose(
         _ => Err(PlanningIssue::Source),
     };
     source()?;
-    let suggestion = peer(&text)?;
+    let (suggestion, turn) = match (planning.mode, response) {
+        (WorkMode::Local, None) => (peer(&text)?, None),
+        (WorkMode::T3, Some(reply)) => {
+            let receipt = reply?;
+            let SuggestionOutput::Suggestion(suggestion) =
+                parse_suggestion(receipt.output()).map_err(|_| PlanningIssue::Mismatch)?
+            else {
+                return Err(PlanningIssue::Unclear);
+            };
+            let binding = receipt.turn();
+            if binding.input_sha() != run.sha.as_str() {
+                return Err(PlanningIssue::Mismatch);
+            }
+            (
+                suggestion,
+                Some(PlanTurn {
+                    project_id: binding.project_id().into(),
+                    thread_id: binding.thread_id().into(),
+                    run_id: binding.run_id().into(),
+                    worktree: binding.worktree().into(),
+                    input_sha: run.sha,
+                    started_at: binding.started_at(),
+                    completed_at: binding.completed_at(),
+                }),
+            )
+        }
+        _ => return Err(PlanningIssue::Unconfirmed),
+    };
     if suggestion.ops != selection.operations {
         return Err(PlanningIssue::Mismatch);
     }
@@ -51,7 +79,7 @@ fn propose(
         selection,
         plan,
         digest,
-        turn: None,
+        turn,
     })
 }
 
@@ -60,6 +88,7 @@ pub(super) struct Job {
     repo: Repository,
     project: ProjectId,
     run: IntakeRun,
+    bundle: Option<PathBuf>,
 }
 
 pub(super) fn reserve(
@@ -68,14 +97,28 @@ pub(super) fn reserve(
     entry: &ProjectRegistration,
     scope: CommandScope,
     run: &IntakeRun,
+    bundle: Option<PathBuf>,
 ) -> Result<Job, AppError> {
     let root = entry.root.ok_or(AppError::Stale)?;
+    if bundle.is_some() {
+        let input = planner_input(run).map_err(|_| AppError::Stale)?;
+        if !matches!(
+            forgecrade_text::inspect_source(&repo, run, &input.selection),
+            Ok(PlanSource::Standard)
+        ) {
+            return Err(AppError::Git);
+        }
+    }
     let mut action = ProjectAction::Suggest {
         scope,
         run: run.id,
         sha: run.sha,
         files: SuggestionFiles,
-        mode: WorkMode::Local,
+        mode: if bundle.is_some() {
+            WorkMode::T3
+        } else {
+            WorkMode::Local
+        },
         reservation: None,
     };
     let version = PlanningVersion::Two;
@@ -99,6 +142,7 @@ pub(super) fn reserve(
         .find(|r| r.id == run.id && r.planning.as_ref().is_some_and(|p| p.id == id))
         .ok_or(AppError::Stale)?;
     Ok(Job {
+        bundle,
         root,
         repo,
         project: scope.project,
@@ -107,8 +151,13 @@ pub(super) fn reserve(
 }
 
 impl Client {
-    pub(super) async fn finish_plan(&self, job: Job) -> Result<(), AppError> {
+    pub(super) async fn finish_plan(&self, mut job: Job) -> Result<(), AppError> {
+        let response = match job.bundle.take() {
+            Some(bundle) => Some(self.offline_proposal(&job, bundle).await),
+            None => None,
+        };
         let Job {
+            bundle: _,
             root,
             repo,
             project,
@@ -116,7 +165,13 @@ impl Client {
         } = job;
         let (run_id, observation) = tokio::task::spawn_blocking(move || {
             let planning = run.planning.as_ref().ok_or(AppError::Stale)?;
-            let proposal = propose(&repo, project, &run, planning);
+            let repo = if planning.mode == WorkMode::T3 {
+                // Receipt verification is a new bounded Git operation after the runtime wait.
+                repo.with_deadline(std::time::Instant::now() + std::time::Duration::from_secs(4))
+            } else {
+                repo
+            };
+            let proposal = propose(&repo, project, &run, planning, response);
             let at = now()?;
             let result = match proposal {
                 _ if at >= planning.expires_at => SuggestionResult::Issue {
@@ -216,4 +271,100 @@ pub(super) fn recover(store: &mut Store, database: &std::path::Path) -> Result<(
         }
     }
     Ok(())
+}
+
+impl Client {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    async fn offline_proposal(
+        &self,
+        _job: &Job,
+        _bundle: PathBuf,
+    ) -> Result<forgecrade_t3::TurnReceipt, PlanningIssue> {
+        Err(PlanningIssue::Provider)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    async fn offline_proposal(
+        &self,
+        job: &Job,
+        bundle: PathBuf,
+    ) -> Result<forgecrade_t3::TurnReceipt, PlanningIssue> {
+        use forgecrade_t3::{
+            DispatchLease, DispatchVersion, OfflineCheck, ProviderError, StopCode, TurnIntent,
+        };
+        let run = &job.run;
+        let p = run.planning.as_ref().ok_or(PlanningIssue::Unconfirmed)?;
+        let input = planner_input(run)?;
+        let sha = run.sha;
+        let intent = TurnIntent::new(
+            &format!("{}-suggest", p.id),
+            sha.as_str(),
+            DispatchVersion::Scoped,
+        )
+        .map_err(|_| PlanningIssue::Scope)?;
+        let lease = DispatchLease::new(p.token, p.expires_at).map_err(|_| PlanningIssue::Scope)?;
+        let cancel = self.cancellation.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let check = OfflineCheck::prepare(bundle, &cancel)
+            .await
+            .map_err(|_| PlanningIssue::Provider)?;
+        let branch = run.request.branch.clone();
+        let path = job.repo.path().to_owned();
+        let identity = job.repo.identity().to_owned();
+        let state = tokio::task::spawn_blocking(move || {
+            let repo = Repository::inspect(&path).map_err(|_| PlanningIssue::Source)?;
+            if repo.identity() != identity
+                || repo
+                    .head(branch.as_str())
+                    .map_err(|_| PlanningIssue::Source)?
+                    != sha.as_str()
+            {
+                return Err(PlanningIssue::Source);
+            }
+            let state = tempfile::Builder::new()
+                .prefix("forgecrade-plan-")
+                .tempdir_in("/tmp")
+                .map_err(|_| PlanningIssue::Provider)?;
+            let target = forgecrade_git::IsolatedRepository::create(&state.path().join("repo"))
+                .map_err(|_| PlanningIssue::Source)?;
+            target
+                .reproduce_flat(&repo, sha.as_str(), &["index.mjs", "index.test.mjs"])
+                .map_err(|_| PlanningIssue::Source)?;
+            Ok(state)
+        })
+        .await
+        .map_err(|_| PlanningIssue::Unconfirmed)??;
+        let (root, project, id, attempt) = (job.root, job.project, run.id, p.id);
+        let mut updates = self.subscribe();
+        let active = || {
+            self.blocking(move |s| {
+                let view = s.store.read_project(root, project)?;
+                Ok(view.runs.iter().any(|r| {
+                    r.id == id
+                        && r.status == IntakeStatus::Planning
+                        && r.planning.as_ref().is_some_and(|p| p.id == attempt)
+                }))
+            })
+        };
+        if !active().await.unwrap_or(false) {
+            return Err(PlanningIssue::Cancelled);
+        }
+        let operation = check.suggest(state, intent, lease, input.text, cancel.clone());
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                result=&mut operation=>return result.map_err(|error|match error{
+                    ProviderError::Stopped(StopCode::Quota)=>PlanningIssue::Quota,
+                    ProviderError::Stopped(StopCode::RateLimit)=>PlanningIssue::RateLimit,
+                    ProviderError::Stopped(StopCode::Auth)=>PlanningIssue::Auth,
+                    ProviderError::Expired|ProviderError::Stopped(StopCode::Timeout)=>PlanningIssue::Timeout,
+                    ProviderError::Unavailable|ProviderError::Stopped(StopCode::Provider)=>PlanningIssue::Provider,
+                    _=>PlanningIssue::Unconfirmed,
+                }),
+                changed=updates.changed(), if !cancel.is_cancelled()=> {
+                    if changed.is_err() || !active().await.unwrap_or(false){cancel.cancel();}
+                }
+            }
+        }
+    }
 }
