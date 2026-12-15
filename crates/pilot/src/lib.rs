@@ -23,7 +23,8 @@ use tokio::sync::Semaphore;
 pub use audit::{AttemptAudit, Audit, Event, Limits, Reason, RunAudit, Status};
 pub use benchmark::{BenchmarkCase, BenchmarkReport, ScaleReport, benchmark, scale, seed_catalog};
 pub use catalog::{
-    CatalogComparison, CatalogEvidence, ForgeCatalogArm, SoloCatalogArm, scale_offline,
+    CatalogComparison, CatalogEvidence, CatalogWindow, ForgeCatalogArm, SoloCatalogArm,
+    scale_offline,
 };
 
 /// Fixed seed branch of the isolated Pilot profile.

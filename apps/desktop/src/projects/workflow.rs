@@ -114,14 +114,16 @@ pub(super) fn render(
                     div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Integrazione locale" }
                     b { "{work_ref(run)}" }
                     ShaLine { value: gate.candidate.to_string(), label: "Candidato" }
-                    Candidate {
-                        key: "{gate.id}",
-                        project,
-                        run,
-                        gate,
-                        mode,
-                        disabled: disabled || flow.phase != ApprovalPhase::Gate(gate),
-                        on_action,
+                    if flow.phase == ApprovalPhase::Gate(gate) {
+                        Candidate {
+                            key: "{gate.id}",
+                            project,
+                            run,
+                            gate,
+                            mode,
+                            disabled,
+                            on_action,
+                        }
                     }
                 }
             }

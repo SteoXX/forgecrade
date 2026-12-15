@@ -78,6 +78,7 @@ jobs:
             printf '%s\n' 'Runner unavailable for this qualification. Unprivileged Bubblewrap with --tmp-overlay, prlimit and system Node are required.' >&2
             exit 1
           fi
+          cargo build -p forgecrade-desktop --example native_probe --all-features --locked
           cargo test -p forgecrade-desktop --test native --all-features --locked sandbox_ -- --ignored --test-threads=1
           cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --all-features --locked -- --ignored
           cargo test -p forgecrade-observer --test observed --all-features --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact

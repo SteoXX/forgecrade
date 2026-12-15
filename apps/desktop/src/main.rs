@@ -3,15 +3,15 @@
 
 //! Native ForgeCrade window and desktop integration.
 
-mod archive;
+pub(crate) mod archive;
 mod demo;
 mod invoice;
 mod minutes;
 mod pilot;
-mod projects;
+pub(crate) mod projects;
 mod t3;
-mod task;
-mod visual;
+pub(crate) mod task;
+pub(crate) mod visual;
 mod workspace;
 
 use dioxus::desktop::{
@@ -28,7 +28,7 @@ use tracing_subscriber::{Layer, filter::Targets, prelude::*};
 use visual::{Brand, CSS, Glyph, Icon, IconButton};
 
 // RSX interprets braces in inline strings as interpolation.
-const SHA256_PATTERN: &str = "[0-9a-f]{64}";
+pub(crate) const SHA256_PATTERN: &str = "[0-9a-f]{64}";
 
 const INDEX: &str = r#"<!doctype html>
 <html lang="it">
@@ -40,7 +40,11 @@ const INDEX: &str = r#"<!doctype html>
 <body><div id="dioxus-root"></div></body>
 </html>"#;
 
-fn main() -> std::io::Result<()> {
+pub(crate) fn main() -> std::io::Result<()> {
+    launch(App, None)
+}
+
+pub(crate) fn launch(root: fn() -> Element, initial: Option<Client>) -> std::io::Result<()> {
     let _ = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -73,8 +77,9 @@ fn main() -> std::io::Result<()> {
         .with_close_behaviour(WindowCloseBehaviour::LastWindowHides);
     dioxus::LaunchBuilder::desktop()
         .with_context(prefs)
+        .with_context(initial)
         .with_cfg(config)
-        .launch(App);
+        .launch(root);
     Ok(())
 }
 
@@ -149,12 +154,12 @@ impl LocalStatus {
 }
 
 #[component]
-fn App() -> Element {
+pub(crate) fn App() -> Element {
     use_asset_handler("branding", visual::serve_asset);
     let initial_prefs = use_context::<Preferences>();
     let mut prefs = use_signal(move || initial_prefs);
     let mut screen = use_signal(|| Screen::Projects);
-    let client = use_context_provider(|| Signal::new(None::<Client>));
+    let client = use_context_provider(|| Signal::new(consume_context::<Option<Client>>()));
     use_context_provider(visual::Clipboard::spawn);
     let snapshot = use_signal(|| None::<Snapshot>);
     let mut status = use_signal(LocalStatus::default);
@@ -468,7 +473,7 @@ fn App() -> Element {
     }
 }
 
-fn pending_receipts(data: &Snapshot, send: Callback<Request>, busy: bool) -> Element {
+pub(crate) fn pending_receipts(data: &Snapshot, send: Callback<Request>, busy: bool) -> Element {
     rsx! {
         if !busy {
             for scope in data.pending.iter().copied() {
@@ -579,7 +584,7 @@ fn accepts_refresh(
     confirmed == observed
 }
 
-fn reconcile_snapshot(mut snapshot: Signal<Option<Snapshot>>, next: Snapshot) {
+pub(crate) fn reconcile_snapshot(mut snapshot: Signal<Option<Snapshot>>, next: Snapshot) {
     let latest = snapshot.peek();
     let regressed = latest
         .as_ref()

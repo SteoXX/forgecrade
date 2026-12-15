@@ -287,6 +287,10 @@ struct Desktop {
 
 impl Desktop {
     fn start(display: &IsolatedDisplay, root: &Path) -> TestResult<Self> {
+        Self::launch(display, root, None)
+    }
+
+    fn launch(display: &IsolatedDisplay, root: &Path, probe: Option<&str>) -> TestResult<Self> {
         let state = root.join("data/forgecrade/state");
         let mut directories = fs::DirBuilder::new();
         directories.recursive(true).mode(0o700);
@@ -298,8 +302,16 @@ impl Desktop {
         ] {
             directories.create(path)?;
         }
-        let child = display
-            .on_display(env!("CARGO_BIN_EXE_forgecrade"))
+        let binary = Path::new(env!("CARGO_BIN_EXE_forgecrade"));
+        let mut command = if let Some(scenario) = probe {
+            let path = binary.with_file_name("examples").join("native_probe");
+            let mut probe = display.on_display(path);
+            probe.arg(scenario);
+            probe
+        } else {
+            display.on_display(binary)
+        };
+        let child = command
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_CACHE_HOME", root.join("cache"))
@@ -667,5 +679,50 @@ fn sandbox_minutes_review_is_observational_after_restart() -> TestResult<()> {
             .join("repo/.git/refs/forgecrade/private/minutes")
             .exists()
     );
+    Ok(())
+}
+
+fn observed(desktop: &mut Desktop, root: &Path, stage: &str) -> TestResult<()> {
+    wait_for(stage, || {
+        desktop.running()?;
+        Ok(root.join(stage).is_file().then_some(()))
+    })
+}
+
+#[test]
+#[ignore = "requires the Linux sandbox, private Xvfb and the native_probe example"]
+fn sandbox_catalog_lost_response_reopens_the_same_delivery() -> TestResult<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let trial = runtime.block_on(forgecrade_pilot::CatalogWindow::prepare())?;
+    let root = trial.directory();
+    let display = IsolatedDisplay::start(root)?;
+    let mut desktop = Desktop::launch(&display, root, Some("catalog-loss"))?;
+    let window = mapped(&display, &mut desktop)?;
+    observed(&mut desktop, root, "review")?;
+    display.focus_and_key(window, "Return")?;
+    let dialog = wait_for("Catalog decision dialog", || {
+        display.visible_window(desktop.child.id(), "^Integra nella ref locale$")
+    })?;
+    display.focus_and_key(dialog, "alt+y")?;
+    observed(&mut desktop, root, "lost")?;
+    observed(&mut desktop, root, "uncertain")?;
+    desktop.stop()?;
+    fs::remove_file(root.join("retry")).ok();
+    let mut reopened = Desktop::launch(&display, root, Some("catalog-restart"))?;
+    let window = mapped(&display, &mut reopened)?;
+    observed(&mut reopened, root, "retry")?;
+    display.focus_and_key(window, "Return")?;
+    observed(&mut reopened, root, "recovered")?;
+    wait_for("Catalog receipt acknowledgement", || {
+        reopened.running()?;
+        Ok((!root
+            .join("state")
+            .read_dir()?
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("window-")))
+        .then_some(()))
+    })?;
+    reopened.stop()?;
+    runtime.block_on(trial.verify())?;
     Ok(())
 }

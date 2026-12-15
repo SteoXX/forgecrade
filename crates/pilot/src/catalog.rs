@@ -585,3 +585,80 @@ fn now() -> Result<u64> {
 fn elapsed(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+/// Disposable M14 fixture kept alive across two independent native windows.
+pub struct CatalogWindow {
+    copy: CatalogCopy,
+    project: ProjectId,
+    run: RunId,
+    proof: GateProof,
+}
+
+impl CatalogWindow {
+    /// Prepare a verified gate with the benchmark's real graph and isolated checks.
+    pub async fn prepare() -> Result<Self> {
+        require_supported()?;
+        let PreparedForge {
+            copy,
+            worker,
+            root,
+            project,
+            run,
+            launch,
+        } = tokio::task::spawn_blocking(prepare_forge).await??;
+        let view = worker.apply(root, launch, CancellationToken::new()).await?;
+        let proof = verify_gate(&view, run)?;
+        copy.verify_no_delivery()?;
+        Ok(Self {
+            copy,
+            project,
+            run,
+            proof,
+        })
+    }
+
+    /// Root of this short-lived fixture, never a normal project.
+    pub fn directory(&self) -> &std::path::Path {
+        self.copy.directory.path()
+    }
+
+    /// Open only the isolated, synthetic M14 profile with one selected project.
+    pub async fn connect(
+        directory: PathBuf,
+        loss: Option<tokio::sync::mpsc::Sender<()>>,
+    ) -> Result<Client> {
+        let repo = tokio::task::spawn_blocking({
+            let path = directory.join("projects/Library");
+            move || Repository::inspect(&path)
+        })
+        .await??;
+        let client = Client::open_catalog_at(directory.join("state"), repo, loss).await?;
+        let snapshot = client.execute(Command::Refresh).await?;
+        let [project] = snapshot.projects.as_slice() else {
+            return Err(PilotError::Identity);
+        };
+        client.execute(Command::Select(project.id)).await?;
+        Ok(client)
+    }
+
+    /// Require exactly one recorded authorization, decision and matching ref after reopening.
+    pub async fn verify(self) -> Result<()> {
+        let client = Self::connect(self.directory().to_owned(), None).await?;
+        let snapshot = client.execute(Command::Refresh).await?;
+        let view = snapshot.selected.ok_or(PilotError::Evidence)?;
+        if view.id != self.project || !snapshot.pending.is_empty() {
+            return Err(PilotError::Evidence);
+        }
+        tokio::task::spawn_blocking(move || {
+            verify_delivery(
+                &self.copy,
+                &view,
+                self.run,
+                self.proof.gate,
+                &self.proof.attempts,
+            )
+            .map(|_| ())
+        })
+        .await?
+    }
+}

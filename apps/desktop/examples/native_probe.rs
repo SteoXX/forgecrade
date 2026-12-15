@@ -1,0 +1,68 @@
+//! Non-packaged native qualification window. Reports only fixed DOM observations.
+#![forbid(unsafe_code)]
+
+#[cfg(target_os = "linux")]
+#[path = "../src/main.rs"]
+mod window;
+#[cfg(target_os = "linux")]
+use dioxus::prelude::*;
+#[cfg(target_os = "linux")]
+use window::*;
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+#[cfg(target_os = "linux")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mode) = std::env::args().nth(1) else {
+        return Ok(window::main()?);
+    };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (sender, mut lost) = tokio::sync::mpsc::channel(1);
+    let initial = match mode.as_str() {
+        "catalog-loss" | "catalog-restart" => {
+            let root = std::env::current_dir()?;
+            let directory = root.clone();
+            let client = runtime.block_on(forgecrade_pilot::CatalogWindow::connect(
+                directory,
+                (mode == "catalog-loss").then_some(sender),
+            ))?;
+            runtime.spawn(async move {
+                if lost.recv().await.is_some() {
+                    tokio::fs::write(root.join("lost"), []).await.unwrap();
+                }
+            });
+            Some(client)
+        }
+        "minutes" | "history" | "window-retry" => None,
+        _ => return Err("unsupported scenario".into()),
+    };
+    window::launch(Probe, initial)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[component]
+fn Probe() -> Element {
+    let _ = use_future(|| async {
+        let mut observer = document::eval(include_str!("native_probe.js"));
+        while let Ok(stage) = observer.recv::<String>().await {
+            if matches!(
+                stage.as_str(),
+                "review"
+                    | "uncertain"
+                    | "recovered"
+                    | "expired"
+                    | "withdrawn"
+                    | "outside"
+                    | "historical"
+                    | "retry"
+                    | "settled"
+                    | "advanced"
+            ) {
+                tokio::fs::write(stage, []).await.unwrap();
+            }
+        }
+    });
+    rsx! { App {} }
+}

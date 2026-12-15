@@ -1,0 +1,42 @@
+// Fixed predicates only. No project data leaves the test window.
+const seen = new Set()
+function report(stage) {
+    if (!seen.has(stage)) {
+        seen.add(stage)
+        dioxus.send(stage)
+    }
+}
+const visible = el => el && el.getClientRects().length > 0
+const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
+const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
+setInterval(() => {
+    const diff = button('Diff del candidato')
+    if (diff && !seen.has('diff')) {
+        seen.add('diff')
+        diff.click()
+    }
+    const integrate = button('Integra nella ref locale')
+    if (integrate && !integrate.disabled && !seen.has('review')) {
+        integrate.focus()
+        report('review')
+    }
+    if (integrate?.disabled && contains('status','Worktree storico') && visible(document.querySelector('.candidate details[open]'))) report('historical')
+    if (contains('alert','Esito da riconciliare')) report('uncertain')
+    const retry = button('Recupera conferma')
+    if (retry && !seen.has('retry')) {
+        retry.focus()
+        report('retry')
+    }
+    if (!retry && seen.has('retry') && !contains('alert','Conferma mancante')) report('settled')
+    if (seen.has('retry') && !integrate && !diff && !retry && !document.body.innerText.includes('Operazione in corso') && document.body.innerText.includes('Consegnato nella ref locale')) report('recovered')
+    const evidence = [...document.querySelectorAll('details')].find(el => visible(el) && el.textContent.includes('Diff del modulo e del test'))
+    if (evidence?.open && !button('Approva consegna locale')) {
+        const expired = contains('status','Approvazione scaduta')
+        const withdrawn = contains('status','Approvazione sospesa')
+        const active = document.activeElement
+        if (expired && active === expired) report('expired')
+        if (withdrawn && active === withdrawn) report('withdrawn')
+        if ((expired || withdrawn) && active === evidence.querySelector('summary')) report('outside')
+        if (seen.has('expired') && active !== expired && active !== document.body) report('advanced')
+    }
+}, 75)
