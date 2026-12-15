@@ -55,6 +55,11 @@ jobs:
             jq -er '.packages[] | select(.name == "forgecrade-desktop") | .version')
           bash packaging/macos/package.sh target/release/forgecrade "$version" "$PACKAGE_ARCH" target/packages
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Launch the packaged app and verify its live SQLite registry
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: bash packaging/macos/smoke.sh "target/packages/forgecrade-${PACKAGE_VERSION}-macos-${PACKAGE_ARCH}.app.zip"
       - name: Upload app archive and disk image
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

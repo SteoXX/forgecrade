@@ -48,7 +48,7 @@ jobs:
       - name: Install native build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap nodejs
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap nodejs git xvfb xauth xdotool
       - name: Install cargo-nextest 0.9.154
         run: |
           bash packaging/linux/install-ci-tool.sh cargo-nextest "$RUNNER_TEMP/forgecrade-tools"
@@ -59,6 +59,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --all-features --locked
+      - name: Exercise Atlas approval in a private native Xvfb session
+        run: cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_approval -- --ignored --exact
       - name: Test documentation examples
         run: cargo test --workspace --doc --all-features --locked
       - name: Test workspace with Nextest
