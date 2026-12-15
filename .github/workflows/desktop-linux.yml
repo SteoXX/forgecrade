@@ -73,7 +73,8 @@ jobs:
             printf '%s\n' 'Runner unavailable for this qualification. Unprivileged Bubblewrap, prlimit and system Node are required.' >&2
             exit 1
           fi
-          cargo test -p forgecrade-runtime -p forgecrade-minutes --tests --all-features --locked -- --ignored
+          cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --all-features --locked -- --ignored
+          FORGECRADE_REQUIRE_TEXT_SANDBOX=1 cargo test -p forgecrade-coda -p forgecrade-text --all-features --locked
       - name: Build Rust documentation
         run: cargo doc --workspace --no-deps --all-features --locked
 
@@ -113,6 +114,10 @@ jobs:
             jq -er '.packages[] | select(.name == "forgecrade-desktop") | .version')
           bash packaging/linux/package.sh target/release/forgecrade "$version" target/packages
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Launch the packaged desktop in Xvfb
+        env:
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: xvfb-run -a bash packaging/linux/smoke.sh "target/packages/forgecrade-${PACKAGE_VERSION}-linux-x86_64.deb"
       - name: Upload unsigned Debian package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -120,10 +125,6 @@ jobs:
           path: target/packages/forgecrade-*-linux-x86_64.deb*
           if-no-files-found: error
           retention-days: 14
-      - name: Launch the packaged desktop in Xvfb
-        env:
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
-        run: xvfb-run -a bash packaging/linux/smoke.sh "target/packages/forgecrade-${PACKAGE_VERSION}-linux-x86_64.deb"
 
   coverage:
     if: github.event_name == 'workflow_dispatch'
