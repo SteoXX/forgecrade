@@ -111,6 +111,21 @@ impl OfflineCheck {
         }
     }
 
+    /// Open the pinned networkless peer for an isolated Invoice scheduler.
+    /// The caller retains its temporary workspace until shutdown is confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the fixture repository or the runtime cannot be isolated.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn invoice_adapter(
+        &self,
+        state: &tempfile::TempDir,
+        cancel: &CancellationToken,
+    ) -> Result<crate::T3Adapter<crate::OfflineT3Session>, crate::ProviderError> {
+        linux::invoice_adapter(&self.staged, state, cancel).await
+    }
+
     /// Run one read-only planner attempt in a dedicated, networkless T3 state.
     /// The caller owns a freshly reproduced project and the durable reservation.
     ///
@@ -297,30 +312,54 @@ mod linux {
             cancel: &CancellationToken,
         ) -> impl Fn(&WorktreeProof<'_>) -> Result<(), ProviderError> + Send + Sync + 'static
         {
-            let repo = self.repo.clone();
-            let cancel = cancel.clone();
-            // The adapter runs this synchronous proof callback on its blocking pool.
-            let runtime = tokio::runtime::Handle::current();
-            move |proof| {
-                runtime.block_on(async {
-                    let common_dir = git(
-                        &cancel,
-                        proof.path,
-                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    )
-                    .await?;
-                    if Path::new(&common_dir) != repo.join(".git")
-                        || git(&cancel, proof.path, &["rev-parse", "--verify", "HEAD"]).await?
-                            != proof.sha
-                        || git(&cancel, proof.path, &["symbolic-ref", "--short", "HEAD"]).await?
-                            != proof.branch
-                    {
-                        return Err(ProviderError::Scope);
-                    }
-                    Ok(())
-                })
-            }
+            verifier(self.repo.clone(), cancel)
         }
+    }
+
+    fn verifier(
+        repo: PathBuf,
+        cancel: &CancellationToken,
+    ) -> impl Fn(&WorktreeProof<'_>) -> Result<(), ProviderError> + Send + Sync + 'static {
+        let cancel = cancel.clone();
+        // The adapter runs this synchronous proof callback on its blocking pool.
+        let runtime = tokio::runtime::Handle::current();
+        move |proof| {
+            runtime.block_on(async {
+                let common_dir = git(
+                    &cancel,
+                    proof.path,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .await?;
+                if Path::new(&common_dir) != repo.join(".git")
+                    || git(&cancel, proof.path, &["rev-parse", "--verify", "HEAD"]).await?
+                        != proof.sha
+                    || git(&cancel, proof.path, &["symbolic-ref", "--short", "HEAD"]).await?
+                        != proof.branch
+                {
+                    return Err(ProviderError::Scope);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    pub(super) async fn invoice_adapter(
+        files: &PreparedFiles,
+        state: &tempfile::TempDir,
+        cancel: &CancellationToken,
+    ) -> Result<T3Adapter<OfflineT3Session>, ProviderError> {
+        let session =
+            OfflineT3Session::launch_prepared(state.path(), files, cancel, FixtureProfile::Invoice)
+                .await?;
+        let journal = session.journal.clone();
+        let trees = session.worktrees().to_owned();
+        Ok(T3Adapter::prepared(
+            session,
+            journal,
+            trees,
+            verifier(state.path().join("repo"), cancel),
+        ))
     }
 
     async fn bounded_output(
@@ -634,22 +673,9 @@ mod linux {
         .map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
-            let session = OfflineT3Session::launch_prepared(
-                fixture_ref.state.path(),
-                files,
-                cancel,
-                FixtureProfile::Invoice,
-            )
-            .await
-            .map_err(adapter_failure(stage))?;
-            let worktrees = session.worktrees().to_owned();
-            let journal = session.journal.clone();
-            Ok::<_, Failure>(T3Adapter::prepared(
-                session,
-                journal,
-                worktrees,
-                fixture_ref.verify(cancel),
-            ))
+            invoice_adapter(files, &fixture_ref.state, cancel)
+                .await
+                .map_err(adapter_failure(stage))
         };
         let adapter = open(Stage::Launch).await?;
         let produced = invoice_turns(&adapter, &fixture.seed, &staging, cancel).await;
