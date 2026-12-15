@@ -1879,6 +1879,22 @@ async fn desktop_invoice_recovery(reject: bool) -> Result<(), Box<dyn std::error
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("state");
     let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    let bundle_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let copy = bundle_dir.path().join("copy");
+    let missing = bundle_dir.path().join("removed");
+    let bundle = if reject {
+        assert!(
+            std::process::Command::new("/usr/bin/cp")
+                .args(["-a", "--reflink=auto", "--"])
+                .arg(bundle)
+                .arg(&copy)
+                .status()?
+                .success()
+        );
+        copy.clone().into_os_string()
+    } else {
+        bundle
+    };
     let client = Client::open_at(root.clone()).await?;
     let inputs = reject.then_some(forgecrade_invoice::InvoiceInputs { net: 284, tax: 57 });
     let gate = client
@@ -1966,11 +1982,25 @@ async fn desktop_invoice_recovery(reject: bool) -> Result<(), Box<dyn std::error
     } else {
         client
     };
+    if reject {
+        fs::rename(&copy, &missing)?;
+    }
     let done = client
-        .invoice_decide(decision)
+        .invoice_decide(decision.clone())
         .await
         .expect("verify all four original turns before delivery")
         .unwrap();
+    let client = if reject {
+        let audit = client.invoice_audit().await?;
+        drop(client);
+        let reopened = Client::open_at(root.clone()).await?;
+        assert_eq!(reopened.invoice_decide(decision).await?, Some(done.clone()));
+        assert_eq!(reopened.invoice_audit().await?, audit);
+        fs::rename(&missing, &copy)?;
+        reopened
+    } else {
+        client
+    };
     assert_eq!(records("intent")?, intents);
     assert_eq!(records("receipt")?, originals);
     assert_eq!(

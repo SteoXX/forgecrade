@@ -241,6 +241,9 @@ impl Client {
         self.fixture(move |invoice| {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if invoice.authorized_offline() {
+                if decision.choice == invoice::Choice::Reject {
+                    return invoice.reject_offline(decision).map(Some);
+                }
                 if let Some(plan) = invoice.snapshot()?
                     && let Some(prior) = &plan.decision
                 {

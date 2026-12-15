@@ -459,6 +459,39 @@ impl Invoice {
         Ok(())
     }
 
+    /// Reject the exact open gate under local consent. No external runtime is needed.
+    ///
+    /// # Errors
+    /// Refuses unbound runs, stale gates, approval and conflicting replays.
+    pub fn reject_offline(&self, decision: Decision) -> Result<Plan> {
+        let binding = self.binding()?;
+        let change = self.update(|current, _| {
+            let plan = current.ok_or(InvoiceError::Conflict)?;
+            if decision.choice != Choice::Reject || plan.seed != binding.seed {
+                return Err(InvoiceError::Conflict);
+            }
+            if plan.decision.as_ref() == Some(&decision) {
+                return Ok(Vec::new());
+            }
+            self.authority()?;
+            let at = self.now()?;
+            if plan.decision.is_some()
+                || plan.paused
+                || plan.status != Status::AwaitingApproval
+                || plan.gate.as_ref() != Some(&decision.gate)
+                || at >= decision.gate.expires_at
+            {
+                return Err(InvoiceError::Conflict);
+            }
+            Ok(vec![PlanEvent::Decided {
+                at,
+                decision: decision.clone(),
+                snapshot: None,
+            }])
+        })?;
+        Self::required(&change.events)
+    }
+
     /// Record a control for this exact authorized run without starting a peer.
     ///
     /// # Errors
