@@ -390,6 +390,22 @@ fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
     invoke(&root, &["plan-control"], Some(&pause), 2)?;
     let audit = invoke(&root, &["plan-audit"], None, 0)?;
     assert_eq!(audit.as_array().unwrap().last().unwrap()["detail"], "pause");
+    let event = audit.as_array().unwrap().last().unwrap();
+    assert_eq!(event["command"]["action"], "pause");
+    assert_eq!(event["command"]["key"], pause["key"]);
+    for (action, key) in [
+        ("resume", "bb598bee-d45d-42e5-b311-54f074effa08"),
+        ("cancel", "bb598bee-d45d-42e5-b311-54f074effa09"),
+    ] {
+        pause["action"] = json!(action);
+        pause["key"] = json!(key);
+        invoke(&root, &["plan-control"], Some(&pause), 0)?;
+        let audit = invoke(&root, &["plan-audit"], None, 0)?;
+        assert_eq!(
+            audit.as_array().unwrap().last().unwrap()["command"]["action"],
+            action
+        );
+    }
     let other = tempfile::tempdir()?;
     let reduced = json!({"concurrency":1,"turns":1,"durationMs":300000});
     let other_root = private_state(&other)?;
@@ -401,7 +417,7 @@ fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
             .as_array()
             .ok_or("missing budget events")?
             .iter()
-            .any(|event| event["detail"] == "turns")
+            .any(|event| event["detail"] == "turns" && event["reason"] == "turns")
     );
     Ok(())
 }
@@ -420,7 +436,9 @@ fn planner_audit_preserves_choices_and_excludes_gate_payloads() -> TestResult {
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event["detail"] == choice)
+                .filter(|event| event["detail"] == choice
+                    && event["decision"]["choice"] == choice
+                    && event["decision"]["gateId"] == plan["gate"]["id"])
                 .count(),
             1
         );

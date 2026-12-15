@@ -654,6 +654,32 @@ pub enum EventKind {
     Integrated,
 }
 
+/// Safe command correlation without actor or authorization payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditCommand {
+    pub run: Uuid,
+    pub key: Uuid,
+    pub action: ControlAction,
+}
+
+/// Decision summary excludes snapshots, paths and approval material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditDecision {
+    pub run: Uuid,
+    pub gate_id: Uuid,
+    pub choice: Choice,
+}
+
+/// Typed cause of a terminal or budget event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuditReason {
+    Stop(StopReason),
+    Limit(BudgetLimit),
+}
+
 /// A read-only audit entry with its original journal order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -662,6 +688,12 @@ pub struct AuditEntry {
     pub at: u64,
     pub kind: EventKind,
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<AuditCommand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<AuditDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AuditReason>,
 }
 
 impl PlanEvent {
@@ -707,6 +739,27 @@ impl PlanEvent {
             at,
             kind,
             sequence,
+            command: match self {
+                Self::Controlled { command, .. } => Some(AuditCommand {
+                    run: command.run,
+                    key: command.key,
+                    action: command.action,
+                }),
+                _ => None,
+            },
+            decision: match self {
+                Self::Decided { decision, .. } => Some(AuditDecision {
+                    run: decision.gate.run,
+                    gate_id: decision.gate.id,
+                    choice: decision.choice,
+                }),
+                _ => None,
+            },
+            reason: match self {
+                Self::Limited { reason, .. } => Some(AuditReason::Limit(*reason)),
+                Self::Stopped { reason, .. } => Some(AuditReason::Stop(*reason)),
+                _ => None,
+            },
             detail,
         }
     }
