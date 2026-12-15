@@ -307,7 +307,8 @@ impl WorkRepository {
                 .map_err(|_| TextError::State)?;
                 let proof = forgecrade_t3::RoleProof::retained(root, intent)
                     .map_err(|_| TextError::State)?;
-                if let Some(record) = &proof.attestation {
+                {
+                    let record = proof.attestation.as_ref().ok_or(TextError::State)?;
                     let expected = forgecrade_t3::RoleRequest::text(flow, attempt)
                         .map_err(|_| TextError::State)?;
                     if record.request() != &expected {

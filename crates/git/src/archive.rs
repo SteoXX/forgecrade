@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -56,6 +57,8 @@ pub struct ArchiveHistory {
     pub refs: BTreeMap<String, ArchivedRef>,
     /// Unconfirmed attempts whose provenance must be checked.
     pub held: Vec<HeldCommit>,
+    /// Exact role output hashes, indexed by commit and permitted flat path.
+    pub outputs: BTreeMap<(String, String), String>,
 }
 
 impl ArchiveHistory {
@@ -79,6 +82,7 @@ impl ArchiveHistory {
             tips: BTreeSet::new(),
             refs,
             held: Vec::new(),
+            outputs: BTreeMap::new(),
         })
     }
 
@@ -92,6 +96,17 @@ impl ArchiveHistory {
                 .refs
                 .get(&format!("refs/heads/{}", self.branch))
                 .is_none_or(|reference| reference.commit != self.base)
+        {
+            return Err(GitError::InvalidInput);
+        }
+        let tips = self.all_tips();
+        if self.outputs.len() > MAX_TIPS * 2
+            || self.outputs.iter().any(|((sha, file), hash)| {
+                !tips.contains(sha.as_str())
+                    || !allowed_file(file.as_bytes())
+                    || hash.len() != 64
+                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         {
             return Err(GitError::InvalidInput);
         }
@@ -180,6 +195,11 @@ pub fn capture_archive_pack(
     repo.require_local()?;
     let deadline = repo.ready()?;
     verify_source_refs(repo, history, deadline)?;
+    for ((sha, file), expected) in &history.outputs {
+        if crate::repository::hex(&Sha256::digest(repo.read_blob(sha, file)?)) != *expected {
+            return Err(GitError::Unverified);
+        }
+    }
     let tips = history.all_tips();
     let mut objects = BTreeSet::new();
     let mut commits = BTreeSet::new();
@@ -348,6 +368,12 @@ pub fn restore_archive_pack(
             if count > 16 || !metadata.starts_with(b"100644 blob ") || !allowed_file(name) {
                 return Err(GitError::Unverified);
             }
+        }
+    }
+    for ((sha, file), expected) in &history.outputs {
+        let bytes = command(&["cat-file", "blob", &format!("{sha}:{file}")], &[])?;
+        if crate::repository::hex(&Sha256::digest(bytes)) != *expected {
+            return Err(GitError::Unverified);
         }
     }
     for held in &history.held {

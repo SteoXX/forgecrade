@@ -610,11 +610,32 @@ pub(crate) fn derive(
                     )?;
                     if work.mode == forgecrade_domain::WorkMode::Offline {
                         let record = &evidence.records.receipts[evidence.next_receipt - 1];
-                        if let Some(proof) = &record.attestation {
+                        // Only the historical T3 branch above accepts untyped receipts.
+                        {
+                            let proof = record
+                                .attestation
+                                .as_ref()
+                                .ok_or(ArchiveError::Invalid("missing Text role attestation"))?;
                             let request = forgecrade_t3::RoleRequest::text(work, attempt)
                                 .map_err(|_| ArchiveError::Invalid("Text role request"))?;
                             if proof.request() != &request {
                                 return Err(ArchiveError::Invalid("Text scope mismatch"));
+                            }
+                            if role != "audit" {
+                                let [digest] = proof.changes() else {
+                                    return Err(ArchiveError::Invalid(
+                                        "missing Text output digest",
+                                    ));
+                                };
+                                let name = if role == "module" {
+                                    "index.mjs"
+                                } else {
+                                    "index.test.mjs"
+                                };
+                                history.git.outputs.insert(
+                                    (outcome.commit.to_string(), name.to_owned()),
+                                    digest.to_string(),
+                                );
                             }
                         }
                     }

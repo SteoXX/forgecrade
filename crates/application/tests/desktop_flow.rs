@@ -1429,6 +1429,39 @@ async fn networkless_proposal_path(offline: bool, combined: bool) {
         );
         assert_ne!(turns[0].thread_id, turns[1].thread_id);
         assert_ne!(turns[0].worktree, turns[1].worktree);
+        let proofs = root.join("workflows").join(id.as_str()).join("t3-receipts");
+        let records: Vec<_> = fs::read_dir(proofs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|s| s == "attestation"))
+            .collect();
+        assert_eq!(records.len(), turns.len());
+        for (i, path) in records.iter().enumerate() {
+            let bytes = fs::read(path).unwrap();
+            fs::remove_file(path).unwrap();
+            assert!(client.archive_capture().await.is_err());
+            assert!(
+                client
+                    .execute_for(
+                        &gated,
+                        Command::Decide(id, flow.gate().unwrap(), Choice::Approve)
+                    )
+                    .await
+                    .is_err()
+            );
+            fs::copy(&records[(i + 1) % records.len()], path).unwrap();
+            assert!(client.archive_capture().await.is_err());
+            assert!(
+                client
+                    .execute_for(
+                        &gated,
+                        Command::Decide(id, flow.gate().unwrap(), Choice::Approve)
+                    )
+                    .await
+                    .is_err()
+            );
+            fs::write(path, bytes).unwrap();
+        }
     } else {
         assert_eq!(flow.mode, WorkMode::Local);
     }
