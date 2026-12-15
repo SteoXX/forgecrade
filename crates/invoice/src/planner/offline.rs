@@ -213,12 +213,41 @@ impl Invoice {
         Self::required(&done.events)
     }
 
+    // Only the owner that has joined both supervisors can produce this proof.
+    // The atomic file survives an unavailable SQLite writer on the same PID.
+    fn reaped_path(&self, run: Uuid, token: u64) -> PathBuf {
+        self.workspace.join(format!("{run}-{token}.reaped"))
+    }
+
+    fn record_reaped(&self, run: Uuid, token: u64) -> Result<()> {
+        publish(
+            &self.reaped_path(run, token),
+            &(1u8, run, token, std::process::id(), Identity::read(self)?),
+        )
+    }
+
+    fn owner_gone(&self, plan: &Plan) -> bool {
+        let Some(lease) = plan.lease else {
+            return false;
+        };
+        if owner_exited(lease.pid) {
+            return true;
+        }
+        if lease.pid != std::process::id() {
+            return false;
+        }
+        let Ok(identity) = Identity::read(self) else {
+            return false;
+        };
+        read_record::<(u8, Uuid, u64, u32, Identity)>(&self.reaped_path(plan.seed.run, lease.token))
+            .is_ok_and(|proof| proof == (1, plan.seed.run, lease.token, lease.pid, identity))
+    }
+
     fn recover_orphan(&self, seen: &Plan) -> Result<()> {
         let Some(lease) = seen.lease else {
             return Ok(());
         };
-        if !matches!(seen.status, Status::Reserved | Status::Cancelling) || !owner_exited(lease.pid)
-        {
+        if !matches!(seen.status, Status::Reserved | Status::Cancelling) || !self.owner_gone(seen) {
             return Ok(());
         }
         let Ok(binding) = self.binding() else {
@@ -238,7 +267,7 @@ impl Invoice {
             return Ok(());
         };
         if repo.base().ok() != Some(seen.seed.base_sha)
-            || !owner_exited(lease.pid)
+            || !self.owner_gone(seen)
             || binding.identity != Some(Identity::read(self)?)
         {
             return Ok(());
@@ -685,6 +714,9 @@ impl OfflineInvoice {
         let mut owned = None;
         let result = self.waves(rt, &peers, &mut owned);
         peers.shutdown(rt)?;
+        if let Some(token) = owned {
+            invoice.record_reaped(self.run, token)?;
+        }
         // The child and broker have both been reaped. Only this owner
         // can turn its in-flight cancellation into a confirmed stop.
         let final_state = invoice.update(|current, _| {
@@ -1137,6 +1169,57 @@ mod tests {
             open().recover_authorization().unwrap();
             assert_eq!(open().snapshot().unwrap(), Some(stopped));
         }
+    }
+
+    #[test]
+    fn reaped_owner_recovers_same_pid_after_busy_finalization() {
+        use forgecrade_persistence::{Store, TaskCommand};
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("plan.sqlite");
+        let open = || Invoice::open(&db, root.path()).unwrap();
+        let invoice = open();
+        let seed = invoice.prepare_seed(Limits::default()).unwrap();
+        invoice
+            .bind_initial(&seed, root.path().join("bundle"))
+            .unwrap();
+        invoice.install_seed(&seed, false).unwrap();
+        for dir in ["t3-runtime", "t3-runtime-tax"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::fs::File::create(root.path().join(dir).join("forgecrade.lock")).unwrap();
+        }
+        invoice
+            .update(|plan, events| {
+                Ok(vec![PlanEvent::Reserved {
+                    at: invoice.now()?,
+                    jobs: plan.unwrap().next_wave()?,
+                    lease: Some(Lease {
+                        pid: std::process::id(),
+                        token: next(events),
+                    }),
+                }])
+            })
+            .unwrap();
+        let cancelling = invoice
+            .control_offline(Control::new(seed.run, crate::ControlAction::Cancel))
+            .unwrap();
+        let token = cancelling.lease.unwrap().token;
+        invoice.record_reaped(seed.run, token + 1).unwrap();
+        assert_eq!(open().reconcile().unwrap(), Some(cancelling.clone()));
+        let mut writer = Store::open(&db).unwrap();
+        let held = writer.task_command(&TaskCommand::Register { key: "hold-writer" }, 1, |_| {
+            invoice.record_reaped(seed.run, token).unwrap();
+            assert!(matches!(
+                invoice.update(|_, _| Ok(vec![])),
+                Err(InvoiceError::Store(StoreError::Busy))
+            ));
+            Err(StoreError::Conflict("release"))
+        });
+        assert!(matches!(held, Err(StoreError::Conflict("release"))));
+        let stopped = open().reconcile().unwrap().unwrap();
+        assert_eq!(stopped.status, Status::Cancelled);
+        assert!(stopped.lease.is_none());
+        assert_eq!(stopped.turns, 2);
+        assert_eq!(open().reconcile().unwrap(), Some(stopped));
     }
 
     #[test]
