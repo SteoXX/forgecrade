@@ -1512,6 +1512,17 @@ async fn archive_retains_bound_proposal_and_refuses_mismatched_claim() {
         Client::open_at(root.join("restored").join(copy.folder)).await,
         Err(AppError::HistoricalState)
     ));
+    let mut discordant = receipt.clone();
+    if let ProjectAction::Suggested { observation, .. } = &mut discordant {
+        observation.verified_at = Some(observation.verified_at.unwrap() + 1);
+    }
+    let proof = forgecrade_text::planner_proof(&root, p.id);
+    fs::write(&proof, serde_json::to_vec(&discordant).unwrap()).unwrap();
+    assert!(matches!(
+        client.archive_capture().await,
+        Err(AppError::Uncertain)
+    ));
+    fs::write(&proof, serde_json::to_vec(&receipt).unwrap()).unwrap();
     claim.0 = Digest::from_bytes([0; 32]);
     fs::write(path, serde_json::to_vec(&claim).unwrap()).unwrap();
     assert!(matches!(

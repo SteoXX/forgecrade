@@ -52,12 +52,17 @@ pub(crate) struct Receipt {
 
 pub(crate) struct Inventory {
     pub projects: Vec<(Digest, ProjectView)>,
+    observations: std::collections::BTreeMap<
+        (forgecrade_domain::ProjectId, AttemptId),
+        forgecrade_domain::ProjectAction,
+    >,
     task: TaskState,
     invoice: Option<Plan>,
 }
 
 impl Inventory {
     pub(crate) fn load(main: &mut Store, invoice: Option<&mut Store>) -> Result<Self> {
+        let mut observations = std::collections::BTreeMap::new();
         let mut projects = main
             .projects()?
             .into_iter()
@@ -65,6 +70,20 @@ impl Inventory {
                 let root = entry
                     .root
                     .ok_or(ArchiveError::Invalid("missing project root"))?;
+                for event in main.project_events(root, entry.id)? {
+                    if let forgecrade_domain::ProjectAction::Suggested { observation, .. } =
+                        &event.data
+                        && matches!(
+                            observation.result,
+                            forgecrade_domain::SuggestionResult::Proposal(_)
+                        )
+                        && observations
+                            .insert((entry.id, observation.id), event.data)
+                            .is_some()
+                    {
+                        return Err(ArchiveError::Invalid("duplicate proposal"));
+                    }
+                }
                 Ok((root, main.read_project(root, entry.id)?))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -92,6 +111,7 @@ impl Inventory {
         };
         Ok(Self {
             projects,
+            observations,
             task,
             invoice,
         })
@@ -402,7 +422,12 @@ pub(crate) fn derive(
                     .records
                     .proposals
                     .get(proposals)
-                    .is_some_and(|proof| proof.matches_run(*root_digest, project.id, run))
+                    .is_some_and(|proof| {
+                        let forgecrade_domain::TurnEvidence::Proposal { receipt, .. } = proof;
+                        inventory.observations.get(&(project.id, planning.id))
+                            == Some(receipt.as_ref())
+                            && proof.matches_run(*root_digest, project.id, run)
+                    })
                 {
                     proposals += 1;
                 } else if source.is_some() && evidence.records.proposals.len() > proposals {
