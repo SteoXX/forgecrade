@@ -39,6 +39,7 @@ Eseguile su un account di test con Git, Bubblewrap, namespace utente, `prlimit` 
 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -p forgecrade-git -p forgecrade-text -p forgecrade-coda --locked
 cargo test -p forgecrade-runtime -p forgecrade-pilot --tests --locked -- --ignored
 cargo test -p forgecrade-minutes --test profile --locked -- --ignored
+cargo test -p forgecrade-coda --test differential --locked alternate_node_runs_both_cases_and_rejects_mismatched_pin -- --ignored --exact
 cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
 cargo build -p forgecrade-desktop --example native_probe --locked
 cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_
@@ -55,9 +56,8 @@ install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t
 install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar
 bash packaging/linux/test-minutes-t3.sh "$T3_BUNDLE"
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_ -- --ignored --test-threads=1
-FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
-FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-invoice --locked --lib review_reopens_original -- --ignored
-FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked offline_invoice_ -- --ignored --test-threads=1
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-invoice --locked --lib -- --ignored --test-threads=1
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact
 FORGECRADE_OBSERVER_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-observer --test observed recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored --exact
