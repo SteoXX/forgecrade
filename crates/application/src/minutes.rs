@@ -78,12 +78,24 @@ impl Client {
         project: MinutesProject,
         bundle: std::path::PathBuf,
     ) -> Result<MinutesView, AppError> {
+        self.minutes_offline_writer(project, bundle, forgecrade_t3::MinutesWriter::default())
+            .await
+    }
+
+    /// Explicit authorization with a selected synthetic author.
+    pub async fn minutes_offline_writer(
+        &self,
+        project: MinutesProject,
+        bundle: std::path::PathBuf,
+        writer: forgecrade_t3::MinutesWriter,
+    ) -> Result<MinutesView, AppError> {
         if self.cancellation.is_cancelled() || !self.blocking(|s| Ok(s.checks_available)).await? {
             return Err(AppError::Unavailable);
         }
         Ok(self
             .minutes()
             .await?
+            .with_writer(writer)
             .start_offline(project, bundle, self.cancellation.child_token())
             .await?)
     }

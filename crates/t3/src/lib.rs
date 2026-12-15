@@ -15,7 +15,7 @@ pub use operator::{
     OfflineCheck, OfflineFailure, OfflineProfile, OfflineStage, OfflineSummary, check_offline,
 };
 mod roles;
-pub use roles::{InvoiceInputs, RoleAttestation, RoleRequest};
+pub use roles::{InvoiceInputs, MinutesChecks, MinutesWriter, RoleAttestation, RoleRequest};
 mod types;
 mod wire;
 

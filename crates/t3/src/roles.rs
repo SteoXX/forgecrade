@@ -34,6 +34,29 @@ impl InvoiceInputs {
     }
 }
 
+/// Bounded synthetic writers selected before the first turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinutesWriter {
+    /// Padding with direct examples.
+    #[default]
+    Padding,
+    /// Composition with a parameterized suite.
+    Composition,
+    /// Correct implementation with deliberately incomplete coverage.
+    Sparse,
+}
+
+/// Outcomes of three isolated checks of the candidate suite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinutesChecks {
+    /// Ordered candidate module and suite digests.
+    pub changes: [Digest; 2],
+    /// Did the suite detect a wrong answer at 0, 65 and 5999 respectively?
+    pub detected: [bool; 3],
+}
+
 /// Profile, immutable parent, original reservation and budget of one turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +81,10 @@ enum Profile {
     Minutes {
         run: Uuid,
         base: Sha,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer: Option<MinutesWriter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks: Option<MinutesChecks>,
     },
     Invoice {
         run: Uuid,
@@ -118,13 +145,37 @@ impl RoleRequest {
     /// # Errors
     /// Rejects mismatched role slots or base revisions.
     pub fn minutes(intent: TurnIntent, lease: DispatchLease, run: Uuid, base: Sha) -> Result<Self> {
-        let plan = digest(format!("minutes-v1/{run}/{base}/0-5999").as_bytes());
+        Self::minutes_job(intent, lease, run, base, None, None)
+    }
+
+    /// Build an author request or an independent review of the exact candidate.
+    ///
+    /// # Errors
+    /// Refuses a review without its bounded evidence and incorrect roles.
+    pub fn minutes_job(
+        intent: TurnIntent,
+        lease: DispatchLease,
+        run: Uuid,
+        base: Sha,
+        writer: Option<MinutesWriter>,
+        checks: Option<MinutesChecks>,
+    ) -> Result<Self> {
+        let contract = writer.map_or_else(
+            || format!("minutes-v1/{run}/{base}/0-5999"),
+            |w| format!("minutes-v2/{run}/{base}/0-5999/{w:?}"),
+        );
+        let plan = digest(contract.as_bytes());
         let request = Self {
             version: 1,
             intent,
             lease,
             plan,
-            profile: Profile::Minutes { run, base },
+            profile: Profile::Minutes {
+                run,
+                base,
+                writer,
+                checks,
+            },
         };
         request.validate()?;
         Ok(request)
@@ -160,9 +211,30 @@ impl RoleRequest {
         Ok(request)
     }
 
-    pub(crate) fn paired_minutes(&self, other: &Self, start: u64) -> bool {
-        matches!(self.profile, Profile::Minutes { .. })
-            && self.profile == other.profile
+    /// The original author selection survives a restart.
+    pub fn minutes_writer(&self) -> Option<MinutesWriter> {
+        if let Profile::Minutes { writer, .. } = self.profile {
+            writer
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn minutes_checks(&self) -> Option<&MinutesChecks> {
+        if let Profile::Minutes { checks, .. } = &self.profile {
+            checks.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn paired_minutes(&self, other: &Self, start: u64, changes: &[Digest]) -> bool {
+        let Profile::Minutes { run, base, .. } = self.profile else {
+            return false;
+        };
+        self.matches_minutes(run, base, start)
+            && other.matches_minutes(run, base, start)
+            && other.minutes_checks().is_none_or(|c| c.changes == changes)
             && self.plan == other.plan
             && self.lease.expires_at() == start.saturating_add(300_000)
             && self.lease.expires_at() == other.lease.expires_at()
@@ -170,8 +242,15 @@ impl RoleRequest {
 
     /// Check the exact original run, base and deadline for a Minutes receipt.
     pub fn matches_minutes(&self, run: Uuid, base: Sha, start: u64) -> bool {
-        self.profile == Profile::Minutes { run, base }
-            && Self::minutes(self.intent.clone(), self.lease, run, base).is_ok_and(|r| r == *self)
+        Self::minutes_job(
+            self.intent.clone(),
+            self.lease,
+            run,
+            base,
+            self.minutes_writer(),
+            self.minutes_checks().cloned(),
+        )
+        .is_ok_and(|r| r == *self)
             && self.lease.expires_at() == start.saturating_add(300_000)
     }
 
@@ -225,8 +304,14 @@ impl RoleRequest {
                         _ => false,
                     }
             }
-            Profile::Minutes { run, base } => {
+            Profile::Minutes {
+                run,
+                base,
+                writer,
+                checks,
+            } => {
                 !run.is_nil()
+                    && (checks.is_some() == (role == "inspect" && writer.is_some()))
                     && match (role, slot) {
                         ("minutes", 1) => self.intent.sha() == base.as_str(),
                         ("inspect", 2) => self.intent.sha() != base.as_str(),
@@ -347,6 +432,12 @@ impl RoleAttestation {
     /// Rejects altered scope, candidate, verdict or expiration.
     pub fn verify(&self, intent: &TurnIntent, receipt: &TurnReceipt) -> Result<()> {
         self.request.validate()?;
+        if let Some(checks) = self.request.minutes_checks()
+            && checks.detected.contains(&false)
+            && matches!(self.result, RoleResult::Review { approved: true, .. })
+        {
+            return Err(ProviderError::Conflict);
+        }
         if let (
             Profile::Invoice {
                 inputs: Some(amounts),

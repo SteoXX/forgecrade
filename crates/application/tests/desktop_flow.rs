@@ -2045,3 +2045,47 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
     ));
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn minutes_offline_parameterized_suite_and_independent_veto()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_t3::MinutesWriter;
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    for writer in [MinutesWriter::Composition, MinutesWriter::Sparse] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("state");
+        let client = Client::open_at(root.clone()).await?;
+        let project = client.minutes_register().await?.project.ok_or("project")?;
+        let view = client
+            .minutes_offline_writer(project, bundle.clone().into(), writer)
+            .await?;
+        let evidence = view.evidence.as_ref().ok_or("evidence")?;
+        assert_eq!(evidence.exit, 0);
+        let ledger = root.join("minutes/rust-journal-v1.json");
+        let bytes = fs::read(&ledger)?;
+        let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let answer = &document["events"][1]["roles"]["review"]["receipt"]["output"];
+        if writer == MinutesWriter::Sparse {
+            assert_eq!(answer, &format!("REJECT {} TESTS", evidence.candidate));
+            assert!(view.gate.is_none());
+            assert_eq!(view.status, MinutesStatus::Failed);
+            assert!(view.veto.is_some());
+        } else {
+            assert_eq!(answer, &format!("APPROVE {}", evidence.candidate));
+            assert_eq!(view.gate.ok_or("review")?.candidate, evidence.candidate);
+        }
+        drop(client);
+        let client = Client::open_at(root.clone()).await?;
+        assert_eq!(client.minutes_view().await?, view);
+        assert_eq!(fs::read(&ledger)?, bytes);
+        let archive = client.archive_capture().await?;
+        let copy = client.archive_restore(archive.digest).await?;
+        assert!(matches!(
+            Client::open_at(root.join("restored").join(copy.folder)).await,
+            Err(AppError::HistoricalState)
+        ));
+    }
+    Ok(())
+}

@@ -476,7 +476,9 @@ impl MinutesProof {
         match (&self.author.attestation, &self.review.attestation) {
             (None, None) => {}
             (Some(author), Some(review))
-                if author.request().paired_minutes(review.request(), at) => {}
+                if author
+                    .request()
+                    .paired_minutes(review.request(), at, author.changes()) => {}
             _ => return Err(ProviderError::Conflict),
         }
         Ok(self.review.receipt.output() == format!("APPROVE {candidate}"))

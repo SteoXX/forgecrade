@@ -33,6 +33,7 @@ pub(crate) const CHECK_DEADLINE: Duration = Duration::from_secs(8);
 pub struct Minutes {
     root: PathBuf,
     binding: Option<std::sync::Arc<crate::legacy::Binding>>,
+    writer: forgecrade_t3::MinutesWriter,
 }
 
 impl Minutes {
@@ -53,6 +54,7 @@ impl Minutes {
         Ok(Self {
             root,
             binding: None,
+            writer: forgecrade_t3::MinutesWriter::default(),
         })
     }
 
@@ -260,6 +262,14 @@ impl Minutes {
         .map_err(|_| MinutesError::Interrupted)?
     }
 
+    /// Choose the synthetic author before the first turn. Existing evidence
+    /// always determines the writer on recovery.
+    #[must_use]
+    pub fn with_writer(mut self, writer: forgecrade_t3::MinutesWriter) -> Self {
+        self.writer = writer;
+        self
+    }
+
     /// Authorize exactly one isolated author and one independent reviewer.
     ///
     /// # Errors
@@ -375,11 +385,12 @@ impl Minutes {
                         id: Uuid,
                         role: &str,
                         sha: Sha,
-                        token: u64|
+                        token: u64,
+                        checks: Option<forgecrade_t3::MinutesChecks>|
          -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             {
-                let _ = (history, at, peer, id, role, sha, token);
+                let _ = (history, at, peer, id, role, sha, token, checks);
                 Err(MinutesError::Interrupted)
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -405,11 +416,19 @@ impl Minutes {
                     NAMES,
                 )?;
                 let (root, snapshot, stop) = (self.root.clone(), history.clone(), cancel.clone());
-                let request = forgecrade_t3::RoleRequest::minutes(
+                let writer = history.checkpoint.as_ref().map_or(Some(self.writer), |s| {
+                    s.author
+                        .attestation
+                        .as_ref()
+                        .and_then(|a| a.request().minutes_writer())
+                });
+                let request = forgecrade_t3::RoleRequest::minutes_job(
                     intent.clone(),
                     lease,
                     project.run,
                     project.base,
+                    writer,
+                    writer.and(checks),
                 )
                 .map_err(|_| MinutesError::State)?;
                 let (receipt, edits) = runtime
@@ -443,8 +462,15 @@ impl Minutes {
         if let Some(peer) = peer
             && !recovering
         {
-            let (author, edits) =
-                dispatch(&history, peer, implementer, "minutes", project.base, 1)?;
+            let (author, edits) = dispatch(
+                &history,
+                peer,
+                implementer,
+                "minutes",
+                project.base,
+                1,
+                None,
+            )?;
             let [code, tests] = edits.as_slice() else {
                 return Err(MinutesError::State);
             };
@@ -612,8 +638,46 @@ impl Minutes {
                     },
                 )?;
                 guard().map_err(checked)?;
+                // Measure the suite independently of its spelling. Each reference
+                // implementation gives a wrong answer at exactly one boundary.
+                let mut detected = [false; 3];
+                for (observed, n) in detected.iter_mut().zip([0, 65, 5999]) {
+                    if cancel.is_cancelled() {
+                        return Err(MinutesError::Interrupted);
+                    }
+                    let probe = format!(
+                        "export const formatMinutes = n => n === {n} ? 'wrong' : [Math.floor(n/60),n%60].map(x=>String(x).padStart(2,'0')).join(':')\n"
+                    );
+                    let outcome = runtime.block_on(run_minutes(
+                        probe.as_bytes(),
+                        tests,
+                        CHECK_DEADLINE,
+                        cancel.child_token(),
+                    ));
+                    *observed = match outcome.exit {
+                        1 => true,
+                        0 => false,
+                        _ => return Err(MinutesError::Interrupted),
+                    };
+                }
+                let checks = forgecrade_t3::MinutesChecks {
+                    changes: stage.changes,
+                    detected,
+                };
+                repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
+                if cancel.is_cancelled() {
+                    return Err(MinutesError::Interrupted);
+                }
                 checkpoint(&mut history, &|s| s.claimed = true)?;
-                let (review, edits) = dispatch(&history, peer, reviewer, "inspect", candidate, 2)?;
+                let (review, edits) = dispatch(
+                    &history,
+                    peer,
+                    reviewer,
+                    "inspect",
+                    candidate,
+                    2,
+                    Some(checks),
+                )?;
                 if !edits.is_empty() {
                     return Err(MinutesError::State);
                 }

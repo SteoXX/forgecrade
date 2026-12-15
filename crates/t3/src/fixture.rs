@@ -676,18 +676,17 @@ fn text_change(
     Err(ProviderError::Scope)
 }
 
-fn review_files(role: &str, sha: &str, code: &str, tests: &str) -> String {
-    let (api, cases) = if role == "audit" {
-        ("format", vec!["format("])
+fn review_files(
+    role: &str,
+    sha: &str,
+    code: &str,
+    tests: &str,
+    checks: Option<&crate::MinutesChecks>,
+) -> String {
+    let api = if role == "audit" {
+        "format"
     } else {
-        (
-            "formatMinutes",
-            vec![
-                "formatMinutes(0)",
-                "formatMinutes(65)",
-                "formatMinutes(5999)",
-            ],
-        )
+        "formatMinutes"
     };
     let compact: String = tests.chars().filter(|c| !c.is_whitespace()).collect();
     if !code.contains("export ")
@@ -695,7 +694,15 @@ fn review_files(role: &str, sha: &str, code: &str, tests: &str) -> String {
         || code.lines().any(|l| l.trim_start().starts_with("import "))
     {
         format!("REJECT {sha} SCOPE")
-    } else if !compact.contains("assert.equal(") || !cases.iter().all(|case| compact.contains(case))
+    } else if role == "inspect"
+        && checks.is_none_or(|c| {
+            use sha2::{Digest as _, Sha256};
+            let actual = [code, tests].map(|s| {
+                forgecrade_domain::Digest::from_bytes(Sha256::digest(s.as_bytes()).into())
+            });
+            c.changes != actual || c.detected.contains(&false)
+        })
+        || role == "audit" && (!compact.contains("assert.equal(") || !compact.contains("format("))
     {
         format!("REJECT {sha} TESTS")
     } else {
@@ -710,13 +717,32 @@ fn reviewer_checks_contract_independently_of_writer_spelling() {
         IMPLEMENTATION,
         "export const formatMinutes = n => [Math.trunc(n/60),n%60].map(x => ('0'+x).slice(-2)).join(':')",
     ] {
+        use sha2::{Digest as _, Sha256};
+        let checks = |suite: &str, detected| crate::MinutesChecks {
+            changes: [code, suite].map(|s| {
+                forgecrade_domain::Digest::from_bytes(Sha256::digest(s.as_bytes()).into())
+            }),
+            detected,
+        };
         assert_eq!(
-            review_files("inspect", &sha, code, REGRESSION),
+            review_files(
+                "inspect",
+                &sha,
+                code,
+                REGRESSION,
+                Some(&checks(REGRESSION, [true; 3]))
+            ),
             format!("APPROVE {sha}")
         );
         let missing = REGRESSION.lines().take(5).collect::<String>();
         assert_eq!(
-            review_files("inspect", &sha, code, &missing),
+            review_files(
+                "inspect",
+                &sha,
+                code,
+                &missing,
+                Some(&checks(&missing, [true, true, false]))
+            ),
             format!("REJECT {sha} TESTS")
         );
     }
@@ -761,18 +787,30 @@ async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
     request.lease().check()?;
     match role {
         "minutes" => {
+            let style = request.minutes_writer().unwrap_or_default();
+            let (module, suite) = match style {
+                crate::MinutesWriter::Padding => (IMPLEMENTATION, REGRESSION.to_owned()),
+                crate::MinutesWriter::Composition | crate::MinutesWriter::Sparse => {
+                    let upper = if style == crate::MinutesWriter::Composition {
+                        ",[5999,'99:59']"
+                    } else {
+                        ""
+                    };
+                    (
+                        "export const formatMinutes = n => [Math.trunc(n/60),n%60].map(x => ('0'+x).slice(-2)).join(':')\n",
+                        format!(
+                            "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {{formatMinutes}} from './format.mjs'\nfor (const [n,expected] of [[0,'00:00'],[65,'01:05']{upper}]) test(String(n),()=>assert.equal(formatMinutes(n),expected))\n"
+                        ),
+                    )
+                }
+            };
             edit(
                 "format.mjs",
                 "export function formatMinutes(minutes) { return String(minutes) }\n",
-                IMPLEMENTATION,
+                module,
             )
             .await?;
-            edit(
-                "format.test.mjs",
-                "// Add regression tests here.\n",
-                REGRESSION,
-            )
-            .await?;
+            edit("format.test.mjs", "// Add regression tests here.\n", &suite).await?;
         }
         "module" | "examples" => {
             let (selection, task, number) = request.text_task().ok_or(ProviderError::Scope)?;
@@ -794,7 +832,13 @@ async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
             let tests = tokio::fs::read_to_string(tests.name)
                 .await
                 .map_err(|_| ProviderError::Scope)?;
-            return Ok(review_files(role, sha, &code, &tests));
+            return Ok(review_files(
+                role,
+                sha,
+                &code,
+                &tests,
+                request.minutes_checks(),
+            ));
         }
         _ => return Err(ProviderError::Scope),
     }
