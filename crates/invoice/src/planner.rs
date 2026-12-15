@@ -211,6 +211,16 @@ impl Invoice {
             compatible(&plan)?;
             plan
         } else {
+            // The desktop instance excludes a second dispatch process. Serialize
+            // competing schedulers without keeping a SQLite writer across Git.
+            static SEED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _seed = SEED.lock().map_err(|_| InvoiceError::GitBusy)?;
+            let base_sha = if let Some(existing) = self.snapshot()? {
+                compatible(&existing)?;
+                existing.seed.base_sha
+            } else {
+                repo.seed(&|| self.authority())?
+            };
             let started = self.update(|current, _| {
                 self.authority()?;
                 // Another scheduler may have created the seed since our read.
@@ -222,7 +232,7 @@ impl Invoice {
                 Ok(vec![PlanEvent::Planned(Seed {
                     at,
                     run: Uuid::new_v4(),
-                    base_sha: repo.seed(&|| self.authority())?,
+                    base_sha,
                     graph: Graph::local(),
                     scenario,
                     limits: Some(chosen_limits),
@@ -349,6 +359,11 @@ impl Invoice {
     pub fn decide(&self, decision: Decision) -> Result<Plan> {
         self.authority()?;
         let repo = self.repo()?;
+        let observed = self.snapshot()?.ok_or(InvoiceError::Conflict)?;
+        Self::local(&observed)?;
+        let valid = observed.status == Status::AwaitingApproval
+            && observed.gate.as_ref() == Some(&decision.gate)
+            && repo.verify(&observed, true).is_ok();
         let committed = self.update(|current, _| {
             self.authority()?;
             let plan = current.ok_or(InvoiceError::Conflict)?;
@@ -362,7 +377,9 @@ impl Invoice {
             {
                 return Err(InvoiceError::Conflict);
             }
-            let valid = repo.verify(plan, true).is_ok();
+            if *plan != observed {
+                return Err(InvoiceError::Conflict);
+            }
             let at = self.now()?;
             self.authority()?;
             let event = if valid && at < decision.gate.expires_at {
@@ -446,16 +463,10 @@ impl Invoice {
                         })?;
                         return Ok(());
                     }
-                    // One fenced Git mutation per transaction. A control may
-                    // revoke the lease between jobs, never mid-publication.
+                    let guard = || self.live_lease(&observed, token);
                     for (job, value) in observed.pending.iter().zip(values) {
-                        self.update(|current, _| {
-                            let plan = current.ok_or(InvoiceError::Conflict)?;
-                            let guard = || self.lease(plan, token);
-                            guard()?;
-                            repo.commit(plan, job, value, &guard)?;
-                            Ok(Vec::new())
-                        })?;
+                        guard()?;
+                        repo.commit(&observed, job, value, &guard)?;
                     }
                     Ok(())
                 })();
@@ -511,14 +522,10 @@ impl Invoice {
             })
         })?;
         let observed = Self::required(&renewed.events)?;
+        let guard = || self.live_lease(&observed, token);
         for job in &observed.pending {
-            self.update(|current, _| {
-                let plan = current.ok_or(InvoiceError::Conflict)?;
-                let guard = || self.lease(plan, token);
-                guard()?;
-                repo.prepare(job, &guard)?;
-                Ok(Vec::new())
-            })?;
+            guard()?;
+            repo.prepare(job, &guard)?;
         }
         let mut inputs = Vec::new();
         for job in &observed.pending {
@@ -584,12 +591,12 @@ impl Invoice {
     }
 
     fn stop(&self, repo: &Repository, token: u64, fallback: StopReason) -> Result<Plan> {
+        repo.assert_idle()?;
         let stopped = self.update(|current, _| {
             let plan = current.ok_or(InvoiceError::Conflict)?;
             let Some(lease) = plan.lease.filter(|lease| lease.token == token) else {
                 return Ok(Vec::new());
             };
-            repo.assert_idle()?;
             let at = self.now()?;
             let reason = if plan.status == Status::Cancelling {
                 StopReason::Cancel
@@ -620,26 +627,30 @@ impl Invoice {
     }
 
     fn settle(&self, repo: &Repository, approval_sequence: Option<usize>) -> Result<Plan> {
-        let result = self.update(|current, events| {
-            let plan = current.ok_or(InvoiceError::Conflict)?;
-            Self::local(plan)?;
-            if plan.status != Status::Approved {
+        let events = journal::load(&self.database)?;
+        let plan = Self::required(&events)?;
+        Self::local(&plan)?;
+        if plan.status != Status::Approved {
+            return Ok(plan);
+        }
+        let decision = plan
+            .decision
+            .as_ref()
+            .filter(|d| d.choice == Choice::Approve)
+            .ok_or(InvoiceError::Conflict)?;
+        let owner = Some(events.len()) == approval_sequence;
+        let guard = || {
+            if self.now()? < decision.gate.expires_at {
+                self.authority()
+            } else {
+                Err(InvoiceError::Expired)
+            }
+        };
+        let publication = repo.integrate(&plan, owner, &guard);
+        let result = self.update(|current, _| {
+            if current != Some(&plan) {
                 return Ok(Vec::new());
             }
-            let decision = plan
-                .decision
-                .as_ref()
-                .filter(|d| d.choice == Choice::Approve)
-                .ok_or(InvoiceError::Conflict)?;
-            let owner = Some(events.len()) == approval_sequence;
-            let guard = || {
-                if self.now()? < decision.gate.expires_at {
-                    self.authority()
-                } else {
-                    Err(InvoiceError::Expired)
-                }
-            };
-            let publication = repo.integrate(plan, owner, &guard);
             let at = self.now()?;
             Ok(match publication {
                 Ok(Publication::Integrated(sha)) => vec![PlanEvent::Integrated { at, sha }],
@@ -682,6 +693,14 @@ impl Invoice {
         } else {
             Ok(())
         }
+    }
+
+    fn live_lease(&self, observed: &Plan, token: u64) -> Result<()> {
+        let live = self.snapshot()?.ok_or(InvoiceError::LeaseLost)?;
+        if live.seed != observed.seed || live.pending != observed.pending {
+            return Err(InvoiceError::LeaseLost);
+        }
+        self.lease(&live, token)
     }
 
     fn lease(&self, plan: &Plan, token: u64) -> Result<()> {
