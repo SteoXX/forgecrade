@@ -74,6 +74,11 @@ setInterval(() => {
         if (refresh && document.activeElement === refresh) report('outside')
         if (seen.has('expired') && document.activeElement !== notice && document.activeElement !== document.body) report('advanced')
     }
+    const proposal = button('Conferma digest e avvia')
+    if (proposal && !proposal.disabled && document.body.innerText.includes('Proposta T3.') && !seen.has('proposed')) {
+        proposal.focus()
+        if (document.activeElement === proposal) report('proposed')
+    }
     const diff = button('Diff del candidato')
     if (diff && !seen.has('diff')) {
         seen.add('diff')

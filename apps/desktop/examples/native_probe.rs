@@ -82,6 +82,7 @@ fn Probe() -> Element {
                     | "quota"
                     | "limited"
                     | "cancel"
+                    | "proposed"
                     | "reserved"
                     | "cancelling"
                     | "revoked"

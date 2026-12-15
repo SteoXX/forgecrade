@@ -438,6 +438,14 @@ async fn prepare_text(
     root: &Path,
     require_checks: bool,
 ) -> TestResult<forgecrade_application::ProjectView> {
+    prepare_text_request(root, require_checks, false).await
+}
+
+async fn prepare_text_request(
+    root: &Path,
+    require_checks: bool,
+    trim: bool,
+) -> TestResult<forgecrade_application::ProjectView> {
     use forgecrade_application::{Command as Action, IntakeRequest, Priority, Profile};
     let repo = root.join("Testo");
     fs::create_dir(&repo)?;
@@ -465,12 +473,16 @@ async fn prepare_text(
         assert!(configured.checks_available);
     }
     let head = &configured.branches[0];
-    let request = IntakeRequest {
+    let mut request = IntakeRequest {
         branch: head.branch.clone(), sha: head.sha, profile: Profile::Test,
         request: "Per le etichette della biblioteca togli gli spazi esterni e converti il testo in minuscolo.".into(),
         criteria: r#""  LuNa  BLU " → "luna  blu""#.into(), question: String::new(),
         priority: Priority::Normal, seconds: 15,
     };
+    if trim {
+        request.request = "Per le etichette della biblioteca togli gli spazi esterni.".into();
+        request.criteria = r#""  LuNa  BLU " → "LuNa  BLU""#.into();
+    }
     Ok(client
         .execute_for(
             &configured.selected.ok_or("configuration")?,
@@ -1168,6 +1180,73 @@ fn native_invoice_inbox_keyboard() -> TestResult<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
+fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
+    use forgecrade_application::{Command as Action, WorkMode, WorkflowStatus, work_ref};
+    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    let project = runtime.block_on(prepare_text_request(root, true, true))?;
+    let run = project.runs[0].id;
+    let client = runtime.block_on(Client::open_at(state.clone()))?;
+    runtime.block_on(client.execute(Action::Select(project.id)))?;
+    let proposed = runtime
+        .block_on(client.execute_for(&project, Action::SuggestOffline(run, bundle)))?
+        .selected
+        .ok_or("selection")?;
+    let planning = proposed.runs[0].planning.as_ref().ok_or("proposal")?;
+    assert_eq!(planning.mode, WorkMode::T3);
+    assert!(planning.turn.as_ref().is_some_and(|t| t.valid()));
+    assert!(proposed.runs[0].workflow.is_none());
+    drop(client);
+    let display = IsolatedDisplay::start(root)?;
+    let mut desktop = Desktop::launch(&display, root, Some("planning"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 99, 180)?;
+    observed(&mut desktop, root, "proposed")?;
+    assert_eq!(latest_text(&mut desktop)?, "suggested");
+    display.focus_and_key(window, "Return")?;
+    observed(&mut desktop, root, "review")?;
+    assert_eq!(latest_text(&mut desktop)?, "gate");
+    display.focus_and_key(window, "Return")?;
+    let dialog = wait_for("delivery", || {
+        display.visible_window(desktop.child.id(), "^Integra nella ref locale$")
+    })?;
+    display.focus_and_key(dialog, "alt+y")?;
+    wait_for("delivery receipt", || {
+        Ok((latest_text(&mut desktop)? == "delivered").then_some(()))
+    })?;
+    desktop.stop()?;
+    let client = runtime.block_on(Client::open_at(state.clone()))?;
+    let done = runtime
+        .block_on(client.execute(Action::Select(project.id)))?
+        .selected
+        .ok_or("reopened")?;
+    assert_eq!(done.runs[0].planning, proposed.runs[0].planning);
+    let flow = done.runs[0].workflow.as_ref().ok_or("workflow")?;
+    assert_eq!(flow.status(), WorkflowStatus::Delivered);
+    assert_eq!(flow.mode, WorkMode::Local);
+    assert!(root.join("Testo/.git").join(work_ref(run)).is_file());
+    let db = Connection::open_with_flags(
+        state.join("forgecrade.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    for action in ["suggest", "suggested"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM project_events WHERE json_extract(body,'$.action')=?1",
+                [action],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
     }
     Ok(())
 }
