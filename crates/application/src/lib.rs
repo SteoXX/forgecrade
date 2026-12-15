@@ -370,11 +370,26 @@ impl Client {
         if self.cancellation.is_cancelled() {
             return Err(AppError::Unavailable);
         }
-        let scope = CommandScope {
-            key: OperationId::new(),
-            project,
-            version,
-        };
+        self.execute_intent(
+            CommandScope {
+                key: OperationId::new(),
+                project,
+                version,
+            },
+            command,
+        )
+        .await
+    }
+
+    /// Submit or retry one intent. Retain the original key, version and payload across retries.
+    pub async fn execute_intent(
+        &self,
+        scope: CommandScope,
+        command: Command,
+    ) -> Result<Snapshot, AppError> {
+        if self.cancellation.is_cancelled() {
+            return Err(AppError::Unavailable);
+        }
         let _slot = if matches!(command, Command::Authorize(_)) {
             Some(self.checks.try_acquire().map_err(|_| AppError::Busy)?)
         } else {

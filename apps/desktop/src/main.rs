@@ -94,7 +94,7 @@ pub(crate) struct ProjectScope {
 
 pub(crate) struct Request {
     command: Command,
-    scope: Option<ProjectScope>,
+    scope: Option<forgecrade_application::CommandScope>,
 }
 
 impl Request {
@@ -108,7 +108,11 @@ impl Request {
     pub(crate) fn project(scope: ProjectScope, command: Command) -> Self {
         Self {
             command,
-            scope: Some(scope),
+            scope: Some(forgecrade_application::CommandScope {
+                project: scope.id,
+                version: scope.version,
+                key: forgecrade_application::OperationId::new(),
+            }),
         }
     }
 }
@@ -182,10 +186,7 @@ fn App() -> Element {
                 spawn(async move {
                     let current = client.peek().clone();
                     if let (Some(client), Some(scope)) = (current, request.scope) {
-                        match client
-                            .execute_scoped(scope.id, scope.version, request.command)
-                            .await
-                        {
+                        match client.execute_intent(scope, request.command).await {
                             Ok(next) => reconcile_snapshot(snapshot, next),
                             Err(_) => notice.set(Some(
                                 "Impossibile confermare lo stop. Verifica lo stato del tentativo.",
@@ -463,9 +464,7 @@ async fn execute(
         }
     };
     let result = if let Some(scope) = request.scope {
-        client
-            .execute_scoped(scope.id, scope.version, request.command)
-            .await
+        client.execute_intent(scope, request.command).await
     } else {
         client.execute(request.command).await
     };

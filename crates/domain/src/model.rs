@@ -866,7 +866,8 @@ impl ProjectAction {
         }
     }
 
-    pub(crate) fn scope(&self) -> Option<CommandScope> {
+    /// Original operator intent, absent for autonomous observations.
+    pub fn scope(&self) -> Option<CommandScope> {
         match self {
             Self::Configure { scope, .. }
             | Self::Reset { scope }

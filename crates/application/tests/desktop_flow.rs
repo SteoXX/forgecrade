@@ -1178,3 +1178,48 @@ async fn cancelling_after_planner_contention_keeps_the_cancelled_request_readabl
         );
     }
 }
+
+#[tokio::test]
+async fn lost_intake_response_replays_original_scope_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let client = Client::open_at(root.clone()).await.unwrap();
+    let initial = client
+        .execute(Command::Register(repository(&dir, "Testo")))
+        .await
+        .unwrap();
+    let intent = scope(initial.selected.as_ref().unwrap());
+    let request = intake(&initial, "criterio");
+    drop(
+        client
+            .execute_intent(intent, Command::Start(request.clone()))
+            .await
+            .unwrap(),
+    );
+    drop(client);
+    let reopened = Client::open_at(root).await.unwrap();
+    reopened
+        .execute(Command::Select(intent.project))
+        .await
+        .unwrap();
+    let view = reopened
+        .execute_intent(intent, Command::Start(request.clone()))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(view.version, intent.version + 1);
+    assert_eq!(view.runs.len(), 1);
+    let mut changed = request;
+    changed.question = "Altra domanda".into();
+    assert!(matches!(
+        reopened
+            .execute_intent(intent, Command::Start(changed))
+            .await,
+        Err(AppError::Stale)
+    ));
+    assert_eq!(
+        reopened.execute(Command::Refresh).await.unwrap().selected,
+        Some(view)
+    );
+}

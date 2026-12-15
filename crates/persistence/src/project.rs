@@ -10,6 +10,28 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use crate::{Append, Store, StoreError, positive_version};
 
 impl Store {
+    /// Resolve a recorded request only within the authorized project history.
+    pub fn project_request(
+        &self,
+        project: ProjectId,
+        key: OperationId,
+    ) -> Result<Option<ProjectAction>, StoreError> {
+        let body: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT body FROM project_events WHERE key=?1",
+                [key.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(body) = body else { return Ok(None) };
+        let stored: ProjectAction = serde_json::from_str(&body)?;
+        if stored.project() != project || stored.key() != Some(key) {
+            return Err(StoreError::Conflict("different project request for key"));
+        }
+        Ok(Some(stored))
+    }
+
     /// Lists registrations in name and ID order across local roots.
     ///
     /// The returned root and identity are digests. Native directory bindings

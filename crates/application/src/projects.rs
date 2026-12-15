@@ -26,6 +26,59 @@ fn find_run(project: &ProjectView, id: RunId) -> Result<&IntakeRun, AppError> {
         .ok_or(AppError::Stale)
 }
 
+fn repeats(command: &Command, action: &ProjectAction) -> bool {
+    use ProjectAction as A;
+    match (command, action) {
+        (Command::Configure(value), A::Configure { profile, .. }) => value == profile,
+        (Command::Reset, A::Reset { .. }) => true,
+        (Command::Start(value), A::Start { request, .. }) => value == request,
+        (Command::Clarify(id, value), A::Clarify { run, answer, .. }) => {
+            id == run && value == answer
+        }
+        (Command::Authorize(id), A::Authorize { run, .. })
+        | (
+            Command::Suggest(id),
+            A::Suggest {
+                run,
+                mode: WorkMode::Local,
+                ..
+            },
+        )
+        | (
+            Command::Launch(id),
+            A::Launch {
+                run,
+                mode: WorkMode::Local,
+                confirmation: None,
+                ..
+            },
+        )
+        | (Command::Pause(id), A::Pause { run, .. }) => id == run,
+        (Command::Compose(id, value), A::Compose { run, selection, .. }) => {
+            id == run && value == selection
+        }
+        (Command::CancelPlanner(id, value), A::CancelPlanner { run, attempt, .. }) => {
+            id == run && value == attempt
+        }
+        (
+            Command::ConfirmLaunch(id, value),
+            A::Launch {
+                run,
+                mode: WorkMode::Local,
+                confirmation: Some(confirm),
+                ..
+            },
+        ) => id == run && value == confirm,
+        (
+            Command::Decide(id, target, value),
+            A::Decide {
+                run, gate, choice, ..
+            },
+        ) => id == run && target == gate && value == choice,
+        _ => false,
+    }
+}
+
 impl Session {
     fn repo(&self, entry: &ProjectRegistration) -> Result<Repository, AppError> {
         let path = self
@@ -179,6 +232,13 @@ impl Session {
         let root = entry.root.ok_or(AppError::Git)?;
         let repo = self.repo(&entry)?;
         let project = self.store.read_project(root, scope.project)?;
+        if let Some(recorded) = self.store.project_request(scope.project, scope.key)? {
+            return if recorded.scope() == Some(scope) && repeats(&command, &recorded) {
+                Ok(Prepared::Recorded)
+            } else {
+                Err(AppError::Stale)
+            };
+        }
         if project.version != scope.version && !matches!(command, Command::Pause(_)) {
             return Err(AppError::Stale);
         }
