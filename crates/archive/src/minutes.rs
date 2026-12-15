@@ -542,6 +542,17 @@ pub(crate) fn read_native(root: &Path) -> Result<Option<NativeMinutes>> {
         return Ok(None);
     }
     let path = crate::canonical(&path)?;
+    // A private role can be durable before its workflow checkpoint. An
+    // operational directory is never a substitute for inert archive records.
+    for entry in std::fs::read_dir(&path)? {
+        if entry?
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"pending-")
+        {
+            return Err(ArchiveError::Invalid("unconsolidated Minutes role"));
+        }
+    }
     let Some(journal) =
         available_json::<NativeJournal>(&path.join("rust-journal-v1.json"), 65_536)?
     else {

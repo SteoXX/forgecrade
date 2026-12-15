@@ -523,6 +523,24 @@ pub(crate) fn derive(
                 for parent in &attempt.parents {
                     history.tip(parent);
                 }
+                if let Some(root) = evidence.source
+                    && work.mode == forgecrade_domain::WorkMode::Offline
+                    && attempt
+                        .outcome
+                        .as_ref()
+                        .and_then(|o| o.turn.as_ref())
+                        .is_none()
+                {
+                    let receipts = root.join(&history.area).join("t3-receipts");
+                    for role in ["module", "examples", "audit"] {
+                        let key = format!("{}-{role}", attempt.id);
+                        for extension in ["receipt", "attestation", "intent"] {
+                            if crate::present(&receipts.join(format!("{key}.{extension}")))? {
+                                return Err(ArchiveError::Invalid("unconsolidated Text role"));
+                            }
+                        }
+                    }
+                }
                 let reference = format!("refs/forgecrade/attempts/{}", attempt.id);
                 let Some(outcome) = &attempt.outcome else {
                     if let Some(commit) = evidence.unfinished(&history, run.id, attempt.id)? {

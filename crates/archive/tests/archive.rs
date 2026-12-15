@@ -177,6 +177,22 @@ fn keeps_native_minutes_ledger_with_its_git_history() -> TestResult {
         serde_json::to_vec(&info)?,
     )?;
     let mut store = Store::open(&root.join("forgecrade.sqlite"))?;
+    for (field, role) in [("implementer", "minutes"), ("reviewer", "inspect")] {
+        let id = info["events"][0][field].as_str().unwrap();
+        let pending = minutes.join(format!("pending-{id}"));
+        let receipts = pending.join("role-private/t3-receipts");
+        fs::create_dir_all(&receipts)?;
+        for ext in ["receipt", "attestation"] {
+            let path = receipts.join(format!("{id}-{role}.{ext}"));
+            fs::write(&path, b"synthetic durable evidence")?;
+            assert!(matches!(
+                capture(&root, &mut store),
+                Err(ArchiveError::Invalid("unconsolidated Minutes role"))
+            ));
+            assert_eq!(fs::read(&path)?, b"synthetic durable evidence");
+        }
+        fs::remove_dir_all(pending)?;
+    }
     let snapshot = capture(&root, &mut store)?;
     assert_eq!(snapshot.repositories, 1);
     let restored = restore(&root, snapshot.digest, None)?;

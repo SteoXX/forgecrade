@@ -2140,6 +2140,22 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
     let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
     let client = Client::open_at(root.clone()).await?;
     let project = client.minutes_register().await?.project.ok_or("project")?;
+    let blocked = root.join("minutes/author-changes-v1.json");
+    fs::create_dir(&blocked)?;
+    assert!(
+        client
+            .minutes_offline(project, bundle.clone().into())
+            .await
+            .is_err()
+    );
+    fs::remove_dir(blocked)?;
+    assert!(client.minutes_view().await?.offline_recovery);
+    assert!(matches!(
+        client.archive_capture().await,
+        Err(AppError::InvalidArchiveEvidence)
+    ));
+    drop(client);
+    let client = Client::open_at(root.clone()).await?;
     let view = client.minutes_offline(project, bundle.into()).await?;
     let gate = view.gate.ok_or("review")?;
     let ledger = root.join("minutes/rust-journal-v1.json");
