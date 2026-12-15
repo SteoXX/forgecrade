@@ -392,6 +392,29 @@ impl Invoice {
         Ok(())
     }
 
+    fn heartbeat(&self, run: Uuid, token: u64) -> Result<()> {
+        self.check_dispatch(run, token)?;
+        self.update(|current, _| {
+            let plan = current.ok_or(InvoiceError::LeaseLost)?;
+            self.lease(plan, token)?;
+            let lease = plan.lease.ok_or(InvoiceError::LeaseLost)?;
+            let at = self.now()?;
+            if plan.paused
+                || plan.seed.run != run
+                || lease.pid != std::process::id()
+                || plan.lease_expired(at)
+            {
+                return Err(InvoiceError::LeaseLost);
+            }
+            Ok(if lease.expires_at.saturating_sub(at) <= LEASE_MS / 2 {
+                vec![PlanEvent::Heartbeat { at, token }]
+            } else {
+                Vec::new()
+            })
+        })?;
+        Ok(())
+    }
+
     fn acquire_dispatch(&self, run: Uuid, token: u64) -> Result<std::fs::File> {
         #[cfg(test)]
         if let Some(wait) = &self.before_grant {
@@ -663,7 +686,9 @@ impl OfflineInvoice {
                     };
                     let attestation = request
                         .map(|r| {
-                            crate::verify_role(&journal::load(&self.invoice.database)?, &r)?;
+                            let events = journal::load(&self.invoice.database)?;
+                            crate::verify_role(&events, &r)?;
+                            let r = crate::completion_authority(&events, &r, t.completed_at())?;
                             r.attest(&receipt, &[]).map_err(|_| InvoiceError::Conflict)
                         })
                         .transpose()?;
@@ -1133,9 +1158,21 @@ impl OfflineInvoice {
                 return Err(InvoiceError::Conflict);
             }
         }
-        let cancel = &invoice.cancel;
-        let receipt: TurnReceipt = rt
-            .block_on(async {
+        let child = invoice.cancel.child_token();
+        let cancel = &child;
+        let receipt: TurnReceipt = std::thread::scope(|scope| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let monitor = std::thread::Builder::new().spawn_scoped(scope, move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_secs(1))
+                {
+                    if invoice.heartbeat(self.run, token).is_err() {
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            })?;
+            let result = rt.block_on(async {
                 if observe {
                     return match peer.inspect_snapshot(&intent, cancel).await? {
                         Observation::Completed(receipt) => Ok(receipt),
@@ -1167,8 +1204,11 @@ impl OfflineInvoice {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     result = peer.observe(&intent, cancel).await?;
                 }
-            })
-            .map_err(|_| InvoiceError::ExternalRuntime)?;
+            });
+            drop(done);
+            monitor.join().map_err(|_| InvoiceError::Shutdown)?;
+            result.map_err(|_| InvoiceError::ExternalRuntime)
+        })?;
         let t = receipt.turn();
         if t.input_sha() != input.to_string()
             || t.started_at() < plan.seed.at
@@ -1177,6 +1217,11 @@ impl OfflineInvoice {
             return Err(InvoiceError::Conflict);
         }
         if let Some(request) = request {
+            let request = crate::completion_authority(
+                &journal::load(&invoice.database)?,
+                &request,
+                t.completed_at(),
+            )?;
             let attestation = Some(
                 request
                     .attest(&receipt, &[])
@@ -1281,6 +1326,65 @@ mod tests {
             open().recover_authorization().unwrap();
             assert_eq!(open().snapshot().unwrap(), Some(stopped));
         }
+    }
+
+    #[test]
+    fn renewal_requires_active_token_and_never_extends_global_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let now = Arc::new(AtomicU64::new(10_000));
+        let clock = now.clone();
+        let invoice =
+            Invoice::with_clock(&root.path().join("plan.sqlite"), root.path(), move || {
+                Ok(clock.load(Ordering::SeqCst))
+            })
+            .unwrap();
+        let seed = invoice
+            .prepare_seed(Limits {
+                duration_ms: 10_000,
+                ..Limits::default()
+            })
+            .unwrap();
+        invoice
+            .bind_initial(&seed, root.path().join("bundle"))
+            .unwrap();
+        invoice.install_seed(&seed, false).unwrap();
+        let events = invoice
+            .update(|plan, events| {
+                Ok(vec![PlanEvent::Reserved {
+                    at: invoice.now()?,
+                    jobs: plan.unwrap().next_wave()?,
+                    lease: Some(Lease {
+                        pid: std::process::id(),
+                        token: next(events),
+                    }),
+                }])
+            })
+            .unwrap()
+            .events;
+        let reserved = Invoice::required(&events).unwrap();
+        let token = reserved.lease.unwrap().token;
+        let request = reserved.role_request("net-1", seed.base_sha).unwrap();
+        now.store(15_000, Ordering::SeqCst);
+        assert!(invoice.heartbeat(seed.run, token + 1).is_err());
+        assert!(invoice.heartbeat(Uuid::new_v4(), token).is_err());
+        invoice.heartbeat(seed.run, token).unwrap();
+        let renewed = journal::load(&invoice.database).unwrap();
+        let completed = crate::completion_authority(&renewed, &request, 19_000).unwrap();
+        assert_eq!(completed.lease().expires_at(), 20_000);
+        assert!(crate::verify_role(&events, &completed).is_err());
+        crate::verify_role(&renewed, &completed).unwrap();
+        assert!(crate::completion_authority(&renewed, &request, 20_000).is_err());
+        now.store(19_100, Ordering::SeqCst);
+        invoice
+            .control_offline(Control::new(seed.run, crate::ControlAction::Pause))
+            .unwrap();
+        assert!(invoice.heartbeat(seed.run, token).is_err());
+        invoice
+            .control_offline(Control::new(seed.run, crate::ControlAction::Resume))
+            .unwrap();
+        now.store(20_000, Ordering::SeqCst);
+        assert!(invoice.heartbeat(seed.run, token).is_err());
     }
 
     #[test]

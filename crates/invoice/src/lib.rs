@@ -69,8 +69,47 @@ pub fn verify_role(
     let end = usize::try_from(request.lease().token()).map_err(|_| InvoiceError::Conflict)?;
     let reserved = replay(events.get(..end).ok_or(InvoiceError::Conflict)?)?;
     let input = Oid::parse(request.intent().sha()).map_err(|_| InvoiceError::Conflict)?;
-    if reserved.role_request(request.intent().role(), input)? != *request {
+    let original = reserved.role_request(request.intent().role(), input)?;
+    if original == *request {
+        return Ok(());
+    }
+    let renewed = completion_authority(
+        events,
+        &original,
+        request.lease().expires_at().saturating_sub(1),
+    )?;
+    if renewed != *request {
         return Err(InvoiceError::Conflict);
     }
     Ok(())
+}
+
+// Reconstruct the earliest contiguous renewal covering the receipt. Replay
+// checks token sequence, expiry and global budget, including across restart.
+fn completion_authority(
+    events: &[PlanEvent],
+    original: &forgecrade_t3::RoleRequest,
+    completed: u64,
+) -> Result<forgecrade_t3::RoleRequest, InvoiceError> {
+    if completed < original.lease().expires_at() {
+        return Ok(original.clone());
+    }
+    let token = original.lease().token();
+    let input = Oid::parse(original.intent().sha()).map_err(|_| InvoiceError::Conflict)?;
+    let start = usize::try_from(token).map_err(|_| InvoiceError::Conflict)?;
+    for (i, event) in events.iter().enumerate().skip(start) {
+        if let PlanEvent::Heartbeat { token: t, at } = event
+            && *t == token
+        {
+            let active = replay(&events[..=i])?;
+            if active.paused || *at > completed {
+                return Err(InvoiceError::LeaseLost);
+            }
+            let renewed = active.role_request(original.intent().role(), input)?;
+            if completed < renewed.lease().expires_at() {
+                return Ok(renewed);
+            }
+        }
+    }
+    Err(InvoiceError::LeaseLost)
 }
