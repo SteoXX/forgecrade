@@ -680,3 +680,40 @@ mod crash {
         Ok(())
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires Linux sandbox and trusted system Node"]
+async fn alternate_node_runs_both_cases_and_rejects_mismatched_pin() -> TestResult {
+    use std::process::Command;
+    if std::env::var_os("FORGECRADE_CODA_INVALID_PIN_TEST").is_some() {
+        assert_eq!(forgecrade_runtime::coda_node_identity().await, None);
+        return Ok(());
+    }
+    let dir = tempdir()?;
+    let node = dir.path().join("node");
+    fs::copy("/usr/bin/node", &node)?;
+    let identity = forgecrade_runtime::coda_node_identity()
+        .await
+        .ok_or("missing system node")?;
+    let pin = identity.rsplit('/').nth(1).ok_or("missing hash")?;
+    for (valid, pin) in [(true, pin), (false, "incorrect")] {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .env("FORGECRADE_CODA_NODE", &node)
+            .env("FORGECRADE_CODA_NODE_SHA256", pin)
+            .arg("--exact");
+        if valid {
+            command.arg("legacy_q1_q2_candidates_and_redacted_receipts_match");
+        } else {
+            command.env("FORGECRADE_CODA_INVALID_PIN_TEST", "1").args([
+                "--ignored",
+                "alternate_node_runs_both_cases_and_rejects_mismatched_pin",
+            ]);
+        }
+        let output = command.output()?;
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    Ok(())
+}

@@ -125,3 +125,12 @@ async fn run_impl(
         Err(CodaError::Unavailable)
     }
 }
+
+/// Verify the Coda executable inside the same read-only namespaces as QA.
+/// The fingerprint includes the selected bytes and version without the host path.
+pub async fn coda_node_identity() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::coda_identity().await;
+    #[cfg(not(target_os = "linux"))]
+    None
+}

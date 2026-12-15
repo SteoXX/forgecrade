@@ -254,14 +254,18 @@ fn probe_output(stdout: &[u8]) -> bool {
 }
 
 pub(crate) async fn probe() -> bool {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let cancel = CancellationToken::new();
     if !tokio::fs::metadata(NODE)
         .await
         .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
     {
         return false;
     }
+    probe_namespaces().await
+}
+
+async fn probe_namespaces() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let cancel = CancellationToken::new();
     let Ok(stage) = prepare_stage(deadline, &cancel).await else {
         return false;
     };
@@ -273,6 +277,84 @@ pub(crate) async fn probe() -> bool {
     execute(native, deadline, &cancel)
         .await
         .is_ok_and(|output| output.exit == 0 && probe_output(&output.stdout))
+}
+
+// Only operator-selected, digest-pinned bytes are copied into the private
+// read-only stage. No directory from the tool installation is mounted.
+async fn coda_node(path: &Path) -> Result<(&'static str, String), NodeError> {
+    use sha2::{Digest as _, Sha256};
+    let selected = std::env::var_os("FORGECRADE_CODA_NODE");
+    let pin = std::env::var_os("FORGECRADE_CODA_NODE_SHA256");
+    if selected.is_some() != pin.is_some() {
+        return Err(NodeError::Unavailable);
+    }
+    let source = selected
+        .as_deref()
+        .map_or_else(|| Path::new(NODE), Path::new);
+    if !source.is_absolute()
+        || tokio::fs::canonicalize(source)
+            .await
+            .map_err(|_| NodeError::Unavailable)?
+            != source
+    {
+        return Err(NodeError::Unavailable);
+    }
+    let meta = tokio::fs::symlink_metadata(source)
+        .await
+        .map_err(|_| NodeError::Unavailable)?;
+    if !meta.is_file()
+        || meta.permissions().mode() & 0o111 == 0
+        || meta.permissions().mode() & 0o022 != 0
+        || meta.len() > 192 * 1024 * 1024
+    {
+        return Err(NodeError::Unavailable);
+    }
+    let bytes = tokio::fs::read(source)
+        .await
+        .map_err(|_| NodeError::Unavailable)?;
+    let (bytes, hash) = tokio::task::spawn_blocking(move || {
+        let hash = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        (bytes, hash)
+    })
+    .await
+    .map_err(|_| NodeError::Unavailable)?;
+    if let Some(pin) = pin {
+        if pin.to_str() != Some(&hash) || !bytes.starts_with(b"\x7fELF") {
+            return Err(NodeError::Unavailable);
+        }
+        write_input(path, ".coda-node", &bytes)
+            .await
+            .map_err(|_| NodeError::Unavailable)?;
+        tokio::fs::set_permissions(
+            path.join(".coda-node"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .await
+        .map_err(|_| NodeError::Unavailable)?;
+        Ok(("/check/.coda-node", hash))
+    } else {
+        Ok((NODE, hash))
+    }
+}
+
+pub(crate) async fn coda_identity() -> Option<String> {
+    if !probe_namespaces().await {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let cancel = CancellationToken::new();
+    let stage = prepare_stage(deadline, &cancel).await.ok()?;
+    let path = tokio::fs::canonicalize(stage.path()).await.ok()?;
+    let (node, hash) = coda_node(&path).await.ok()?;
+    let mut command = sandbox(&path, false, true);
+    command.args([node, "--version"]);
+    let result = execute(command, deadline, &cancel).await.ok()?;
+    let version = std::str::from_utf8(&result.stdout).ok()?.trim();
+    (result.exit == 0 && version.starts_with('v') && version.len() < 64)
+        .then(|| format!("{node}/{hash}/{version}"))
 }
 
 pub(crate) async fn run_coda(
@@ -308,8 +390,12 @@ pub(crate) async fn run_coda(
             result.map_err(|_| CodaError::Interrupted)?.map_err(|_| CodaError::Unavailable)?
         }
     };
+    let (node, _) = tokio::select! {
+        ()=cancel.cancelled()=>return Err(CodaError::Interrupted),
+        result=tokio::time::timeout_at(deadline,coda_node(&path))=>result.map_err(|_|CodaError::Interrupted)??,
+    };
     let mut version = sandbox(&path, false, true);
-    version.args([NODE, "--version"]);
+    version.args([node, "--version"]);
     let version = execute(version, deadline, cancel).await?;
     if version.exit != 0 || !version.stdout.starts_with(b"v") {
         return Err(CodaError::Unavailable);
@@ -321,7 +407,7 @@ pub(crate) async fn run_coda(
     let input = match invocation {
         CodaInvocation::Unit => {
             child.args([
-                NODE,
+                node,
                 "--test",
                 "--test-reporter=tap",
                 "test/select.test.mjs",
@@ -330,7 +416,7 @@ pub(crate) async fn run_coda(
             &[]
         }
         CodaInvocation::CliTests => {
-            child.args([NODE, "--test", "--test-reporter=tap", "test/cli.test.mjs"]);
+            child.args([node, "--test", "--test-reporter=tap", "test/cli.test.mjs"]);
             &[]
         }
         CodaInvocation::Cli { args, .. } if lease.is_some() => {
@@ -340,15 +426,16 @@ pub(crate) async fn run_coda(
             child.args([
                 "/usr/bin/sh",
                 "-c",
-                "exec /usr/bin/node \"$@\" </check/.forgecrade-coda-input",
+                "exec \"$@\" </check/.forgecrade-coda-input",
                 "forgecrade-coda",
+                node,
                 "cli.mjs",
             ]);
             child.args(args.iter().copied());
             &[]
         }
         CodaInvocation::Cli { args, stdin } => {
-            child.args([NODE, "cli.mjs"]).args(args.iter().copied());
+            child.args([node, "cli.mjs"]).args(args.iter().copied());
             stdin
         }
     };

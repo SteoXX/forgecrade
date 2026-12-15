@@ -233,6 +233,11 @@ mod linux {
             .arg("--qa-worker")
             .arg(path)
             .env_clear()
+            .envs(
+                ["FORGECRADE_CODA_NODE", "FORGECRADE_CODA_NODE_SHA256"]
+                    .into_iter()
+                    .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+            )
             .process_group(0)
             .stdin(lease.try_clone().map_err(|_| CodaError::Unavailable)?)
             .stdout(Stdio::piped())

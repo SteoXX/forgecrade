@@ -155,7 +155,7 @@ pub(crate) async fn executable() -> Result<(), Refusal> {
         || !tokio::task::spawn_blocking(crate::worker::available)
             .await
             .unwrap_or(false)
-        || !forgecrade_runtime::probe_check_support().await
+        || forgecrade_runtime::coda_node_identity().await.is_none()
     {
         return Err(Refusal::ExecutionUnavailable);
     }
@@ -163,7 +163,7 @@ pub(crate) async fn executable() -> Result<(), Refusal> {
 }
 
 async fn environment_digest() -> Result<Digest, Refusal> {
-    let node = program_version("/usr/bin/node").await;
+    let node = forgecrade_runtime::coda_node_identity().await;
     let git = program_version("/usr/bin/git").await;
     let bwrap = program_version("/usr/bin/bwrap").await;
     let prlimit = program_version("/usr/bin/prlimit").await;
