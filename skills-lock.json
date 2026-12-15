@@ -1,0 +1,138 @@
+{
+  "skills": {
+    "async-rust": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "aeb9b0680510f5257d15edad783fb47678a6058cb3979bca55cc53d58259eb99",
+      "skillPath": "skills/rust/async-rust/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "idiomatic-rust": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "925bfaf3dc94ffca725da3d6b3a2caff5445d73cee58a24903d8014c739e1ad1",
+      "skillPath": "skills/rust/idiomatic-rust/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "ownership-not-clone": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "046a60b264f1f334cec40c99965800993a1e39aae5bb687ea4127142d78a02ec",
+      "skillPath": "skills/rust/ownership-not-clone/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "port-from-python": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "3f4c5bc5c0569b19e2ee97b9e8b1cd534bc23a752a781f20965fc50957e00246",
+      "skillPath": "skills/porting/port-from-python/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "port-from-typescript": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "f3d9a0dfb42c5f35655992a3f55833cdb7e3fe472f66b7e56b6cb16c5ac66f2a",
+      "skillPath": "skills/porting/port-from-typescript/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "port-to-rust": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "e73219a912b07a42b506c4cc82755f856aaabfae88b3df196fce195d673339d6",
+      "skillPath": "skills/porting/port-to-rust/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-api-design": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "aa2382ef2daa6b2a3928ee49943ae25dcdb37454b06a2d9126f1d14a684772d1",
+      "skillPath": "skills/rust/rust-api-design/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-code-review": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "68c1a7e20f8f65b536d163163654703a2e4753b2fe0d2f6005ccf344ad2b7a77",
+      "skillPath": "skills/workflow/rust-code-review/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-concurrency": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "d8f5dc30438ea6873a64c09943a9c09fece2bdd14d0790242d4fc909d95508f1",
+      "skillPath": "skills/rust/rust-concurrency/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-docs": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "af2bf83d44e4803ef09b1229ff7c82a6ac8932f8d2152adba6b34a87845b386c",
+      "skillPath": "skills/rust/rust-docs/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-errors": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "9786ef5224ffba5c7c843d30ee2b46a34fb9a677f1f01d5ff87eaa0d9f49ebee",
+      "skillPath": "skills/rust/rust-errors/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-observability": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "d16945bef128887611f2e5defa1eb5b8f7dd92dced23f7bdd1fd5d160e92ef81",
+      "skillPath": "skills/rust/rust-observability/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-performance": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "e24405e460858396a650891f076251b881ba08c9e67983fc2be1c42a7d4f54c6",
+      "skillPath": "skills/rust/rust-performance/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-serde": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "9a164bb3120a9534c0a2c369671198df8315e92b62c79bdbdaa9a3d8573d2557",
+      "skillPath": "skills/misc/rust-serde/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-supply-chain": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "abf2eb302ac0f6e1c391d67c149ac901fd8c01791b7cf7fa66bcb650b03baf50",
+      "skillPath": "skills/misc/rust-supply-chain/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "rust-testing": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "d8df559e0897d974edf63ac9868d843df5a282d999a271f62edb8068d8fffb0e",
+      "skillPath": "skills/workflow/rust-testing/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "setup-rust-ci": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "5a962b4790291d9614dc2a30ab47dde502069d0610d024a4fed76c40087c79e0",
+      "skillPath": "skills/misc/setup-rust-ci/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "setup-rust-skills": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "c79a187ffadcf6b06fc839ecf623afaff847d9ce84655271d4518b16a7d0afbf",
+      "skillPath": "skills/workflow/setup-rust-skills/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    },
+    "type-driven-design": {
+      "commit": "3401e9684565e101c8da6c196f66c01160f77c9a",
+      "computedHash": "2a3fed4dd8fd866d8887081b60fe61211cffcc27b7fdf95aaf3fb415fc062200",
+      "skillPath": "skills/rust/type-driven-design/SKILL.md",
+      "source": "rewrite-rs/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
