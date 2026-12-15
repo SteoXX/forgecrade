@@ -248,7 +248,14 @@ impl crate::RoleProof {
                 return Err(ProviderError::Conflict);
             }
             proof.attestation = Some(evidence);
-            if !journal.equal_file(&journal.path(&proof.intent, "answer"), &proof)? {
+            let bytes = serde_json::to_vec(&proof).map_err(|_| ProviderError::Protocol)?;
+            let digest = Request {
+                sha256: forgecrade_domain::Digest::from_bytes(Sha256::digest(bytes).into())
+                    .to_string(),
+            };
+            if !journal.equal_file(&journal.path(&proof.intent, "answer"), &proof)?
+                || !journal.equal_file(&journal.path(&proof.intent, "result-digest"), &digest)?
+            {
                 return Err(ProviderError::Conflict);
             }
         } else {

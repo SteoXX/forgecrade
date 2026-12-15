@@ -422,7 +422,12 @@ fn materialize(
     Ok(Counts {
         projects: inventory.projects.len(),
         repositories: history.repositories.len(),
-        receipts: records.receipts.len() + records.proposals.len(),
+        receipts: records.receipts.len()
+            + records.proposals.len()
+            + records
+                .native_minutes
+                .as_ref()
+                .map_or(0, minutes::NativeMinutes::receipts),
         unresolved: history.unresolved,
     })
 }

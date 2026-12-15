@@ -269,6 +269,90 @@ impl Evidence<'_> {
         Ok(output.to_owned())
     }
 
+    // A turn may be durable before its WorkOutcome. Bind it to the original
+    // slot without synthesizing success, a gate, or a dispatch capability.
+    fn partial_text(
+        &mut self,
+        history: &mut History,
+        flow: &forgecrade_domain::Workflow,
+        slot: &forgecrade_domain::AttemptRecord,
+        held: Option<Sha>,
+    ) -> Result<()> {
+        let expected = match slot.task {
+            WorkTask::Qa => None,
+            WorkTask::Examples => Some("examples"),
+            WorkTask::Review => Some("audit"),
+            _ => Some("module"),
+        };
+        let mut found = false;
+        for role in ["module", "examples", "audit"] {
+            let key = format!("{}-{role}", slot.id);
+            let turn = if let Some(root) = self.source {
+                let base = root.join(&history.area).join("t3-receipts");
+                let path = base.join(format!("{key}.receipt"));
+                if !crate::present(&path)? {
+                    if crate::present(&base.join(format!("{key}.intent")))?
+                        || crate::present(&base.join(format!("{key}.attestation")))?
+                    {
+                        return Err(ArchiveError::Invalid("incomplete Text evidence"));
+                    }
+                    continue;
+                }
+                read_json::<TurnReceipt>(&path, 4096)?.turn().clone()
+            } else if let Some(record) = self
+                .records
+                .receipts
+                .get(self.next_receipt)
+                .filter(|r| r.intent.key() == key)
+            {
+                record.receipt.turn().clone()
+            } else {
+                continue;
+            };
+            if expected != Some(role)
+                || turn.started_at() < slot.started_at
+                || turn.input_sha() != slot.input.as_str()
+            {
+                return Err(ArchiveError::Invalid("partial Text identity"));
+            }
+            self.checked_turn(history, &key, &turn, Some(2), false, |text| {
+                if role == "audit" {
+                    verdict(text, slot.input).is_some()
+                } else {
+                    text == "DONE"
+                }
+            })?;
+            let proof = self.records.receipts[self.next_receipt - 1]
+                .attestation
+                .as_ref()
+                .ok_or(ArchiveError::Invalid("missing partial Text attestation"))?;
+            let request = forgecrade_t3::RoleRequest::text(flow, slot)
+                .map_err(|_| ArchiveError::Invalid("partial Text contract"))?;
+            if proof.request() != &request {
+                return Err(ArchiveError::Invalid("partial Text scope"));
+            }
+            if let Some(commit) = held {
+                let [digest] = proof.changes() else {
+                    return Err(ArchiveError::Invalid("partial Text digest"));
+                };
+                let name = if role == "module" {
+                    "index.mjs"
+                } else {
+                    "index.test.mjs"
+                };
+                history
+                    .git
+                    .outputs
+                    .insert((commit.to_string(), name.to_owned()), digest.to_string());
+            }
+            found = true;
+        }
+        if held.is_some() && !found {
+            return Err(ArchiveError::Invalid("missing Text writer receipt"));
+        }
+        Ok(())
+    }
+
     fn unfinished(
         &mut self,
         history: &History,
@@ -536,27 +620,13 @@ pub(crate) fn derive(
                 for parent in &attempt.parents {
                     history.tip(parent);
                 }
-                if let Some(root) = evidence.source
-                    && work.mode == forgecrade_domain::WorkMode::Offline
-                    && attempt
-                        .outcome
-                        .as_ref()
-                        .and_then(|o| o.turn.as_ref())
-                        .is_none()
-                {
-                    let receipts = root.join(&history.area).join("t3-receipts");
-                    for role in ["module", "examples", "audit"] {
-                        let key = format!("{}-{role}", attempt.id);
-                        for extension in ["receipt", "attestation", "intent"] {
-                            if crate::present(&receipts.join(format!("{key}.{extension}")))? {
-                                return Err(ArchiveError::Invalid("unconsolidated Text role"));
-                            }
-                        }
-                    }
-                }
                 let reference = format!("refs/forgecrade/attempts/{}", attempt.id);
                 let Some(outcome) = &attempt.outcome else {
-                    if let Some(commit) = evidence.unfinished(&history, run.id, attempt.id)? {
+                    let held = evidence.unfinished(&history, run.id, attempt.id)?;
+                    if work.mode == forgecrade_domain::WorkMode::Offline {
+                        evidence.partial_text(&mut history, work, attempt, held)?;
+                    }
+                    if let Some(commit) = held {
                         if matches!(attempt.task, WorkTask::Qa | WorkTask::Review) {
                             return Err(ArchiveError::Invalid(
                                 "read-only attempt has a writer commit",

@@ -1386,6 +1386,13 @@ async fn networkless_proposal_path(offline: bool, combined: bool) {
     );
     fs::write(&proof, original).unwrap();
     assert_eq!(planning_journal(&root).len(), before.len() + 2);
+    let initial_journal = if offline && !combined {
+        let mut original =
+            forgecrade_persistence::Store::open(&root.join("forgecrade.sqlite")).unwrap();
+        Some(original.backup().unwrap().restore_in(dir.path()).unwrap())
+    } else {
+        None
+    };
     let launch = if offline {
         Command::LaunchOffline(
             id,
@@ -1436,6 +1443,36 @@ async fn networkless_proposal_path(offline: bool, combined: bool) {
             .filter(|p| p.extension().is_some_and(|s| s == "attestation"))
             .collect();
         assert_eq!(records.len(), turns.len());
+        if let Some(prefix) = initial_journal {
+            let mut store = forgecrade_persistence::Store::open(prefix.path()).unwrap();
+            let scope = store.projects().unwrap()[0].root.unwrap();
+            let start = store.project_events(scope, view.id).unwrap().len();
+            let mut cuts = 0;
+            for ev in planning_journal(&root).into_iter().skip(start) {
+                if let ProjectAction::Step {
+                    step: forgecrade_domain::WorkStep::Finish { ref outcome },
+                    ..
+                } = ev.data
+                    && outcome.turn.is_some()
+                    && cuts != 1
+                {
+                    let backup = forgecrade_archive::capture(&root, &mut store).unwrap();
+                    let copy = forgecrade_archive::restore(&root, backup.digest, None).unwrap();
+                    assert_eq!(copy.receipts, if cuts == 0 { 3 } else { 4 });
+                    assert_eq!(copy.unresolved, 1);
+                    assert!(matches!(
+                        Client::open_at(root.join("restored").join(copy.folder)).await,
+                        Err(AppError::HistoricalState)
+                    ));
+                }
+                if matches!(&ev.data,ProjectAction::Step{step:forgecrade_domain::WorkStep::Finish{outcome},..} if outcome.turn.is_some())
+                {
+                    cuts += 1;
+                }
+                store.append_project_event(scope, &ev.data, ev.at).unwrap();
+            }
+            assert_eq!(cuts, 3);
+        }
         for (i, path) in records.iter().enumerate() {
             let bytes = fs::read(path).unwrap();
             fs::remove_file(path).unwrap();
@@ -2277,9 +2314,44 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
     );
     fs::remove_dir(blocked)?;
     assert!(client.minutes_view().await?.offline_recovery);
+    let minutes = root.join("minutes");
+    let pending = fs::read_dir(&minutes)?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("pending-"))
+        .ok_or("pending")?
+        .path();
+    let private = fs::read_dir(&pending)?.next().ok_or("role")??.path();
+    let record = fs::read_dir(private.join("t3-receipts"))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "attestation"))
+        .ok_or("attestation")?;
+    let saved = fs::read(&record)?;
+    fs::remove_file(&record)?;
+    let digest = record.with_extension("result-digest");
+    let original = fs::read(&digest)?;
+    fs::remove_file(&digest)?;
     assert!(matches!(
         client.archive_capture().await,
         Err(AppError::InvalidArchiveEvidence)
+    ));
+    fs::write(digest, original)?;
+    let backup = client.archive_capture().await?;
+    assert!(!record.exists());
+    fs::write(&record, saved)?;
+    let copy = client.archive_restore(backup.digest).await?;
+    assert_eq!((copy.receipts, copy.unresolved), (1, 1));
+    let restored = root.join("restored").join(copy.folder);
+    assert!(
+        pending.is_dir()
+            && !restored
+                .join("minutes")
+                .join(pending.file_name().unwrap())
+                .exists()
+    );
+    assert!(matches!(
+        Client::open_at(restored).await,
+        Err(AppError::HistoricalState)
     ));
     drop(client);
     let client = Client::open_at(root.clone()).await?;
@@ -2298,6 +2370,45 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
     let client = Client::open_at(root.clone()).await?;
     assert_eq!(client.minutes_view().await?, view);
     assert_eq!(fs::read(&ledger)?, bytes);
+    // Reconstruct two interrupted synthetic journal prefixes from the same
+    // verified role results. The attempt ref already exists in both cases.
+    let mut cut = document.clone();
+    cut["events"].as_array_mut().unwrap().truncate(1);
+    let evaluated = &document["events"][1];
+    let proof: forgecrade_t3::RoleProof = serde_json::from_value(roles["author"].clone())?;
+    for reviewed in [false, true] {
+        cut["checkpoint"] = serde_json::json!({
+            "run":project.run,"author":roles["author"],
+            "changes":proof.attestation.as_ref().unwrap().changes(),
+            "candidate":reviewed.then_some(gate.candidate),"qa":reviewed.then_some(&evaluated["evidence"]),
+            "qualified":reviewed,"claimed":reviewed,"review":reviewed.then_some(&roles["review"]),
+            "at":evaluated["at"]
+        });
+        fs::write(&ledger, serde_json::to_vec(&cut)?)?;
+        let backup = client
+            .archive_capture()
+            .await
+            .unwrap_or_else(|e| panic!("Minutes cut reviewed={reviewed} capture {e:?}"));
+        let copy = client.archive_restore(backup.digest).await?;
+        assert_eq!(
+            (copy.receipts, copy.unresolved),
+            (1 + usize::from(reviewed), 1)
+        );
+        let folder = root.join("restored").join(copy.folder);
+        let reference = format!(
+            "refs/forgecrade/attempts/{}",
+            cut["events"][0]["implementer"].as_str().unwrap()
+        );
+        assert_eq!(
+            git(&folder.join("minutes/repo.git"), &["rev-parse", &reference]),
+            gate.candidate.as_str()
+        );
+        assert!(matches!(
+            Client::open_at(folder).await,
+            Err(AppError::HistoricalState)
+        ));
+    }
+    fs::write(&ledger, &bytes)?;
     assert_eq!(
         client.minutes_decide(gate, Choice::Approve).await?.status,
         MinutesStatus::Delivered

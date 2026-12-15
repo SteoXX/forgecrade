@@ -415,6 +415,24 @@ impl Minutes {
         }
     }
 
+    /// Inspect a fully attested, stopped role before the workflow checkpoint.
+    /// No snapshot launch, repair or publication is performed.
+    ///
+    /// # Errors
+    /// Refuses unconfirmed cessation or incomplete evidence.
+    pub fn archived_role(
+        &self,
+        id: Uuid,
+        role: &str,
+        sha: Sha,
+    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+        let _owner = self.idle_role(id)?;
+        // The atomic answer and its original digest suffice for inert history.
+        // Missing standalone files still require observation before operational use.
+        let (proof, edits, _) = self.read_answer(id, role, sha)?;
+        Ok((proof, edits))
+    }
+
     fn read_answer(
         &self,
         id: Uuid,

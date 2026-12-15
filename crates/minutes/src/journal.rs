@@ -43,6 +43,16 @@ pub struct MinutesCheckpoint {
 }
 
 impl MinutesCheckpoint {
+    /// Original roles saved by the workflow, without dispatch capability.
+    pub fn roles(&self) -> (&forgecrade_t3::RoleProof, Option<&forgecrade_t3::RoleProof>) {
+        (&self.author, self.review.as_ref())
+    }
+
+    /// Whether a reviewer was reserved for this exact candidate.
+    pub fn reviewer_reserved(&self) -> bool {
+        self.claimed
+    }
+
     /// Check a partial history without granting dispatch or publication authority.
     ///
     /// # Errors

@@ -311,6 +311,8 @@ fn matches_inode(_path: &Path, _expected: &str) -> Result<bool> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeMinutes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial: Option<Box<PartialMinutes>>,
     journal: NativeJournal,
     #[serde(skip_serializing_if = "Option::is_none")]
     publication: Option<Publication>,
@@ -542,20 +544,19 @@ pub(crate) fn read_native(root: &Path) -> Result<Option<NativeMinutes>> {
         return Ok(None);
     }
     let path = crate::canonical(&path)?;
-    // A private role can be durable before its workflow checkpoint. An
-    // operational directory is never a substitute for inert archive records.
+    let mut pending = Vec::new();
     for entry in std::fs::read_dir(&path)? {
-        if entry?
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b"pending-")
-        {
-            return Err(ArchiveError::Invalid("unconsolidated Minutes role"));
+        let name = entry?.file_name();
+        if name.as_encoded_bytes().starts_with(b"pending-") {
+            pending.push(name);
         }
     }
     let Some(journal) =
         available_json::<NativeJournal>(&path.join("rust-journal-v1.json"), 65_536)?
     else {
+        if !pending.is_empty() {
+            return Err(ArchiveError::Invalid("unconsolidated Minutes role"));
+        }
         return Ok(None);
     };
     if present(&path.join("registry.json"))? {
@@ -583,13 +584,28 @@ pub(crate) fn read_native(root: &Path) -> Result<Option<NativeMinutes>> {
             });
         }
     }
+    let partial = PartialMinutes::capture(&journal, &path, &repo, &pending)?;
     Ok(Some(NativeMinutes {
+        partial,
         journal,
         publication,
     }))
 }
 
 impl NativeMinutes {
+    pub(crate) fn receipts(&self) -> usize {
+        if let Some(record) = &self.partial {
+            return 1 + usize::from(record.review.is_some());
+        }
+        if let Some(stage) = &self.journal.checkpoint {
+            return 1 + usize::from(stage.roles().1.is_some());
+        }
+        usize::from(matches!(
+            self.journal.events.get(1),
+            Some(NativeEvent::Evaluated { roles: Some(_), .. })
+        )) * 2
+    }
+
     pub(crate) fn history(self) -> Result<(History, usize)> {
         let phase = self.journal.verify()?;
         let mut history = History::new("minutes".into(), self.journal.project.base.to_string())?;
@@ -600,6 +616,9 @@ impl NativeMinutes {
         );
         if let Some(candidate) = phase.candidate {
             history.tip(candidate);
+        }
+        if let Some(partial) = &self.partial {
+            partial.verify(&self.journal, &mut history)?;
         }
         let confirmed = if let Some(publication) = &self.publication {
             if !phase.approved
@@ -620,5 +639,200 @@ impl NativeMinutes {
             false
         };
         Ok((history, usize::from(phase.unresolved && !confirmed)))
+    }
+}
+
+// Only evidence goes into records.json. Never include a runtime directory,
+// executable, session epoch, lease file or a writable working copy.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PartialMinutes {
+    author: forgecrade_t3::RoleProof,
+    edits: [String; 2],
+    revision: Option<Sha>,
+    review: Option<forgecrade_t3::RoleProof>,
+}
+
+impl PartialMinutes {
+    fn capture(
+        journal: &NativeJournal,
+        path: &Path,
+        repo: &Repository,
+        pending: &[std::ffi::OsString],
+    ) -> Result<Option<Box<Self>>> {
+        let invalid = ArchiveError::Invalid("unconsolidated Minutes role");
+        let [
+            NativeEvent::Started {
+                implementer,
+                reviewer,
+                offline: true,
+                ..
+            },
+        ] = journal.events.as_slice()
+        else {
+            return if pending.is_empty() {
+                Ok(None)
+            } else {
+                Err(invalid)
+            };
+        };
+        let stage = journal.checkpoint.as_deref();
+        let reference = format!("refs/forgecrade/attempts/{implementer}");
+        let revision = forgecrade_git::read_archive_ref(repo, &reference)?
+            .map(|s| {
+                s.parse::<Sha>()
+                    .map_err(|_| ArchiveError::Invalid("invalid Minutes revision"))
+            })
+            .transpose()?;
+        if pending.is_empty() && stage.is_none() && revision.is_none() {
+            return Ok(None);
+        }
+        let has =
+            |id: &uuid::Uuid| pending.contains(&std::ffi::OsString::from(format!("pending-{id}")));
+        if pending.len() != usize::from(has(implementer)) + usize::from(has(reviewer)) {
+            return Err(invalid);
+        }
+        let role = |id, name, sha| {
+            forgecrade_minutes::Minutes::open(path)
+                .and_then(|service| service.archived_role(id, name, sha))
+                .map_err(|_| ArchiveError::Invalid("unconsolidated Minutes role"))
+        };
+        let (author, edits) = if has(implementer) {
+            let (author, bytes) = role(*implementer, "minutes", journal.project.base)?;
+            (
+                author,
+                bytes
+                    .try_into()
+                    .map_err(|_| ArchiveError::Invalid("Minutes output count"))?,
+            )
+        } else {
+            let proof = stage
+                .ok_or(ArchiveError::Invalid("missing Minutes author"))?
+                .roles()
+                .0
+                .clone();
+            (
+                proof,
+                crate::read_json(&path.join("author-changes-v1.json"), MAX)?,
+            )
+        };
+        let review = if has(reviewer) {
+            let (review, edits) = role(
+                *reviewer,
+                "inspect",
+                revision.ok_or(ArchiveError::Invalid("missing Minutes candidate"))?,
+            )?;
+            if !edits.is_empty() {
+                return Err(invalid);
+            }
+            Some(review)
+        } else {
+            stage.and_then(|s| s.roles().1.cloned())
+        };
+        Ok(Some(Box::new(Self {
+            author,
+            edits,
+            revision,
+            review,
+        })))
+    }
+
+    fn verify(&self, journal: &NativeJournal, history: &mut History) -> Result<()> {
+        let invalid = || ArchiveError::Invalid("partial Minutes scope");
+        let [
+            NativeEvent::Started {
+                implementer,
+                reviewer,
+                at,
+                offline: true,
+            },
+        ] = journal.events.as_slice()
+        else {
+            return Err(invalid());
+        };
+        let run = journal
+            .project
+            .run
+            .as_str()
+            .parse()
+            .map_err(|_| invalid())?;
+        let base = journal.project.base;
+        let end = at.saturating_add(300_000);
+        self.author
+            .verify(*implementer, "minutes", base.as_str(), *at, end)
+            .map_err(|_| invalid())?;
+        let author = self.author.attestation.as_ref().ok_or_else(invalid)?;
+        if !author.request().matches_minutes(run, base, *at)
+            || self.edits.iter().any(|e| e.len() > 65536)
+            || author.changes()
+                != [
+                    crate::digest(self.edits[0].as_bytes())?,
+                    crate::digest(self.edits[1].as_bytes())?,
+                ]
+        {
+            return Err(invalid());
+        }
+        let stage = journal.checkpoint.as_deref();
+        if let Some(checkpoint) = stage {
+            let (saved, review) = checkpoint.roles();
+            if saved != &self.author
+                || review.is_some() && review != self.review.as_ref()
+                || journal
+                    .verify()?
+                    .candidate
+                    .is_some_and(|sha| Some(sha) != self.revision)
+            {
+                return Err(invalid());
+            }
+        }
+        if let Some(sha) = self.revision {
+            if stage.is_none() || sha == base {
+                return Err(invalid());
+            }
+            history.reference(
+                format!("refs/forgecrade/attempts/{implementer}"),
+                sha,
+                RefEvidence::Exact,
+            );
+            history.git.held.push(forgecrade_git::HeldCommit {
+                commit: sha.to_string(),
+                parent: base.to_string(),
+                subject: "Implement minute formatting and tests".into(),
+            });
+            for (file, digest) in ["format.mjs", "format.test.mjs"]
+                .into_iter()
+                .zip(author.changes())
+            {
+                history
+                    .git
+                    .outputs
+                    .insert((sha.to_string(), file.into()), digest.to_string());
+            }
+        }
+        if let Some(review) = &self.review {
+            let sha = self.revision.ok_or_else(invalid)?;
+            if !stage.is_some_and(forgecrade_minutes::MinutesCheckpoint::reviewer_reserved)
+                || !review
+                    .attestation
+                    .as_ref()
+                    .is_some_and(|a| a.request().matches_minutes(run, base, *at))
+            {
+                return Err(invalid());
+            }
+            forgecrade_t3::MinutesProof {
+                author: self.author.clone(),
+                review: review.clone(),
+            }
+            .approved(
+                *implementer,
+                *reviewer,
+                base.as_str(),
+                sha.as_str(),
+                *at,
+                review.receipt.turn().completed_at(),
+            )
+            .map_err(|_| invalid())?;
+        }
+        Ok(())
     }
 }
