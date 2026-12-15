@@ -339,6 +339,7 @@ dependencies = [
  "forgecrade-domain",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -355,6 +356,20 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "forgecrade-task"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-domain",
+ "forgecrade-git",
+ "forgecrade-persistence",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "uuid",
 ]
 

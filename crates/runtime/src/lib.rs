@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod catalog;
+mod catalog_fixture;
 mod checks;
 mod coda;
 mod process;
@@ -11,6 +13,7 @@ mod suite;
 #[cfg(target_os = "linux")]
 mod linux;
 
+pub use catalog::{CatalogError, CatalogReport, catalog_files, catalog_suite_id, score_catalog};
 pub use checks::{CheckKind, CheckOutcome, CheckReport, probe_check_support, run_check};
 pub use coda::{CodaError, CodaInvocation, CodaOutput, run_coda};
 pub use qa::{

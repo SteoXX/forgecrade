@@ -47,3 +47,19 @@ l'entry point non possono diventare opzioni Node. Stdout e stderr restano
 separati e limitati per consentire il confronto nell'oracolo. Il test Linux
 `coda_cli_keeps_argv_input_and_stderr_separate` verifica il confine con un
 processo effettivo.
+
+## Catalogo M14
+
+`catalog_files` riproduce i 1.027 blob sotto `library`. Il test confronta
+l'impronta SHA-256 dei nomi e dei contenuti con quella ricavata dal generatore
+legacy. L'identificativo dell'oracolo originale resta
+`8a0d5825c6ae15cd668dbe377e9415d0bc12ac8657da931dbc054b2850882b49`.
+Git e il coordinatore verificano l'albero, i blob candidati e la discendenza
+prima di chiedere il collaudo.
+
+`score_catalog` crea una copia privata con il catalogo esatto e avvia i
+comandi fissi. Esercita le 1.024 pagine in `/output`, i 12 controlli
+indipendenti e la stessa suite candidata sul candidato e sulla base.
+Il test Linux `catalog_builds_1024_pages_and_checks_the_exact_legacy_oracle`
+copre sia il caso corretto con 12/12 riscontri, sia il risultato incompleto con
+una normalizzazione deliberatamente errata.

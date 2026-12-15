@@ -338,3 +338,118 @@ pub(crate) async fn run_coda(
         stderr: report.stderr,
     })
 }
+
+fn catalog_stage(cancel: &CancellationToken) -> Result<TempDir, crate::catalog::CatalogError> {
+    use crate::catalog::{CatalogError, catalog_files};
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let stage = make_stage().map_err(|_| CatalogError::Unavailable)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(stage.path().join("library"))
+        .map_err(|_| CatalogError::Unavailable)?;
+    for (name, bytes) in catalog_files() {
+        if cancel.is_cancelled() {
+            return Err(CatalogError::Interrupted);
+        }
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o400)
+            .open(stage.path().join(name))
+            .and_then(|mut file| file.write_all(&bytes))
+            .map_err(|_| CatalogError::Unavailable)?;
+    }
+    Ok(stage)
+}
+
+async fn catalog_command(
+    path: &Path,
+    name: &'static str,
+    build: bool,
+    cutoff: Instant,
+    cancel: &CancellationToken,
+) -> Result<NodeResult, crate::catalog::CatalogError> {
+    let individual = Instant::now() + Duration::from_secs(8);
+    let mut command = sandbox(path, build, true);
+    command.arg(NODE);
+    if !build {
+        command.args(["--test", "--test-reporter=tap"]);
+    }
+    command.arg(name);
+    Ok(execute(command, individual.min(cutoff), cancel).await?)
+}
+
+pub(crate) async fn score_catalog(
+    module: &[u8],
+    suite: &[u8],
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<crate::catalog::CatalogReport, crate::catalog::CatalogError> {
+    use crate::catalog::{CatalogError, report};
+    use crate::catalog_fixture::{BUILD, CHECKS};
+    const BASE: &[u8] = b"export function format(value) { return value }\n";
+    let staging = cancel.child_token();
+    let staged = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CatalogError::Interrupted),
+        result = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking({
+            let staging = staging.clone();
+            move || catalog_stage(&staging)
+        })) => result,
+    };
+    let stage = match staged {
+        Ok(staged) => staged.map_err(|_| CatalogError::Unavailable)??,
+        Err(_) => {
+            staging.cancel();
+            return Err(CatalogError::Interrupted);
+        }
+    };
+    let files = async {
+        let path = tokio::fs::canonicalize(stage.path()).await?;
+        write_input(&path, "index.mjs", module).await?;
+        write_input(&path, "index.test.mjs", suite).await?;
+        write_input(&path, "build.mjs", BUILD.as_bytes()).await?;
+        write_input(&path, "checks.mjs", CHECKS.as_bytes()).await?;
+        Ok::<_, io::Error>(path)
+    };
+    let path = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CatalogError::Interrupted),
+        result = tokio::time::timeout_at(deadline, files) => {
+            result.map_err(|_| CatalogError::Interrupted)?.map_err(|_| CatalogError::Unavailable)?
+        }
+    };
+    let mut version = sandbox(&path, true, true);
+    version.args([NODE, "--version"]);
+    let version = execute(version, deadline, cancel).await?;
+    if version.exit != 0 || !version.stdout.starts_with(b"v") {
+        return Err(CatalogError::Unavailable);
+    }
+
+    if catalog_command(&path, "build.mjs", true, deadline, cancel)
+        .await?
+        .exit
+        != 0
+    {
+        return Err(CatalogError::Build);
+    }
+    let independent = catalog_command(&path, "checks.mjs", false, deadline, cancel).await?;
+    let green = catalog_command(&path, "index.test.mjs", false, deadline, cancel).await?;
+    // Replace only the private staged module after the previous sandbox is
+    // finished. The exact same library files and test entry point are reused.
+    let reset = async {
+        tokio::fs::remove_file(path.join("index.mjs")).await?;
+        write_input(&path, "index.mjs", BASE).await
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CatalogError::Interrupted),
+        result = tokio::time::timeout_at(deadline, reset) => {
+            result.map_err(|_| CatalogError::Interrupted)?.map_err(|_| CatalogError::Unavailable)?;
+        }
+    }
+    let red = catalog_command(&path, "index.test.mjs", false, deadline, cancel).await?;
+    report(independent, green, red)
+}
