@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ForgeCrade
+Comment=Local software workflow console
+Exec=forgecrade
+Icon=forgecrade
+Terminal=false
+Categories=Development;
+StartupNotify=true

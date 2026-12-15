@@ -1,0 +1,60 @@
+name: Desktop Windows
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  windows-x86_64:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and test x86_64-pc-windows-msvc
+        run: |
+          $hostLine = rustc --version --verbose | Select-String '^host: x86_64-pc-windows-msvc$'
+          if ($LASTEXITCODE -ne 0 -or -not $hostLine) { throw 'Expected the native x64 MSVC Rust toolchain.' }
+          cargo check --workspace --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --workspace --release --locked
+      - name: Build installer
+        id: package
+        run: |
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'forgecrade-desktop').version
+          ./packaging/windows/package.ps1 -Binary target/release/forgecrade.exe -Version $version -OutputDirectory target/packages
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Verify install, payload and uninstall
+        env:
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          ./packaging/windows/smoke.ps1 -BinaryDirectory target/release -Installer "target/packages/forgecrade-${env:PACKAGE_VERSION}-windows-x86_64.exe"
+      - name: Upload unsigned installer
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: forgecrade-${{ steps.package.outputs.version }}-windows-x86_64
+          path: target/packages/forgecrade-*-windows-x86_64.exe*
+          if-no-files-found: error
+          retention-days: 14
