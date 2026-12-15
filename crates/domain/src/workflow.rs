@@ -944,3 +944,17 @@ fn reviewer_reasons_require_exact_candidate_and_code() {
         None
     );
 }
+
+#[test]
+fn label_module_is_a_valid_local_selection_only() {
+    let mut selection = TextSelection {
+        operations: vec![TextOperation::Trim],
+        files: vec![WorkFile::Label, WorkFile::LabelTest],
+        input: "  Caffè  ".into(),
+        expected: "Caffè".into(),
+    };
+    assert!(selection_issue(&selection).is_none());
+    assert!(!selection.supports_offline_roles());
+    selection.files = vec![WorkFile::Index, WorkFile::IndexTest];
+    assert!(selection.supports_offline_roles());
+}
