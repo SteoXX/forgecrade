@@ -112,11 +112,23 @@ impl Client {
         command: InvoiceCommand,
     ) -> Result<Plan, AppError> {
         use invoice::InvoiceError;
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
-        let primary = receipts::database(owner.root())?;
-        let database = journal(owner.root(), &primary, &Store::open(&primary)?)?;
-        let fixture = Invoice::open(&database, &owner.root().join("invoice"))
-            .map_err(|_| AppError::Storage)?;
+        // Only a scoped control can share the active dispatcher's journal.
+        // It cannot initialize a plan, dispatch work, decide or publish a ref.
+        let control_only = matches!(command, InvoiceCommand::Control(_));
+        let _owner = (!control_only)
+            .then(|| Instance::acquire(root))
+            .transpose()
+            .map_err(|_| AppError::Locked)?;
+        let root = root.canonicalize().map_err(|_| AppError::Locked)?;
+        let _controls = forgecrade_platform::FileLease::invoice_controls(&root, false)
+            .map_err(|_| AppError::Locked)?;
+        let primary = receipts::database(&root)?;
+        if control_only && !primary.is_file() {
+            return Err(AppError::Stale);
+        }
+        let database = journal(&root, &primary, &Store::open(&primary)?)?;
+        let fixture =
+            Invoice::open(&database, &root.join("invoice")).map_err(|_| AppError::Storage)?;
         match command {
             InvoiceCommand::Run(limits) => fixture.run(Scenario::Standard, limits),
             InvoiceCommand::Control(control) => fixture.control(control),

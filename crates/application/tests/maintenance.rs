@@ -485,3 +485,54 @@ async fn single_database_backup_refuses_to_omit_dedicated_invoice_history() -> T
     assert_eq!(invoke(&root, &["plan-audit"], None, 0)?, audit);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn control_only_cli_shares_a_reserved_wave_with_an_open_desktop() -> TestResult {
+    use forgecrade_application::{
+        Client,
+        invoice::{self, PlanEvent},
+    };
+    let seed_dir = tempfile::tempdir()?;
+    let seed = private_state(&seed_dir)?;
+    let plan = invoke(&seed, &["plan"], None, 0)?;
+    let events = Store::open(&seed.join("forgecrade.sqlite"))?.invoice_events::<PlanEvent>()?;
+    assert!(matches!(events[1], PlanEvent::Reserved { .. }));
+    let dir = tempfile::tempdir()?;
+    let root = private_state(&dir)?;
+    let mut store = Store::open(&root.join("forgecrade.sqlite"))?;
+    // Freeze the driver exactly after the first committed wave reservation.
+    store.update_invoice(|_| Ok(events[..2].to_vec()), invoice::validate_history)?;
+    let desktop = Client::open_at(root.clone()).await?;
+    let before = desktop
+        .invoice_snapshot()
+        .await?
+        .ok_or("missing reservation")?;
+    assert!(before.lease.is_some());
+    invoke(&root, &["plan"], None, 75)?;
+    for (action, key) in [
+        ("pause", "bb598bee-d45d-42e5-b311-54f074effa08"),
+        ("cancel", "bb598bee-d45d-42e5-b311-54f074effa09"),
+    ] {
+        let control =
+            json!({"run":plan["seed"]["run"],"actor":"local-reviewer","key":key,"action":action});
+        let response = invoke(&root, &["plan-control"], Some(&control), 0)?;
+        assert_eq!(
+            invoke(&root, &["plan-control"], Some(&control), 0)?,
+            response
+        );
+        let observed = desktop
+            .invoice_snapshot()
+            .await?
+            .ok_or("missing controlled plan")?;
+        assert_eq!(observed.turns, before.turns);
+        if action == "pause" {
+            assert!(observed.paused);
+        } else {
+            assert_eq!(observed.status, invoice::Status::Cancelling);
+        }
+    }
+    assert_eq!(store.invoice_events::<PlanEvent>()?.len(), 4);
+    assert!(!root.join("invoice/repo").exists());
+    Ok(())
+}

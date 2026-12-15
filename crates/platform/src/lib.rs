@@ -87,6 +87,27 @@ pub fn validate_state_directory(root: &Path) -> io::Result<()> {
 pub struct FileLease(File);
 
 impl FileLease {
+    /// Share the control lane with SQLite writers or exclude them for maintenance.
+    pub fn invoice_controls(root: &Path, exclusive: bool) -> io::Result<Self> {
+        validate_state_directory(root)?;
+        let path = root.join("invoice-controls.lock");
+        if path.is_symlink() {
+            return Err(io::Error::other("invalid control lease"));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if exclusive {
+            file.try_lock().map_err(io::Error::from)?;
+        } else {
+            file.try_lock_shared().map_err(io::Error::from)?;
+        }
+        Ok(Self(file))
+    }
+
     /// Acquire immediately or report contention without waiting.
     pub fn acquire(file: File) -> Result<Self, fs::TryLockError> {
         file.try_lock()?;

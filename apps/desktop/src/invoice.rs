@@ -162,13 +162,23 @@ pub(crate) fn Invoice(
         loop {
             tokio::time::sleep(Duration::from_millis(750)).await;
             time.set(now());
-            if (*working.peek() || *control_pending.peek())
+            // The maintenance CLI can pause or cancel a plan even at an idle gate.
+            let observable = plan.peek().as_ref().is_some_and(|p| {
+                matches!(
+                    p.status,
+                    Status::Running
+                        | Status::Reserved
+                        | Status::Cancelling
+                        | Status::AwaitingApproval
+                )
+            });
+            if (observable || *working.peek() || *control_pending.peek())
                 && let Some(handle) = client.peek().clone()
             {
                 let epoch = *reads.peek();
                 if let Ok(next) = handle.invoice_snapshot().await
                     && epoch == *reads.peek()
-                    && (*working.peek() || *control_pending.peek())
+                    && (observable || *working.peek() || *control_pending.peek())
                     && *plan.peek() != next
                 {
                     plan.set(next);

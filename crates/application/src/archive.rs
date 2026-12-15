@@ -24,8 +24,12 @@ impl From<ArchiveError> for AppError {
 impl Client {
     /// Capture database and repository history, verified in a scratch directory.
     pub async fn archive_capture(&self) -> Result<SnapshotSummary, AppError> {
-        self.blocking(|s| Ok(historical::capture(s.owner.root(), &mut s.store)?))
-            .await
+        self.blocking(|s| {
+            let _controls = forgecrade_platform::FileLease::invoice_controls(s.owner.root(), true)
+                .map_err(|_| AppError::Locked)?;
+            Ok(historical::capture(s.owner.root(), &mut s.store)?)
+        })
+        .await
     }
 
     /// Rebuild the specified history into a new private, inactive directory.
@@ -37,6 +41,8 @@ impl Client {
     /// Verify a scratch database without activating the current state or consuming receipts.
     pub fn backup_check_at(root: &Path) -> Result<BackupSummary, AppError> {
         let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
+            .map_err(|_| AppError::Locked)?;
         let scratch = scratch_directory()?;
         let path = copy_primary(owner.root(), scratch.path())?
             .unwrap_or_else(|| scratch.path().join(PRIMARY));
@@ -67,6 +73,8 @@ impl Client {
     /// Capture state through a verified journal copy with the desktop session closed.
     pub fn archive_capture_at(root: &Path) -> Result<SnapshotSummary, AppError> {
         let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
+            .map_err(|_| AppError::Locked)?;
         let scratch = scratch_directory()?;
         let path = copy_primary(owner.root(), scratch.path())?
             .unwrap_or_else(|| scratch.path().join(PRIMARY));
@@ -77,6 +85,8 @@ impl Client {
     /// Restore archived history without opening the active database.
     pub fn archive_restore_at(root: &Path, digest: Digest) -> Result<RestoreReport, AppError> {
         let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
+            .map_err(|_| AppError::Locked)?;
         Ok(historical::restore(owner.root(), digest, None)?)
     }
 }
