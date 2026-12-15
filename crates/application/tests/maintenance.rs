@@ -432,3 +432,38 @@ fn planner_audit_preserves_choices_and_excludes_gate_payloads() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn single_database_backup_refuses_to_omit_dedicated_invoice_history() -> TestResult {
+    use forgecrade_application::{AppError, Client, Command as Action};
+    let temp = tempfile::tempdir()?;
+    let root = private_state(&temp)?;
+    let plan = invoke(&root, &["plan"], None, 0)?;
+    assert!(!plan["gate"].is_null());
+    let audit = invoke(&root, &["plan-audit"], None, 0)?;
+    assert_eq!(
+        invoke(&root, &["backup-check"], None, 0)?["invoiceEvents"],
+        audit.as_array().unwrap().len()
+    );
+    let primary = root.join("forgecrade.sqlite");
+    let dedicated = root.join("invoice.sqlite");
+    std::fs::rename(&primary, &dedicated)?;
+    let _wal = Store::open(&dedicated)?;
+    let _primary = Store::open(&primary)?;
+    assert_eq!(
+        invoke(&root, &["backup-check"], None, 2)?["reason"],
+        "full_archive_required"
+    );
+    let client = Client::open_at(root.clone()).await?;
+    let folder = tempfile::tempdir()?;
+    assert!(matches!(
+        client
+            .execute(Action::Backup(folder.path().to_owned()))
+            .await,
+        Err(AppError::FullArchiveRequired)
+    ));
+    assert_eq!(folder.path().read_dir()?.count(), 0);
+    assert_eq!(invoke(&root, &["plan-audit"], None, 0)?, audit);
+    Ok(())
+}

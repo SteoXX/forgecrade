@@ -41,6 +41,10 @@ impl Client {
         let path = copy_primary(owner.root(), scratch.path())?
             .unwrap_or_else(|| scratch.path().join(PRIMARY));
         let mut store = Store::open(&path)?;
+        copy_database(owner.root(), Path::new("invoice.sqlite"), scratch.path())?;
+        if fixtures::journal(scratch.path(), &path, &store)? != path {
+            return Err(AppError::FullArchiveRequired);
+        }
         let backup = store.backup_with_invoice::<invoice::PlanEvent>(invoice::validate_history)?;
         let verified = backup.restore_with_invoice(scratch.path(), invoice::validate_history)?;
         Ok(verified.summary().clone())

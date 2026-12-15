@@ -140,6 +140,9 @@ impl Session {
             }
             Command::Select(id) => selected = Some(id),
             Command::Backup(directory) => {
+                if self.invoice != self.database {
+                    return Err(AppError::FullArchiveRequired);
+                }
                 let folder = directory.canonicalize().map_err(|_| AppError::Storage)?;
                 if !folder.is_dir() || folder.starts_with(self.owner.root()) {
                     return Err(AppError::Storage);

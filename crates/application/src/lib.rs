@@ -126,6 +126,11 @@ pub enum AppError {
     /// Exclusive ownership or the private data directory is unavailable.
     #[error("Archivio privato non disponibile. Verifica i permessi o chiudi l’altra istanza.")]
     Locked,
+    /// A separate Invoice journal cannot fit in a single primary SQLite copy.
+    #[error(
+        "Backup SQLite incompleto. Usa l’archivio completo per includere il registro Invoice separato."
+    )]
+    FullArchiveRequired,
     /// Invalid data or a local disk error.
     #[error("Impossibile verificare il registro locale. Conserva lo stato e riprova.")]
     Storage,
