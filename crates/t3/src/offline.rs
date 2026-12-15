@@ -57,6 +57,7 @@ impl FixtureProfile {
 /// runtime and its synthetic peer in a networkless PID and mount namespace.
 pub struct OfflineT3Session {
     runtime: RuntimeProcess,
+    broker: crate::broker::Broker,
     socket: Arc<tempfile::TempDir>,
     worktrees: PathBuf,
 }
@@ -122,7 +123,7 @@ impl OfflineT3Session {
         for directory in ["t3-runtime", "intervals", "t3-receipts"] {
             create_private_directory(&state.join(directory))?;
         }
-        let owner = runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?;
+        let owner = Arc::new(runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?);
         bind_profile(&state.join("t3-runtime"), profile)?;
         let worktrees_root = state.join("t3-runtime/worktrees");
         create_private_directory(&worktrees_root)?;
@@ -134,6 +135,17 @@ impl OfflineT3Session {
                 .tempdir_in("/tmp")
                 .map_err(|_| ProviderError::Storage)?,
         );
+
+        let control = socket.path().join("control");
+        create_private_directory(&control)?;
+        let provider_socket = socket.path().join("codex.sock");
+        let broker = crate::broker::Broker::start(
+            &provider_socket,
+            Arc::clone(&socket),
+            state.to_owned(),
+            sidecar.to_owned(),
+            Arc::clone(&owner),
+        )?;
 
         let mut command = std::process::Command::new("/usr/bin/bwrap");
         command
@@ -205,8 +217,11 @@ impl OfflineT3Session {
             .arg("/runtime/forgecrade-t3-sidecar")
             .args(["--symlink", "forgecrade-t3-sidecar", "/runtime/codex"])
             .arg("--bind")
-            .arg(socket.path())
-            .arg("/control");
+            .arg(control)
+            .arg("/control")
+            .arg("--ro-bind")
+            .arg(provider_socket)
+            .arg("/broker/codex.sock");
         for (mode, source) in [
             ("--bind", repo.as_path()),
             ("--bind", state.join("t3-runtime").as_path()),
@@ -224,12 +239,13 @@ impl OfflineT3Session {
         let runtime = RuntimeProcess::spawn(command, owner, Arc::clone(&socket))?;
         let mut session = Self {
             runtime,
+            broker,
             socket,
             worktrees,
         };
         for _ in 0..120 {
             session.runtime.check_alive()?;
-            if session.socket.path().join("t3.sock").exists() {
+            if session.socket.path().join("control/t3.sock").exists() {
                 return Ok(session);
             }
             tokio::select! {
@@ -251,7 +267,9 @@ impl OfflineT3Session {
     ///
     /// Reports an unconfirmed stop as a transport failure.
     pub async fn shutdown(mut self) -> Result<(), ProviderError> {
-        self.runtime.stop_and_reap().await
+        let provider = self.broker.shutdown().await;
+        let runtime = self.runtime.stop_and_reap().await;
+        provider.and(runtime)
     }
 }
 
@@ -330,7 +348,7 @@ struct RuntimeProcess {
 impl RuntimeProcess {
     fn spawn(
         mut command: std::process::Command,
-        lock: File,
+        lock: Arc<File>,
         socket: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProviderError> {
         let (stop, requested) = std::sync::mpsc::channel();
@@ -338,7 +356,11 @@ impl RuntimeProcess {
         std::thread::Builder::new()
             .name("forgecrade-t3-supervisor".into())
             .spawn(move || {
-                let result = supervise(&mut command, &socket.path().join("t3.sock"), requested);
+                let result = supervise(
+                    &mut command,
+                    &socket.path().join("control/t3.sock"),
+                    requested,
+                );
                 drop(lock);
                 let _ = done.send(result);
             })
@@ -456,7 +478,7 @@ impl T3Transport for OfflineT3Session {
             }
         };
         let request = async {
-            let socket = self.socket.path().join("t3.sock");
+            let socket = self.socket.path().join("control/t3.sock");
             let mut connection = UnixStream::connect(socket)
                 .await
                 .map_err(|_| ProviderError::Transport)?;
@@ -643,13 +665,21 @@ async fn collect(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, Pr
     response.map_err(|_| ProviderError::Expired)?
 }
 
-fn sandbox_root() -> Result<PathBuf, ProviderError> {
+fn private_namespace() -> Result<(), ProviderError> {
     let devices =
         std::fs::read_to_string("/proc/net/dev").map_err(|_| ProviderError::Unavailable)?;
     let interfaces: Vec<_> = devices
         .lines()
         .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
         .collect();
+    if interfaces != ["lo"] || std::env::var_os("HOME").as_deref() != Some(OsStr::new("/tmp")) {
+        return Err(ProviderError::Unavailable);
+    }
+    Ok(())
+}
+
+fn sandbox_root() -> Result<PathBuf, ProviderError> {
+    private_namespace()?;
     let mounts =
         std::fs::read_to_string("/proc/self/mountinfo").map_err(|_| ProviderError::Unavailable)?;
     let bundle_mounted_readonly = mounts.lines().any(|line| {
@@ -662,10 +692,9 @@ fn sandbox_root() -> Result<PathBuf, ProviderError> {
     let root = PathBuf::from(
         std::env::var_os("FORGECRADE_OFFLINE_ROOT").ok_or(ProviderError::Unavailable)?,
     );
-    if interfaces != ["lo"]
-        || !bundle_mounted_readonly
+    if !bundle_mounted_readonly
         || !Path::new("/runtime/codex").is_file()
-        || std::env::var_os("HOME").as_deref() != Some(OsStr::new("/tmp"))
+        || !Path::new("/broker/codex.sock").exists()
     {
         return Err(ProviderError::Unavailable);
     }
@@ -830,9 +859,23 @@ async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderErr
 /// Internal entry point for the packaged offline sidecar.
 #[doc(hidden)]
 pub async fn offline_sidecar(args: Vec<OsString>, executable: &Path) -> Result<(), ProviderError> {
+    if args == [OsString::from("peer")] {
+        private_namespace()?;
+        if Path::new("/broker").exists()
+            || Path::new("/opt/t3").exists()
+            || Path::new("/control").exists()
+        {
+            return Err(ProviderError::Scope);
+        }
+        let root = PathBuf::from(
+            std::env::var_os("FORGECRADE_OFFLINE_ROOT").ok_or(ProviderError::Unavailable)?,
+        );
+        check_directory(&root)?;
+        return super::fixture::run(root).await;
+    }
     let root = sandbox_root()?;
     if executable.file_name() == Some(OsStr::new("codex")) {
-        return super::fixture::entry(root, &args).await;
+        return super::fixture::entry(&args).await;
     }
     match args.as_slice() {
         [one, two] if one == "serve" && two == "invoice" => {

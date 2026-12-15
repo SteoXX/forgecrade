@@ -1,0 +1,337 @@
+//! Host-side broker for the strictly offline, compiled fixture peer.
+
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    process::{Child, Command},
+    sync::Semaphore,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    ProviderError,
+    fixture::{self, BrokerRequest},
+    wire::MAX_REPLY,
+};
+
+const PRIVATE_SOCKET: &str = "/broker/codex.sock";
+const SIDECAR: &str = "/runtime/forgecrade-t3-sidecar";
+const MAX_PEERS: usize = 6;
+
+pub(crate) struct Broker {
+    stop: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Broker {
+    pub(crate) fn start(
+        path: &Path,
+        socket_area: Arc<tempfile::TempDir>,
+        state: PathBuf,
+        executable: PathBuf,
+        owner: Arc<File>,
+    ) -> Result<Self, ProviderError> {
+        let listener = UnixListener::bind(path).map_err(|_| ProviderError::Transport)?;
+        let stop = CancellationToken::new();
+        let run = stop.clone();
+        let task = tokio::spawn(async move {
+            let _lifetime = (owner, socket_area);
+            let budget = Arc::new(Semaphore::new(MAX_PEERS));
+            let mut workers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    () = run.cancelled() => break,
+                    _ = workers.join_next(), if !workers.is_empty() => {}
+                    result = listener.accept() => {
+                        let Ok((stream, _)) = result else { break; };
+                        if let Ok(permit) = Arc::clone(&budget).try_acquire_owned() {
+                            let state = state.clone();
+                            let executable = executable.clone();
+                            let cancel = run.clone();
+                            workers.spawn(async move {
+                                let _permit = permit;
+                                let _ = exchange(stream, &state, &executable, &cancel).await;
+                            });
+                        }
+                    }
+                }
+            }
+            run.cancel();
+            // The state remains locked until each child namespace is reaped.
+            while workers.join_next().await.is_some() {}
+        });
+        Ok(Self {
+            stop,
+            task: Some(task),
+        })
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<(), ProviderError> {
+        self.stop.cancel();
+        if let Some(task) = self.task.take() {
+            task.await.map_err(|_| ProviderError::Transport)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub(crate) async fn shim() -> Result<(), ProviderError> {
+    let socket = UnixStream::connect(PRIVATE_SOCKET)
+        .await
+        .map_err(|_| ProviderError::Transport)?;
+    let (mut receive, mut send) = socket.into_split();
+    let mut input = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let outbound = async {
+        tokio::io::copy(&mut input, &mut send).await?;
+        send.shutdown().await
+    };
+    let inbound = async {
+        let mut bytes = vec![0; 16 * 1024];
+        loop {
+            let size = receive.read(&mut bytes).await?;
+            if size == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            stdout.write_all(&bytes[..size]).await?;
+            stdout.flush().await?;
+        }
+    };
+    tokio::select! {
+        result = inbound => result.map_err(|_| ProviderError::Transport),
+        result = outbound => result.map_err(|_| ProviderError::Transport),
+    }
+}
+
+async fn frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Vec<u8>>, ProviderError> {
+    let mut bytes = Vec::new();
+    let size = reader
+        .take(MAX_REPLY as u64 + 1)
+        .read_until(b'\n', &mut bytes)
+        .await
+        .map_err(|_| ProviderError::Transport)?;
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > MAX_REPLY || !bytes.ends_with(b"\n") {
+        return Err(ProviderError::Protocol);
+    }
+    Ok(Some(bytes))
+}
+
+async fn write(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), ProviderError> {
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|_| ProviderError::Transport)?;
+    writer.flush().await.map_err(|_| ProviderError::Transport)
+}
+
+async fn exchange(
+    stream: UnixStream,
+    state: &Path,
+    executable: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), ProviderError> {
+    let (input, mut outgoing) = stream.into_split();
+    let mut incoming = BufReader::new(input);
+    let initialization = async {
+        for _ in 0..24 {
+            let first = frame(&mut incoming)
+                .await?
+                .ok_or(ProviderError::Transport)?;
+            match fixture::opening_message(&first)? {
+                BrokerRequest::Discovery(Some(reply)) => {
+                    let mut reply =
+                        serde_json::to_vec(&reply).map_err(|_| ProviderError::Protocol)?;
+                    reply.push(b'\n');
+                    write(&mut outgoing, &reply).await?;
+                }
+                BrokerRequest::Discovery(None) => {}
+                BrokerRequest::Thread(path) => return Ok((path, first)),
+            }
+        }
+        Err(ProviderError::Protocol)
+    };
+    let (checkout, first) = tokio::select! {
+        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(12), initialization) => result.map_err(|_| ProviderError::Expired)??,
+    };
+    let writable = tokio::select! {
+        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        result = fixture::writable_checkout(state, &checkout) => result?,
+    };
+    let mut child = worker(state, executable, &checkout, writable)?;
+    let result = tokio::select! {
+        () = cancel.cancelled() => Ok(()),
+        result = frames(&mut child, &mut incoming, &mut outgoing, &first) => result,
+    };
+    // Finish reaping before releasing the runtime ownership held by the broker.
+    if child
+        .try_wait()
+        .map_err(|_| ProviderError::Transport)?
+        .is_none()
+    {
+        child.kill().await.map_err(|_| ProviderError::Transport)?;
+    }
+    result
+}
+
+async fn frames(
+    child: &mut Child,
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    first: &[u8],
+) -> Result<(), ProviderError> {
+    let mut peer_in = child.stdin.take().ok_or(ProviderError::Transport)?;
+    let mut peer_out = BufReader::new(child.stdout.take().ok_or(ProviderError::Transport)?);
+    write(&mut peer_in, first).await?;
+    let request = async {
+        while let Some(bytes) = frame(input).await? {
+            fixture::check_broker_request(&bytes)?;
+            write(&mut peer_in, &bytes).await?;
+        }
+        Ok(())
+    };
+    let response = async {
+        while let Some(bytes) = frame(&mut peer_out).await? {
+            let response: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| ProviderError::Protocol)?;
+            if !response.is_object() {
+                return Err(ProviderError::Protocol);
+            }
+            write(output, &bytes).await?;
+        }
+        Err(ProviderError::Transport)
+    };
+    tokio::select! {
+        verdict = request => verdict,
+        verdict = response => verdict,
+    }
+}
+
+fn worker(
+    state: &Path,
+    executable: &Path,
+    checkout: &Path,
+    writable: bool,
+) -> Result<Child, ProviderError> {
+    let mut child = Command::new("/usr/bin/bwrap");
+    child
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+        ])
+        .args(["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin"])
+        .args([
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+        ])
+        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+        .args([
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+        ])
+        .args(["--setenv", "FORGECRADE_OFFLINE_ROOT"])
+        .arg(state)
+        .arg("--ro-bind")
+        .arg(executable)
+        .arg(SIDECAR);
+    for (mode, source) in [
+        ("--ro-bind", state.join("repo/.git").as_path()),
+        ("--ro-bind", state.join("t3-receipts").as_path()),
+        ("--bind", state.join("intervals").as_path()),
+        (if writable { "--bind" } else { "--ro-bind" }, checkout),
+    ] {
+        child.arg(mode).arg(source).arg(source);
+    }
+    child
+        .arg("--chdir")
+        .arg(checkout)
+        .args(["--", SIDECAR, "peer"])
+        .spawn()
+        .map_err(|_| ProviderError::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn malformed_and_unscoped_requests_close_the_stream_and_broker_releases_owner() {
+        let socket = Arc::new(tempfile::tempdir().unwrap());
+        let addr = socket.path().join("broker.sock");
+        let state = socket.path().join("unused");
+        let not_executable = state.join("must-not-run");
+        let lock_path = socket.path().join("lock");
+        let lock = Arc::new(File::create(&lock_path).unwrap());
+        lock.try_lock().unwrap();
+        let mut broker =
+            Broker::start(&addr, Arc::clone(&socket), state, not_executable, lock).unwrap();
+
+        for request in [
+            b"{bad json\n".as_slice(),
+            b"{\"id\":1,\"method\":\"thread/start\",\"params\":{\"cwd\":\"/outside-fixture\"}}\n",
+            b"{\"id\":1,\"method\":\"mcpServer/tool/call\",\"params\":{}}\n",
+        ] {
+            let mut socket = UnixStream::connect(&addr).await.unwrap();
+            socket.write_all(request).await.unwrap();
+            let mut bytes = vec![];
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(bytes.is_empty());
+        }
+
+        let mut live = UnixStream::connect(&addr).await.unwrap();
+        live.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut live = BufReader::new(live);
+        let reply = frame(&mut live).await.unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["userAgent"], "forgecrade-fixture/1");
+        broker.shutdown().await.unwrap();
+        assert!(frame(&mut live).await.unwrap().is_none());
+        let reopened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        reopened.try_lock().unwrap();
+    }
+}

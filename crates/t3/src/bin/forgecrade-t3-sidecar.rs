@@ -1,15 +1,28 @@
 //! Private executable for the networkless T3 fixture.
 
 #[cfg(target_os = "linux")]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os();
     let Some(program) = args.next() else {
         return std::process::ExitCode::FAILURE;
     };
-    match forgecrade_t3::offline_sidecar(args.collect(), std::path::Path::new(&program)).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(_) => std::process::ExitCode::FAILURE,
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let status = runtime.block_on(forgecrade_t3::offline_sidecar(
+        args.collect(),
+        std::path::Path::new(&program),
+    ));
+    // A disconnected broker can close stdout while T3 still holds stdin
+    // open. Tokio's blocking stdin worker must not delay process exit.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(50));
+    if status.is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
     }
 }
 

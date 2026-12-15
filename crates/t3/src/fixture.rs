@@ -106,7 +106,7 @@ struct Peer {
     active: Option<ActiveTurn>,
 }
 
-pub(crate) async fn entry(root: PathBuf, args: &[OsString]) -> Result<(), ProviderError> {
+pub(crate) async fn entry(args: &[OsString]) -> Result<(), ProviderError> {
     let discovery = match args {
         [one] if one == OsStr::new("--version") || one == OsStr::new("-V") => {
             Some("codex-cli 0.177.1\n")
@@ -128,6 +128,10 @@ pub(crate) async fn entry(root: PathBuf, args: &[OsString]) -> Result<(), Provid
     if !args.iter().any(|arg| arg == OsStr::new("app-server")) {
         return Err(ProviderError::Scope);
     }
+    crate::broker::shim().await
+}
+
+pub(crate) async fn run(root: PathBuf) -> Result<(), ProviderError> {
     let journal = Journal::open(&root)?;
     let mut peer = Peer {
         root,
@@ -170,6 +174,75 @@ pub(crate) async fn entry(root: PathBuf, args: &[OsString]) -> Result<(), Provid
     }
 }
 
+// The host-side broker permits only the initial discovery messages before it
+// knows which single checkout to mount into the provider process.
+pub(crate) enum BrokerRequest {
+    Discovery(Option<Value>),
+    Thread(PathBuf),
+}
+
+pub(crate) fn opening_message(bytes: &[u8]) -> Result<BrokerRequest, ProviderError> {
+    let request: Request = serde_json::from_slice(bytes).map_err(|_| ProviderError::Protocol)?;
+    if request.method == "initialized" && request.id.is_none() {
+        return Ok(BrokerRequest::Discovery(None));
+    }
+    let id = request.id.ok_or(ProviderError::Protocol)?;
+    if request.method == "thread/start" {
+        let start: ThreadStart = parse(request.params)?;
+        return Ok(BrokerRequest::Thread(start.cwd));
+    }
+    if request.method == "config/read" {
+        return Ok(BrokerRequest::Discovery(Some(json!({
+            "id": id, "error": { "code": -32000, "message": "Fixture request refused" },
+        }))));
+    }
+    let result = discovery_reply(&request.method).ok_or(ProviderError::Scope)?;
+    Ok(BrokerRequest::Discovery(Some(
+        json!({"id": id, "result": result}),
+    )))
+}
+
+fn discovery_reply(method: &str) -> Option<Value> {
+    match method {
+        "initialize" => Some(json!({
+            "userAgent": "forgecrade-fixture/1", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "linux",
+        })),
+        "account/read" => Some(json!({ "account": null, "requiresOpenaiAuth": false })),
+        "skills/list" | "model/list" => Some(json!({ "data": [] })),
+        _ => None,
+    }
+}
+
+pub(crate) fn check_broker_request(bytes: &[u8]) -> Result<(), ProviderError> {
+    let request: Request = serde_json::from_slice(bytes).map_err(|_| ProviderError::Protocol)?;
+    if discovery_reply(&request.method).is_some()
+        || matches!(
+            request.method.as_str(),
+            "config/read" | "thread/name/set" | "thread/sample" | "turn/start" | "turn/interrupt"
+        )
+    {
+        if request.id.is_none() {
+            return Err(ProviderError::Protocol);
+        }
+        return Ok(());
+    }
+    if request.method == "initialized" && request.id.is_none() {
+        return Ok(());
+    }
+    Err(ProviderError::Scope)
+}
+
+pub(crate) async fn writable_checkout(root: &Path, path: &Path) -> Result<bool, ProviderError> {
+    let peer = Peer {
+        root: root.to_owned(),
+        journal: Journal::open(root)?,
+        threads: HashMap::new(),
+        active: None,
+    };
+    let checked = peer.checkout(path).await?;
+    Ok(matches!(checked.intent, FixtureScope::M2(_)))
+}
+
 async fn write_frame(writer: &mut tokio::io::Stdout, value: &Value) -> Result<(), ProviderError> {
     let mut bytes = serde_json::to_vec(value).map_err(|_| ProviderError::Protocol)?;
     bytes.push(b'\n');
@@ -203,11 +276,9 @@ impl Peer {
         notifications: &mut Vec<Value>,
     ) -> Result<Value, ProviderError> {
         match method {
-            "initialize" => Ok(json!({
-                "userAgent": "forgecrade-fixture/1", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "linux",
-            })),
-            "account/read" => Ok(json!({ "account": null, "requiresOpenaiAuth": false })),
-            "skills/list" | "model/list" => Ok(json!({ "data": [] })),
+            "initialize" | "account/read" | "skills/list" | "model/list" => {
+                discovery_reply(method).ok_or(ProviderError::Protocol)
+            }
             "thread/start" => {
                 let request: ThreadStart = parse(params)?;
                 let known = self.checkout(&request.cwd).await?;
