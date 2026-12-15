@@ -105,8 +105,32 @@ The consent, run, attempt, input SHA and charge are immutable. A checkpoint is e
 | Publish or reject | Revalidate a live gate | Observe the exact decision on replay | Rejection needs local authority only. Publication requires all proofs. |
 | Capture archive | Refuse omitted partial evidence | Inert history contains all represented turns | Snapshot verification cannot grant dispatch rights |
 
-The previous Minutes checkpoint started after role teardown. The private directory now retains the intent, attestation, receipt and exact files until the corresponding workflow save succeeds. A missing or inconsistent result stays on hold. The original five-minute window applies to every new effect, including resumed QA. See `checkpointed_roles_resume_without_repeating_dispatch`.
+Minutes previously retained the attested result after an adapter response. Storage failure between those writes left no independently verifiable handoff. The private journal now syncs the request before dispatch and the answer with its change digests before materializing the receipt. Recovery of a missing attestation compares the original runtime snapshot and exact outputs under the original identity. Each consumption requires a separate idle fence, revalidation of the source and an unexpired grant. A checkpoint that survived interruption before cleanup must match the pending result before cleanup proceeds. Missing or divergent proof, a quarantined runtime or an unavailable fence keeps the gate closed.
 
-Invoice previously enumerated only aggregated reviews with a successful candidate. The owner now consolidates completed roles before the gate and after budget exhaustion. Archive v2 rejects a capture with unaggregated claims, verified commits or receipts until the journal represents them. A permanently interrupted wave may therefore remain ineligible for v2 export. See `desktop_invoice_terminal_and_partial_evidence`, `partial_wave_observes_committed_job_without_recharging` and `desktop_invoice_reject_recovers_archive_before_and_after_decision`.
+The earlier Invoice archive required every role to appear in an aggregate review. Cancellation could end a wave permanently before aggregation. The optional v2 `partialInvoice` records carry up to two prepared, unconfirmed or confirmed roles, matched to the charged reservation on capture and restore. Verified Git revisions must retain their exact parent and subject. A lost role cannot prevent observation of the next one. Approval still requires complete evidence. Restored reports count unresolved runs and verified receipts separately. No runnable profile, private workspace or lock is reconstructed.
 
-Provider launch was a separate gap. Role validation alone did not bind every execution to the same relay. A newly authorized Text T3 launch with a confirmed proposal and verified bundle uses the confined substitute and persists the native offline evidence format. Existing live histories remain observational. The networkless launcher has no route to a real provider. The desktop tests exercise the compiled substitute through the actual window. Connection refusal, expiry and cancellation are covered by `local_relay` tests.
+The original broker created its own CONNECT request. The staged process now issues the request on its confined stdio channel and waits for the exact response before reading RPC frames. The launcher pairs a private digest-checked app-server image with a single allowed authority and a Unix socket factory. The packaged substitute uses the same compiled source as the sidecar, staged independently. The Text command retains its T3 mode through preparation and preflight. Only the native journal representation uses the offline discriminator, preserving the read-only status of historical live records. The test process and endpoint are local substitutes. An external Codex executable, network transport, TLS, authentication and real inference remain unqualified and disabled.
+
+## Recovery contract and verification matrix
+
+A response proves what was returned. It never proves that the original owner has exited. The exact immutable request must precede dispatch. Keep its private intent, snapshot and outputs until the owner has stopped, the source has been revalidated and the corresponding checkpoint has been synced. Observation grants no new turn. An unavailable lock or quarantine prevents consumption and cleanup.
+
+| Boundary | Interruption before | Interruption after | Concurrent operation |
+|---|---|---|---|
+| Role contract | No authority to infer a request | Observe the original identity only | A second owner cannot replace the contract |
+| Original response | Unconfirmed intent, no resend | Compare original receipt, snapshot and bounded outputs | Retain private files through shutdown |
+| Attestation | Reconstruct only from matching evidence | Require exact request and digests | A divergent record stops recovery |
+| Owner cessation | No edits, checkpoint, deletion or new role | Acquire the original idle fence and verify source | Reject held or quarantined runtime |
+| Checkpoint | Retain original answer on storage failure | Reuse the saved proof | Backup refuses unrepresented role answers |
+| Invoice file installation | Temporary bytes outside checkout | Exact full contents or prior contents | Changed target or index stops reconciliation |
+| Local reservation | Compare the expected resume key inside SQLite | Charge the winning reservation once | A stale worker cannot consume a later resume |
+| Interrupted Invoice history | Preserve unresolved reservations | Export verified evidence and uncertainty without executable grants | Archive requires an idle consistent snapshot |
+| Relay | No destination before process request | Bounded local transport only | Revocation and expiry terminate the exchange |
+
+
+### Regression coverage
+
+- `checkpointed_roles_resume_without_repeating_dispatch` interrupts both Minutes roles before attestation and checkpoint, holds the original lock, checks quarantine and retries after a saved checkpoint. `minutes_offline_reopens_review_and_archives_two_roles` and `keeps_native_minutes_ledger_with_its_git_history` check capture refusal while pending.
+- `one_original_turn_survives_both_atomic_install_boundaries` and `exact_write_and_staged_index_recover_one_commit_on_original_charge` cover installation, staging, foreign bytes and one reservation. `superseded_local_resume_cannot_reserve_on_behalf_of_its_successor` holds the old worker inside the local scheduler.
+- `desktop_invoice_terminal_and_partial_evidence`, `desktop_invoice_archive_preserves_first_commit_and_both_receipts` and `partial_wave_observes_committed_job_without_recharging` exercise pause, stop, lost proof, a partial Git wave and budget exhaustion.
+- `confined_stdio_peer_requests_exact_destination_before_rpc` checks the handshake and rejection. The native `pinned_` tests exercise consent, independent roles, quota, cancellation or recovery through the window. `public_t3_recovers_the_same_turn_after_restart` checks original turn identity.
