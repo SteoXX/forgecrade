@@ -575,3 +575,56 @@ fn catalog_import_refuses_a_missing_base_object_before_writing_the_private_ref()
     working.verify_evidence(&candidate)?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn orphan_stop_waits_for_inherited_lease_and_reconciles_once() -> Result<()> {
+    let Fixture {
+        _temp,
+        worker,
+        scope,
+        launch,
+        ..
+    } = prepare()?;
+    let owner = worker.acquire()?;
+    let view = worker.append(scope, &launch)?.into_value();
+    let stop = ProjectAction::RequestStop {
+        scope: CommandScope {
+            key: OperationId::new(),
+            project: scope.project,
+            version: view.version,
+        },
+        run: scope.run,
+    };
+    let pending = worker
+        .apply(scope.root, stop, CancellationToken::new())
+        .await?;
+    let mut child = tokio::process::Command::new("/usr/bin/sleep")
+        .arg("30")
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(owner.try_clone()?)
+        .spawn()?;
+    drop(owner);
+    let reopened = TextWorkflow::new(worker.database, worker.state);
+    assert_eq!(
+        reopened
+            .reconcile(scope.root, scope.project, scope.run)
+            .await?,
+        pending
+    );
+    child.kill().await?;
+    let done = reopened
+        .reconcile(scope.root, scope.project, scope.run)
+        .await?;
+    assert_eq!(workflow(scope, &done)?.reason(), Some(WorkHold::Stopped));
+    assert_eq!(done.version, pending.version + 1);
+    let again = TextWorkflow::new(reopened.database, reopened.state);
+    assert_eq!(
+        again
+            .reconcile(scope.root, scope.project, scope.run)
+            .await?,
+        done
+    );
+    Ok(())
+}

@@ -20,6 +20,7 @@ pub(crate) struct Output {
 pub(crate) enum RunError {
     Spawn,
     Stopped,
+    Unreaped,
 }
 
 async fn capture(reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
@@ -114,6 +115,11 @@ async fn run_with_input(
     }
     // Await the child explicitly on both timeout and cancellation. The guard
     // also kills it if the entire future is abandoned before this completes.
-    let _ = child.kill().await;
+    if child.kill().await.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = crate::TEXT_OWNER.try_with(|(_, uncertain)| {
+            uncertain.store(true, std::sync::atomic::Ordering::Release);
+        });
+        return Err(RunError::Unreaped);
+    }
     Err(RunError::Stopped)
 }

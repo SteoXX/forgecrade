@@ -1,4 +1,3 @@
-use forgecrade_platform::FileLease;
 use std::{
     fs::{self, OpenOptions, TryLockError},
     path::{Path, PathBuf},
@@ -66,7 +65,7 @@ pub(crate) struct Control {
     pub(crate) scope: Scope,
     pub(crate) deadline: Instant,
     pub(crate) cancel: CancellationToken,
-    pub(crate) owner: Arc<FileLease>,
+    pub(crate) owner: Arc<fs::File>,
 }
 
 impl Control {
@@ -250,7 +249,8 @@ impl TextWorkflow {
         let result = if let Some(gate) = approved {
             self.publish(&control, gate).await
         } else {
-            self.execute(&control).await
+            forgecrade_runtime::with_text_owner(Arc::clone(&control.owner), self.execute(&control))
+                .await?
         };
         match result {
             Ok(()) => {
@@ -305,6 +305,18 @@ impl TextWorkflow {
                 return Ok(view);
             };
             match flow.phase {
+                ApprovalPhase::Paused {
+                    reason: WorkHold::Stopping,
+                    gate: None,
+                } => {
+                    // The exclusive lease is unavailable until both worker and QA namespace leave.
+                    this.append_step(
+                        scope,
+                        WorkStep::Hold {
+                            reason: WorkHold::Stopped,
+                        },
+                    )?;
+                }
                 ApprovalPhase::Running => {
                     this.append_step(
                         scope,
@@ -516,7 +528,7 @@ impl TextWorkflow {
         Ok(directory)
     }
 
-    fn acquire(&self) -> Result<FileLease> {
+    fn acquire(&self) -> Result<fs::File> {
         let path = self.workspace()?.join(".text-owner");
         let file = match OpenOptions::new()
             .read(true)
@@ -538,11 +550,20 @@ impl TextWorkflow {
         if !current.file_type().is_file() || !opened.is_file() || !same_file(&opened, &current) {
             return Err(TextError::Source);
         }
-        match FileLease::acquire(file) {
-            Ok(owner) => Ok(owner),
-            Err(TryLockError::WouldBlock) => Err(TextError::Busy),
-            Err(TryLockError::Error(error)) => Err(error.into()),
+        // Namespace owners inherit a duplicate. Never unlock while such a child is alive.
+        // An unrelated fork briefly inherits close-on-exec descriptors. Bound the
+        // grace period on this blocking worker and still require an exclusive lock.
+        for attempt in 0..=10 {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if attempt < 10 => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(TryLockError::WouldBlock) => return Err(TextError::Busy),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
         }
+        Err(TextError::Busy)
     }
 
     pub(crate) fn running(&self, scope: Scope) -> Result<ProjectView> {

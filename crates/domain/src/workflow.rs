@@ -606,7 +606,13 @@ pub(crate) fn running_work(run: &IntakeRun) -> bool {
         || run.workflow.as_ref().is_some_and(|flow| {
             matches!(
                 flow.phase,
-                ApprovalPhase::Running | ApprovalPhase::Gate(_) | ApprovalPhase::Approved(_)
+                ApprovalPhase::Running
+                    | ApprovalPhase::Gate(_)
+                    | ApprovalPhase::Approved(_)
+                    | ApprovalPhase::Paused {
+                        reason: WorkHold::Stopping,
+                        ..
+                    }
             )
         })
 }

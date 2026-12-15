@@ -38,7 +38,12 @@ async fn write_input(stage: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 }
 
 fn sandbox(stage: &Path, build: bool, report_status: bool) -> Command {
-    sandbox_options(stage, build, report_status, false)
+    sandbox_options(
+        stage,
+        build,
+        report_status,
+        crate::TEXT_OWNER.try_with(|_| ()).is_ok(),
+    )
 }
 
 fn sandbox_options(stage: &Path, build: bool, report_status: bool, keep_lease: bool) -> Command {
@@ -148,12 +153,14 @@ async fn execute(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<NodeResult, NodeError> {
-    let output = process::run(child, &[], deadline, cancel)
-        .await
-        .map_err(|err| match err {
-            RunError::Spawn => NodeError::Unavailable,
-            RunError::Stopped => NodeError::Interrupted,
-        })?;
+    let output = match crate::TEXT_OWNER.try_with(|(file, _)| std::sync::Arc::clone(file)) {
+        Ok(owner) => process::run_leased(child, &owner, deadline, cancel).await,
+        Err(_) => process::run(child, &[], deadline, cancel).await,
+    }
+    .map_err(|err| match err {
+        RunError::Spawn => NodeError::Unavailable,
+        RunError::Stopped | RunError::Unreaped => NodeError::Interrupted,
+    })?;
     if cancel.is_cancelled() || Instant::now() > deadline {
         return Err(NodeError::Interrupted);
     }
@@ -351,7 +358,7 @@ pub(crate) async fn run_coda(
     }
     .map_err(|err| match err {
         RunError::Spawn => CodaError::Unavailable,
-        RunError::Stopped => CodaError::Interrupted,
+        RunError::Stopped | RunError::Unreaped => CodaError::Interrupted,
     })?;
     if report.stderr.starts_with(b"bwrap:") || report.stderr.starts_with(b"prlimit:") {
         return Err(CodaError::Unavailable);

@@ -322,6 +322,10 @@ impl Client {
                             && matches!(
                                 flow.phase,
                                 ApprovalPhase::Running
+                                    | ApprovalPhase::Paused {
+                                        reason: WorkHold::Stopping,
+                                        ..
+                                    }
                                     | ApprovalPhase::Gate(_)
                                     | ApprovalPhase::Approved(_)
                                     | ApprovalPhase::DeliveryUncertain(_)
