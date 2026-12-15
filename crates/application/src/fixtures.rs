@@ -1,7 +1,35 @@
-//! Invoice uses a separate synthetic repository and a dedicated journal.
+//! Invoice always has its own synthetic repository and exactly one journal authority.
 
 use super::*;
 use invoice::{Control, Decision, Invoice, Plan, Scenario};
+
+/// Accept an existing dedicated Invoice journal or the original common journal.
+/// New installations keep all workflows in one database for coherent backups.
+pub(super) fn journal(
+    root: &std::path::Path,
+    primary: &std::path::Path,
+    store: &Store,
+) -> Result<PathBuf, AppError> {
+    let events = store.invoice_events::<invoice::PlanEvent>()?;
+    invoice::validate_history(&events)?;
+    let dedicated = root.join("invoice.sqlite");
+    if dedicated.is_symlink() {
+        return Err(AppError::Storage);
+    }
+    if !dedicated.try_exists().map_err(|_| AppError::Storage)? {
+        return Ok(primary.to_owned());
+    }
+    let previous = Store::open(&dedicated)?.invoice_events::<invoice::PlanEvent>()?;
+    invoice::validate_history(&previous)?;
+    if !events.is_empty() && !previous.is_empty() {
+        return Err(AppError::Storage);
+    }
+    Ok(if events.is_empty() {
+        dedicated
+    } else {
+        primary.to_owned()
+    })
+}
 
 impl Client {
     async fn fixture<T: Send + 'static>(
@@ -9,15 +37,14 @@ impl Client {
         f: impl FnOnce(&Invoice) -> Result<T, invoice::InvoiceError> + Send + 'static,
     ) -> Result<T, AppError> {
         let keep_owner = Arc::clone(&self.session);
+        let cancel = self.cancellation.child_token();
         tokio::task::spawn_blocking(move || {
-            let root = keep_owner
-                .lock()
-                .map_err(|_| AppError::Storage)?
-                .owner
-                .root()
-                .to_owned();
-            let fixture = Invoice::open(&root.join("invoice.sqlite"), &root.join("invoice"))
-                .map_err(|_| AppError::Storage)?;
+            let fixture = {
+                let state = keep_owner.lock().map_err(|_| AppError::Storage)?;
+                Invoice::open(&state.invoice, &state.owner.root().join("invoice"))
+                    .map_err(|_| AppError::Storage)?
+                    .with_cancellation(cancel)
+            };
             f(&fixture).map_err(|_| AppError::Uncertain)
         })
         .await

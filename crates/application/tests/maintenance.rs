@@ -113,7 +113,7 @@ fn decision_replays_one_consumed_gate_and_hides_provider_metadata() -> TestResul
     let directory = tempfile::tempdir()?;
     let state = private_state(&directory)?;
     let root = state.as_path();
-    let database = root.join("atlas.sqlite");
+    let database = root.join("forgecrade.sqlite");
     let mut store = Store::open(&database)?;
     let now = now()?;
     let initial = store.fixture_request(&request()?, now)?;
@@ -236,5 +236,119 @@ fn an_open_desktop_owner_refuses_maintenance_without_mutating_the_bank() -> Test
     assert!(!state.join("forgecrade.sqlite").exists());
     drop(owner);
     assert_eq!(invoke(&state, &["inspect"], None, 0)?["runs"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn diagnostics_leave_an_authorized_pending_receipt_and_the_active_journal_unchanged() -> TestResult
+{
+    use forgecrade_application::{
+        CheckProfile, CommandScope, Digest, IntakeRequest, IntakeStatus, OperationId, Priority,
+        Profile, ProjectAction,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let live_db = state.join("forgecrade.sqlite");
+    let archive = invoke(&state, &["snapshot", "local"], None, 0)?;
+    let digest = archive["digest"].as_str().ok_or("archive digest missing")?;
+
+    let mut store = Store::open(&live_db)?;
+    let root = Digest::from_bytes([1; 32]);
+    let identity = Digest::from_bytes([2; 32]);
+    let at = now()?;
+    let project = store
+        .register_project(root, "Pending", identity, OperationId::new(), at, None)?
+        .id;
+    let scope = |version| CommandScope {
+        key: OperationId::new(),
+        project,
+        version,
+    };
+    store.append_project_event(
+        root,
+        &ProjectAction::Configure {
+            scope: scope(1),
+            profile: Profile::Test,
+        },
+        at,
+    )?;
+    let branch = "main".to_owned().try_into()?;
+    let sha = BASE.parse()?;
+    let view = store
+        .append_project_event(
+            root,
+            &ProjectAction::Start {
+                scope: scope(2),
+                request: IntakeRequest {
+                    branch,
+                    sha,
+                    profile: Profile::Test,
+                    request: "Synthetic request".into(),
+                    criteria: "Verify synthetic output".into(),
+                    question: String::new(),
+                    priority: Priority::Normal,
+                    seconds: 5,
+                },
+            },
+            at,
+        )?
+        .into_value();
+    let run = view.runs[0].id;
+    let approval = scope(3);
+    store.append_project_event(
+        root,
+        &ProjectAction::Authorize {
+            scope: approval,
+            run,
+            sha,
+            profile: CheckProfile::Test,
+        },
+        at,
+    )?;
+    drop(store);
+
+    let receipt = state.join(format!("forgecrade.sqlite.check-{}.json", approval.key));
+    let bytes = serde_json::to_vec(&json!({
+        "action": "result",
+        "root": root,
+        "project": project,
+        "run": run,
+        "sha": sha,
+        "authorization": approval.key,
+        "result": {"exit": 0, "durationMs": 51, "outcome": "passed"}
+    }))?;
+    std::fs::write(&receipt, &bytes)?;
+    let before = std::fs::read(&live_db)?;
+    assert_eq!(invoke(&state, &["inspect"], None, 0)?["runs"], json!([]));
+    assert_eq!(invoke(&state, &["plan-audit"], None, 0)?, json!([]));
+    assert_eq!(
+        invoke(&state, &["restore", "local", digest], None, 0)?["projects"],
+        0
+    );
+    assert_eq!(std::fs::read(&receipt)?, bytes);
+    assert_eq!(std::fs::read(&live_db)?, before);
+    assert!(!state.join("invoice.sqlite").exists());
+    assert!(!state.join("atlas.sqlite").exists());
+    let latest = Store::open(&live_db)?.read_project(root, project)?;
+    assert_eq!(latest.runs[0].status, IntakeStatus::Checking);
+    Ok(())
+}
+
+#[test]
+fn archive_restore_does_not_depend_on_the_active_sqlite_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let archive = invoke(&state, &["snapshot", "local"], None, 0)?;
+    let digest = archive["digest"].as_str().ok_or("archive digest missing")?;
+    let database = state.join("forgecrade.sqlite");
+    assert!(!database.exists());
+    std::fs::create_dir(&database)?;
+    // A live session cannot open this path. Restoration uses only the archive.
+    assert_eq!(
+        invoke(&state, &["restore", "local", digest], None, 0)?["digest"],
+        digest
+    );
+    assert!(database.is_dir());
     Ok(())
 }

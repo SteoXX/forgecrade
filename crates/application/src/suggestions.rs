@@ -139,7 +139,7 @@ impl Client {
             }) {
                 return Ok(());
             }
-            let path = receipt_path(state.owner.root(), observation.id);
+            let path = receipt_path(&state.database, observation.id);
             let event = ProjectAction::Suggested {
                 project,
                 run: run_id,
@@ -162,20 +162,20 @@ fn observed(p: &Planning, result: SuggestionResult, at: u64) -> SuggestionObserv
     }
 }
 
-fn receipt_path(parent: &std::path::Path, id: AttemptId) -> PathBuf {
-    parent.join(format!("forgecrade.sqlite.suggest-{id}.json"))
+fn receipt_path(database: &std::path::Path, id: AttemptId) -> PathBuf {
+    database.with_added_extension(format!("suggest-{id}.json"))
 }
 
 /// Observe confirmed responses even after an interrupted journal acknowledgement.
 /// A local attempt without evidence has no surviving owner at process startup.
-pub(super) fn recover(store: &mut Store, parent: &std::path::Path) -> Result<(), AppError> {
+pub(super) fn recover(store: &mut Store, database: &std::path::Path) -> Result<(), AppError> {
     for entry in store.projects()? {
         let root = entry.root.ok_or(AppError::Storage)?;
         for run in store.read_project(root, entry.id)?.runs {
             let Some(p) = run.planning.as_ref() else {
                 continue;
             };
-            let path = receipt_path(parent, p.id);
+            let path = receipt_path(database, p.id);
             let receipt = receipts::read::<ProjectAction>(&path, 16384)?;
             match receipt {
                 Some(

@@ -19,11 +19,8 @@ struct Binding {
 }
 
 impl Binding {
-    fn path(&self, parent: &Path) -> PathBuf {
-        parent.join(format!(
-            "forgecrade.sqlite.check-{}.json",
-            self.authorization
-        ))
+    fn path(&self, database: &Path) -> PathBuf {
+        database.with_added_extension(format!("check-{}.json", self.authorization))
     }
 
     fn result(&self, result: CheckResult) -> ProjectAction {
@@ -119,7 +116,7 @@ impl Client {
             result,
         };
         self.blocking(move |state| {
-            let path = receipt.binding.path(state.owner.root());
+            let path = receipt.binding.path(&state.database);
             receipts::write(&path, &receipt)?;
             receipts::acknowledge(
                 &mut state.store,
@@ -132,7 +129,7 @@ impl Client {
     }
 }
 
-pub(super) fn recover(store: &mut Store, parent: &Path) -> Result<(), AppError> {
+pub(super) fn recover(store: &mut Store, database: &Path) -> Result<(), AppError> {
     for project in store.projects()? {
         let root = project.root.ok_or(AppError::Storage)?;
         for run in store.read_project(root, project.id)?.runs {
@@ -146,7 +143,7 @@ pub(super) fn recover(store: &mut Store, parent: &Path) -> Result<(), AppError> 
                 sha: run.sha,
                 authorization,
             };
-            let path = binding.path(parent);
+            let path = binding.path(database);
             let result = match receipts::read::<Receipt>(&path, 4096)? {
                 Some(receipt) if receipt.binding == binding => Some(receipt.result),
                 Some(_) => return Err(AppError::Uncertain),

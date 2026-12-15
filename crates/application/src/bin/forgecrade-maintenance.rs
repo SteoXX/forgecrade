@@ -231,21 +231,18 @@ fn decision_from(input: impl Read) -> Result<FixtureDecision> {
     Ok(decision)
 }
 
-async fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
+fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
     // Parse the full decision before holding the exclusive desktop state lock.
     let decision = matches!(&operation, Operation::Decision)
         .then(|| decision_from(io::stdin().lock()))
         .transpose()?;
-    let client = match root {
-        Some(path) => {
-            let path = std::path::absolute(path).map_err(|_| Refusal::InvalidInput)?;
-            Client::open_at(path).await?
-        }
-        None => Client::open().await?,
+    let root = match root {
+        Some(path) => std::path::absolute(path).map_err(|_| Refusal::InvalidInput)?,
+        None => forgecrade_platform::data_root().map_err(|_| Refusal::StateUnavailable)?,
     };
     Ok(match operation {
         Operation::Inspect => {
-            let state = client.atlas_inspect().await?;
+            let state = Client::atlas_inspect_at(&root)?;
             Report::Atlas(AtlasReport {
                 project_id: state.project_id,
                 runs: state.runs.into_iter().map(AtlasRun::from).collect(),
@@ -253,13 +250,10 @@ async fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
             })
         }
         Operation::Decision => Report::Decision(
-            client
-                .atlas_decide(decision.ok_or(Refusal::InvalidInput)?)
-                .await?
-                .into(),
+            Client::atlas_decide_at(&root, decision.ok_or(Refusal::InvalidInput)?)?.into(),
         ),
         Operation::PlanAudit => {
-            let audit = client.invoice_audit().await?;
+            let audit = Client::invoice_audit_at(&root)?;
             Report::PlanAudit(
                 audit
                     .into_iter()
@@ -271,9 +265,9 @@ async fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
                     .collect(),
             )
         }
-        Operation::BackupCheck => Report::Sqlite(client.backup_check().await?.into()),
+        Operation::BackupCheck => Report::Sqlite(Client::backup_check_at(&root)?.into()),
         Operation::Snapshot => {
-            let summary = client.archive_capture().await?;
+            let summary = Client::archive_capture_at(&root)?;
             Report::Snapshot(CaptureSummary {
                 version: summary.version,
                 digest: summary.digest,
@@ -281,7 +275,7 @@ async fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
             })
         }
         Operation::Restore(digest) => {
-            let report = client.archive_restore(digest).await?;
+            let report = Client::archive_restore_at(&root, digest)?;
             Report::Restored(RestoreSummary {
                 version: report.version,
                 digest: report.digest,
@@ -294,14 +288,13 @@ async fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
     })
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let result = match parse(&args) {
         Ok(Invocation::Help) => {
             return ExitCode::from(u8::from(io::stdout().write_all(USAGE.as_bytes()).is_err()));
         }
-        Ok(Invocation::Run { root, operation }) => run(root, operation).await,
+        Ok(Invocation::Run { root, operation }) => run(root, operation),
         Err(reason) => Err(reason),
     };
     let (output, status) = match result {

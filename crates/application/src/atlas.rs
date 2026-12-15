@@ -60,55 +60,40 @@ fn observe(path: &Path, run: &FixtureRun) -> FixtureObservation {
     }
 }
 
-fn existing_atlas(root: &Path) -> Result<Option<Store>, AppError> {
-    let path = root.join("atlas.sqlite");
-    match fs::symlink_metadata(&path) {
-        Ok(info) if info.file_type().is_file() => Ok(Some(Store::open(&path)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => Err(AppError::Storage),
-    }
-}
-
 impl Client {
-    /// Reads existing Atlas fixture history without seeding, dispatch, or reconciliation.
-    pub async fn atlas_inspect(&self) -> Result<FixtureProjection, AppError> {
-        self.blocking(|state| match existing_atlas(state.owner.root())? {
-            Some(mut atlas) => Ok(atlas.fixture_projection(PROJECT)?),
-            None => Ok(state.store.fixture_projection(PROJECT)?),
+    /// Reads a verified copy of Atlas history while holding the maintenance lock.
+    ///
+    /// An absent primary database represents an empty bank. Inspection does not
+    /// start the desktop session, reconcile receipts or initialize a fixture.
+    pub fn atlas_inspect_at(root: &Path) -> Result<FixtureProjection, AppError> {
+        archive::inspect_store(root, |store| match store {
+            Some(store) => Ok(store.fixture_projection(PROJECT)?),
+            None => Ok(FixtureProjection {
+                project_id: PROJECT,
+                runs: Vec::new(),
+                events: Vec::new(),
+            }),
         })
-        .await
     }
 
-    /// Consumes an existing Atlas fixture decision and preserves its operator-supplied key.
-    ///
-    /// The decision must identify the local Atlas scope and exact original gate.
-    /// This action records a local result only. It never initializes the fixture or dispatches work.
-    pub async fn atlas_decide(&self, decision: FixtureDecision) -> Result<FixtureRun, AppError> {
+    /// Consumes an existing Atlas gate without starting the desktop session.
+    pub fn atlas_decide_at(root: &Path, decision: FixtureDecision) -> Result<FixtureRun, AppError> {
         if decision.project_id != PROJECT {
             return Err(AppError::Stale);
         }
-        let current = self
-            .blocking(move |state| {
-                let at = now()?;
-                match existing_atlas(state.owner.root())? {
-                    Some(mut atlas) => Ok(atlas.fixture_decide(&decision, at)?),
-                    None => Ok(state.store.fixture_decide(&decision, at)?),
-                }
-            })
-            .await?;
-        self.changed();
-        Ok(current)
+        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let database = receipts::database(owner.root())?;
+        if !archive::regular_present(&database)? {
+            return Err(AppError::Stale);
+        }
+        Ok(Store::open(&database)?.fixture_decide(&decision, now()?)?)
     }
 
     /// Initialize or observe the three synthetic tasks. Never resubmit a claimed run.
     pub async fn atlas(&self) -> Result<FixtureProjection, AppError> {
         self.blocking(|state| {
             let root = state.owner.root();
-            let database = root.join("atlas.sqlite");
-            if database.is_symlink() {
-                return Err(AppError::Storage);
-            }
-            let mut store = Store::open(&database)?;
+            let store = &mut state.store;
             for (id, task) in [
                 ("run-048", FixtureTask::ExportOrders),
                 ("run-047", FixtureTask::ThemeTokens),

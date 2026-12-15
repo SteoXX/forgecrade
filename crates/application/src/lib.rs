@@ -174,6 +174,8 @@ fn now() -> Result<u64, AppError> {
 
 struct Session {
     owner: Instance,
+    database: PathBuf,
+    invoice: PathBuf,
     store: Store,
     selected: Option<ProjectId>,
     checks_available: bool,
@@ -202,17 +204,17 @@ impl Client {
         let (mut session, text) = tokio::task::spawn_blocking(move || {
             let owner = Instance::acquire(&root).map_err(|_| AppError::Locked)?;
             let root = owner.root().to_path_buf();
-            let database = root.join("forgecrade.sqlite");
-            if database.is_symlink() {
-                return Err(AppError::Storage);
-            }
+            let database = receipts::database(&root)?;
             let mut store = Store::open(&database)?;
-            checks::recover(&mut store, &root)?;
-            suggestions::recover(&mut store, &root)?;
-            let text = TextWorkflow::new(database, root);
+            let invoice = fixtures::journal(&root, &database, &store)?;
+            checks::recover(&mut store, &database)?;
+            suggestions::recover(&mut store, &database)?;
+            let text = TextWorkflow::new(database.clone(), root);
             Ok::<_, AppError>((
                 Session {
                     owner,
+                    database,
+                    invoice,
                     store,
                     selected: None,
                     checks_available: false,

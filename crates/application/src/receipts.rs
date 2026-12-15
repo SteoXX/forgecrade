@@ -52,3 +52,36 @@ pub(super) fn acknowledge(
     }
     Err(AppError::Uncertain)
 }
+
+/// Resolve one name inside the selected private directory. An operator can put an
+/// offline copy of a legacy state directory here without renaming any sidecars.
+pub(super) fn database(root: &Path) -> Result<PathBuf, AppError> {
+    let legacy = root.join("state.sqlite");
+    let native = root.join("forgecrade.sqlite");
+    let present = |file: &Path| match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(AppError::Storage),
+    };
+    let (active, inactive) = match (present(&legacy)?, present(&native)?) {
+        (true, true) => return Err(AppError::Storage),
+        (true, false) => (legacy, "forgecrade.sqlite"),
+        _ => (native, "state.sqlite"),
+    };
+    for entry in fs::read_dir(root).map_err(|_| AppError::Storage)? {
+        let entry = entry.map_err(|_| AppError::Storage)?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(inactive)
+            .is_some_and(|suffix| {
+                suffix.starts_with(".check-")
+                    || suffix.starts_with(".suggest-")
+                    || matches!(suffix, "-wal" | "-shm" | "-journal")
+            })
+        {
+            return Err(AppError::Uncertain);
+        }
+    }
+    Ok(active)
+}

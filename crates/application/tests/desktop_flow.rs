@@ -381,7 +381,7 @@ async fn local_planner_requires_bound_confirmation_and_a_separate_delivery_decis
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn invoice_fixture_has_a_separate_database_and_decisions_are_durable() {
+async fn invoice_fixture_remains_separate_from_projects_and_decisions_are_durable() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app");
     let client = Client::open_at(root.clone()).await.unwrap();
@@ -557,8 +557,8 @@ async fn restart_consumes_only_a_matching_check_receipt_and_never_redispatches()
     for confirmed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (root, view) = interrupted_request(&dir).await;
-        let mut store =
-            forgecrade_persistence::Store::open(&root.join("forgecrade.sqlite")).unwrap();
+        fs::rename(root.join("forgecrade.sqlite"), root.join("state.sqlite")).unwrap();
+        let mut store = forgecrade_persistence::Store::open(&root.join("state.sqlite")).unwrap();
         let digest = store.projects().unwrap()[0].root.unwrap();
         let scope = scope(&view);
         let run = &view.runs[0];
@@ -572,7 +572,7 @@ async fn restart_consumes_only_a_matching_check_receipt_and_never_redispatches()
             .append_project_event(digest, &event, now_ms())
             .unwrap();
         drop(store);
-        let path = root.join(format!("forgecrade.sqlite.check-{}.json", scope.key));
+        let path = root.join(format!("state.sqlite.check-{}.json", scope.key));
         if confirmed {
             let mut receipt = serde_json::json!({"action":"result","project":view.id,"run":run.id,
                 "authorization":scope.key, "root":digest,"sha":"a".repeat(40),
@@ -694,4 +694,23 @@ async fn restart_fences_planning_receipts_and_never_resubmits_a_missing_turn() {
             Some(after)
         );
     }
+}
+
+#[tokio::test]
+async fn mixed_legacy_and_native_journals_are_refused_before_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("private");
+    drop(Client::open_at(root.clone()).await.unwrap());
+    let sidecar = root.join("state.sqlite.suggest-unknown.json");
+    fs::write(&sidecar, b"{}").unwrap();
+    assert!(matches!(
+        Client::open_at(root.clone()).await,
+        Err(AppError::Uncertain)
+    ));
+    assert!(sidecar.is_file());
+    fs::copy(root.join("forgecrade.sqlite"), root.join("state.sqlite")).unwrap();
+    assert!(matches!(
+        Client::open_at(root).await,
+        Err(AppError::Storage)
+    ));
 }
