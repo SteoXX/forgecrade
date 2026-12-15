@@ -105,10 +105,54 @@ impl Client {
         });
     }
 
+    /// Only a fresh explicit authorization can create a desktop T3 run.
+    pub async fn invoice_offline(
+        &self,
+        bundle: PathBuf,
+        limits: invoice::Limits,
+    ) -> Result<Option<Plan>, AppError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return self
+            .fixture(move |invoice| {
+                let rt = tokio::runtime::Handle::current();
+                invoice::OfflineInvoice::authorize(invoice.clone(), bundle, limits, &rt)?
+                    .drive(&rt)
+                    .map(Some)
+            })
+            .await;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (bundle, limits);
+            Err(AppError::Unavailable)
+        }
+    }
+
+    /// Check consent for the exact displayed seed, independently of historical reads.
+    pub async fn invoice_authorized(&self, seed: invoice::Seed) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return self
+            .fixture(move |invoice| {
+                Ok(invoice.authorized_offline()
+                    && invoice.snapshot()?.is_some_and(|p| p.seed == seed))
+            })
+            .await
+            .unwrap_or(false);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = seed;
+            false
+        }
+    }
+
     /// Apply a control bound to the fixture run.
     pub async fn invoice_control(&self, command: Control) -> Result<Option<Plan>, AppError> {
         let (plan, resume) = self
             .fixture(move |invoice| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if invoice.authorized_offline() {
+                    let plan = invoice.control_offline(command)?;
+                    return Ok((plan, false));
+                }
                 let plan = invoice.control(command)?;
                 Ok((
                     plan,
@@ -124,8 +168,17 @@ impl Client {
 
     /// Record a candidate-bound fixture decision.
     pub async fn invoice_decide(&self, decision: Decision) -> Result<Option<Plan>, AppError> {
-        self.fixture(move |invoice| invoice.decide(decision).map(Some))
-            .await
+        self.fixture(move |invoice| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if invoice.authorized_offline() {
+                let rt = tokio::runtime::Handle::current();
+                return invoice::OfflineInvoice::reopen(invoice.clone(), &rt)?
+                    .decide(&rt, decision)
+                    .map(Some);
+            }
+            invoice.decide(decision).map(Some)
+        })
+        .await
     }
 }
 

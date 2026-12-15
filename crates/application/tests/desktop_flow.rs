@@ -1788,3 +1788,48 @@ async fn offline_invoice_fences_cancel_and_exhaustion_before_the_second_wave()
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_invoice::{Choice, Decision, Limits, Status};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("state");
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    let client = Client::open_at(root.clone()).await?;
+    let gate = client
+        .invoice_offline(
+            bundle.into(),
+            Limits {
+                turns: 4,
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or("plan")?;
+    assert_eq!(gate.status, Status::AwaitingApproval);
+    assert_eq!(gate.turns, 4);
+    let before = client.invoice_audit().await?;
+    drop(client);
+    let client = Client::open_at(root.clone()).await?;
+    assert_eq!(client.invoice_snapshot().await?, Some(gate.clone()));
+    assert_eq!(client.invoice_audit().await?, before);
+    assert!(client.invoice_authorized(gate.seed.clone()).await);
+    let mut other = gate.seed.clone();
+    other.limits = Some(Limits::default());
+    assert!(!client.invoice_authorized(other).await);
+    let decision = Decision {
+        gate: gate.gate.clone().unwrap(),
+        choice: Choice::Approve,
+    };
+    let done = client.invoice_decide(decision).await?.unwrap();
+    assert_eq!(done.integrated_sha, gate.candidate.map(|c| c.sha));
+    assert_eq!(done.turns, 4);
+    assert_eq!(done.reviews, gate.reviews);
+    drop(client);
+    let reopened = Client::open_at(root).await?;
+    assert_eq!(reopened.invoice_snapshot().await?, Some(done));
+    Ok(())
+}

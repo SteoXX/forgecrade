@@ -1,5 +1,4 @@
-//! A fresh, networkless Invoice authority. There is deliberately no constructor
-//! from a journal path, historical run identifier or restored archive.
+//! Networkless Invoice authority. Historical journals alone cannot authorize turns.
 use super::*;
 use crate::{CandidateReview, Module, Oid, Runtime, Turn};
 use forgecrade_t3::{
@@ -11,16 +10,123 @@ use tokio::runtime::Handle;
 
 type Peer = T3Adapter<OfflineT3Session>;
 
-/// One disposable Invoice scheduler bound to a verified synthetic T3 peer.
-/// Its controls cannot be used with a desktop or historical database.
+/// One Invoice scheduler bound to a verified synthetic T3 peer.
 pub struct OfflineInvoice {
-    state: tempfile::TempDir,
+    _temporary: Option<tempfile::TempDir>,
     invoice: Invoice,
     check: OfflineCheck,
     run: Uuid,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    version: u8,
+    release: String,
+    database: PathBuf,
+    workspace: PathBuf,
+    bundle: PathBuf,
+    seed: Seed,
+}
+
+impl Invoice {
+    fn binding(&self) -> Result<Binding> {
+        let file = self.workspace.join("offline-invoice-v1.json");
+        let meta = std::fs::symlink_metadata(&file)?;
+        if !meta.is_file() || meta.len() > 32768 || self.workspace.canonicalize()? != self.workspace
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        let binding: Binding =
+            serde_json::from_slice(&std::fs::read(file)?).map_err(|_| InvoiceError::Conflict)?;
+        if binding.version != 1
+            || binding.release != "0.1.16"
+            || binding.database != self.database
+            || binding.workspace != self.workspace
+            || binding.seed.runtime != Some(Runtime::T3)
+            || self.snapshot()?.as_ref().map(|plan| &plan.seed) != Some(&binding.seed)
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        Ok(binding)
+    }
+
+    /// Check the private, run-specific consent record without launching a peer.
+    pub fn authorized_offline(&self) -> bool {
+        self.binding().is_ok()
+    }
+
+    /// Record a control for this exact authorized run without starting a peer.
+    ///
+    /// # Errors
+    /// Rejects unbound runs or mismatched controls.
+    pub fn control_offline(&self, command: Control) -> Result<Plan> {
+        let binding = self.binding()?;
+        self.control_with(command, |plan| {
+            if plan.seed == binding.seed {
+                Ok(())
+            } else {
+                Err(InvoiceError::Conflict)
+            }
+        })
+    }
+}
+
 impl OfflineInvoice {
+    /// Authorize a fresh desktop profile after staging the pinned bundle.
+    ///
+    /// # Errors
+    /// Refuses adoption and fails closed if the consent record cannot be synced.
+    pub fn authorize(
+        invoice: Invoice,
+        bundle: PathBuf,
+        limits: Limits,
+        rt: &Handle,
+    ) -> Result<Self> {
+        let bundle = bundle.canonicalize()?;
+        let check = rt
+            .block_on(OfflineCheck::prepare(bundle.clone(), &invoice.cancel))
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let profile = Self::initialize(invoice, check, limits, None)?;
+        let invoice = &profile.invoice;
+        let binding = Binding {
+            version: 1,
+            release: "0.1.16".into(),
+            database: invoice.database.clone(),
+            workspace: invoice.workspace.clone(),
+            bundle,
+            seed: profile.snapshot()?.seed,
+        };
+        let mut file = tempfile::NamedTempFile::new_in(&invoice.workspace)?;
+        serde_json::to_writer(&mut file, &binding).map_err(|_| InvoiceError::Conflict)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(invoice.workspace.join("offline-invoice-v1.json"))
+            .map_err(|err| err.error)?;
+        std::fs::File::open(&invoice.workspace)?.sync_all()?;
+        invoice.binding()?;
+        Ok(profile)
+    }
+
+    /// Revalidate the original consent and bundle without issuing a new turn.
+    ///
+    /// # Errors
+    /// Rejects historical journals, changed bindings and unverified tools.
+    pub fn reopen(invoice: Invoice, rt: &Handle) -> Result<Self> {
+        let binding = invoice.binding()?;
+        let check = rt
+            .block_on(OfflineCheck::prepare(binding.bundle, &invoice.cancel))
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        if invoice.binding()?.seed != binding.seed {
+            return Err(InvoiceError::Conflict);
+        }
+        Ok(Self {
+            invoice,
+            run: binding.seed.run,
+            check,
+            _temporary: None,
+        })
+    }
+
     /// Create a new journal and seed, without dispatching a turn.
     ///
     /// # Errors
@@ -32,6 +138,19 @@ impl OfflineInvoice {
             .tempdir_in("/tmp")?;
         let invoice = Invoice::open(&state.path().join("plan.sqlite"), state.path())?
             .with_cancellation(cancel);
+        Self::initialize(invoice, check, limits, Some(state))
+    }
+
+    fn initialize(
+        invoice: Invoice,
+        check: OfflineCheck,
+        limits: Limits,
+        temporary: Option<tempfile::TempDir>,
+    ) -> Result<Self> {
+        limits.validate()?;
+        if invoice.snapshot()?.is_some() {
+            return Err(InvoiceError::Conflict);
+        }
         let base_sha = invoice.repo()?.seed(&|| invoice.authority())?;
         let run = Uuid::new_v4();
         invoice.update(|current, _| {
@@ -52,7 +171,7 @@ impl OfflineInvoice {
             })])
         })?;
         Ok(Self {
-            state,
+            _temporary: temporary,
             invoice,
             check,
             run,
@@ -101,7 +220,7 @@ impl OfflineInvoice {
     fn verify_turns(&self, rt: &Handle, plan: &Plan) -> Result<()> {
         let cancel = &self.invoice.cancel;
         let peer = rt
-            .block_on(self.check.invoice_adapter(&self.state, cancel))
+            .block_on(self.check.invoice_adapter(&self.invoice.workspace, cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
         let result = (|| {
             let verify = |role: &str, turn: &Turn, output: &str| {
@@ -232,7 +351,10 @@ impl OfflineInvoice {
         }
         invoice.authority()?;
         let peer = rt
-            .block_on(self.check.invoice_adapter(&self.state, &invoice.cancel))
+            .block_on(
+                self.check
+                    .invoice_adapter(&invoice.workspace, &invoice.cancel),
+            )
             .map_err(|_| InvoiceError::ExternalRuntime)?;
         let mut owned = None;
         let result = self.waves(rt, &peer, &mut owned);
@@ -499,7 +621,7 @@ mod tests {
             let sha = gate.candidate_sha.unwrap();
             let before = profile.invoice.audit().unwrap();
             let diff = profile.diff().unwrap().unwrap();
-            let state = profile.state.path();
+            let state = profile.invoice.workspace.as_path();
             let hash = sha.to_string();
             let object = state
                 .join("repo/.git/objects")

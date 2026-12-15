@@ -26,6 +26,7 @@ enum Action {
     Read,
     Reconcile,
     Run(Scenario),
+    Offline(std::path::PathBuf),
     Control(Control),
     Decide(Box<Decision>),
 }
@@ -233,6 +234,23 @@ pub(crate) fn Invoice(
             }
         }
     });
+    let bound = use_resource(move || {
+        let client = client();
+        let seed = plan
+            .read()
+            .as_ref()
+            .filter(|p| p.seed.runtime.is_some())
+            .map(|p| p.seed.clone());
+        async move {
+            if let (Some(handle), Some(seed)) = (client, seed)
+                && handle.invoice_authorized(seed.clone()).await
+            {
+                Some(seed)
+            } else {
+                None
+            }
+        }
+    });
     let supported = client
         .read()
         .as_ref()
@@ -339,6 +357,7 @@ pub(crate) fn Invoice(
                             submit,
                             pending,
                             control_pending: command_pending,
+                            bound: bound.read().as_ref().and_then(Option::as_ref)==Some(&current.seed),
                             time: time(),
                             supported,
                             log,
@@ -369,6 +388,16 @@ pub(crate) fn Invoice(
                             onclick: move |_| submit.call(Action::Run(scenario())),
                             Icon { glyph: Glyph::Workflow } "Avvia piano locale"
                         }
+                        if supported && forgecrade_application::T3Diagnostic::SUPPORTED && scenario()==Scenario::Standard {
+                            button {r#type:"button",class:"btn",disabled:pending,onclick:move |_|{
+                                spawn(async move{
+                                    if confirm("Autorizza Invoice T3 offline","Solo fixture sintetica e peer isolato senza rete. Massimo 4 turni, 2 in parallelo, 5 minuti. Il consenso vale solo per questo piano.".to_string()).await
+                                    && let Some(bundle)=crate::projects::choose_directory("Seleziona T3 Code 0.1.16 per Invoice").await{
+                                        submit.call(Action::Offline(bundle));
+                                    }
+                                });
+                            },"Avvia Invoice T3 offline"}
+                        }
                     }
                 }
             }
@@ -381,6 +410,17 @@ async fn apply(client: &Client, action: Action) -> Result<Option<Plan>, AppError
     match action {
         Action::Read => client.invoice_snapshot().await,
         Action::Reconcile => client.invoice_reconcile().await,
+        Action::Offline(bundle) => {
+            client
+                .invoice_offline(
+                    bundle,
+                    forgecrade_application::invoice::Limits {
+                        turns: 4,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
         Action::Run(scenario) => client.invoice_run(scenario).await,
         Action::Control(control) => client.invoice_control(control).await,
         Action::Decide(decision) => client.invoice_decide(*decision).await,
@@ -397,6 +437,7 @@ struct Panel {
     control_pending: bool,
     time: Option<u64>,
     supported: bool,
+    bound: bool,
     log: Resource<AuditView>,
     changes: Resource<DiffView>,
 }
@@ -409,6 +450,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
         control_pending,
         time,
         supported,
+        bound,
         log,
         changes,
     } = panel;
@@ -423,7 +465,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
     let history = log.read();
     let (label, tone) = plan_status(plan);
     let local = plan.seed.runtime.is_none();
-    let controls_available = local
+    let controls_available = (local || bound)
         && matches!(
             plan.status,
             Status::Running | Status::Reserved | Status::Cancelling | Status::AwaitingApproval
@@ -443,7 +485,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
         div { class: "between",
             div {
                 div { class: "eyebrow muted", if local {"Invoice Toy / Worker locali"} else {"Invoice Toy / T3"} }
-                if !local {p {role:"status", "Piano T3 in sola lettura. Esecuzione e decisioni richiedono un adapter qualificato."}}
+                if !local && !bound {p {role:"status", "Piano T3 in sola lettura. Esecuzione e decisioni richiedono un adapter qualificato."}}
                 h2 { "Calcolo della fattura" }
             }
             Badge { label, tone }
@@ -566,7 +608,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
         if let Some(gate) = &plan.gate {
             Gate {
                 gate: gate.clone(),
-                enabled: local && !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
+                enabled: (local || bound) && !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
                 approve_enabled: clear_to_approve,
                 time,
                 submit,

@@ -112,7 +112,7 @@ impl OfflineCheck {
     }
 
     /// Open the pinned networkless peer for an isolated Invoice scheduler.
-    /// The caller retains its temporary workspace until shutdown is confirmed.
+    /// The caller retains its private workspace until shutdown is confirmed.
     ///
     /// # Errors
     ///
@@ -120,7 +120,7 @@ impl OfflineCheck {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub async fn invoice_adapter(
         &self,
-        state: &tempfile::TempDir,
+        state: &std::path::Path,
         cancel: &CancellationToken,
     ) -> Result<crate::T3Adapter<crate::OfflineT3Session>, crate::ProviderError> {
         linux::invoice_adapter(&self.staged, state, cancel).await
@@ -346,11 +346,11 @@ mod linux {
 
     pub(super) async fn invoice_adapter(
         files: &PreparedFiles,
-        state: &tempfile::TempDir,
+        state: &Path,
         cancel: &CancellationToken,
     ) -> Result<T3Adapter<OfflineT3Session>, ProviderError> {
         let session =
-            OfflineT3Session::launch_prepared(state.path(), files, cancel, FixtureProfile::Invoice)
+            OfflineT3Session::launch_prepared(state, files, cancel, FixtureProfile::Invoice)
                 .await?;
         let journal = session.journal.clone();
         let trees = session.worktrees().to_owned();
@@ -358,7 +358,7 @@ mod linux {
             session,
             journal,
             trees,
-            verifier(state.path().join("repo"), cancel),
+            verifier(state.join("repo"), cancel),
         ))
     }
 
@@ -674,7 +674,7 @@ mod linux {
         .map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
-            invoice_adapter(files, &fixture_ref.state, cancel)
+            invoice_adapter(files, fixture_ref.state.path(), cancel)
                 .await
                 .map_err(adapter_failure(stage))
         };
