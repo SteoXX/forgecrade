@@ -392,7 +392,43 @@ fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
     assert_eq!(audit.as_array().unwrap().last().unwrap()["detail"], "pause");
     let other = tempfile::tempdir()?;
     let reduced = json!({"concurrency":1,"turns":1,"durationMs":300000});
-    let limited = invoke(&private_state(&other)?, &["plan-start"], Some(&reduced), 0)?;
-    assert!(limited["limit"].is_string());
+    let other_root = private_state(&other)?;
+    let limited = invoke(&other_root, &["plan-start"], Some(&reduced), 0)?;
+    assert_eq!(limited["limit"], "turns");
+    let audit = invoke(&other_root, &["plan-audit"], None, 0)?;
+    assert!(
+        audit
+            .as_array()
+            .ok_or("missing budget events")?
+            .iter()
+            .any(|event| event["detail"] == "turns")
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn planner_audit_preserves_choices_and_excludes_gate_payloads() -> TestResult {
+    for choice in ["approve", "reject"] {
+        let dir = tempfile::tempdir()?;
+        let root = private_state(&dir)?;
+        let plan = invoke(&root, &["plan"], None, 0)?;
+        let decision = json!({"gate":plan["gate"], "choice":choice});
+        invoke(&root, &["plan-decision"], Some(&decision), 0)?;
+        let audit = invoke(&root, &["plan-audit"], None, 0)?;
+        let events = audit.as_array().ok_or("missing audit events")?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["detail"] == choice)
+                .count(),
+            1
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("gate").is_none() && event.get("actor").is_none())
+        );
+    }
     Ok(())
 }
