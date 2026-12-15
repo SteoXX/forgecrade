@@ -117,13 +117,6 @@ struct AtlasReport {
 }
 
 #[derive(Serialize)]
-struct PlanAudit {
-    sequence: u64,
-    at: u64,
-    kind: forgecrade_application::invoice::EventKind,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VerifiedSqlite {
     schema_version: u32,
@@ -171,7 +164,7 @@ struct RestoreSummary {
 enum Report {
     Atlas(AtlasReport),
     Decision(AtlasRun),
-    PlanAudit(Vec<PlanAudit>),
+    PlanAudit(Vec<forgecrade_application::invoice::AuditEntry>),
     Sqlite(VerifiedSqlite),
     Snapshot(CaptureSummary),
     Restored(RestoreSummary),
@@ -252,19 +245,7 @@ fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
         Operation::Decision => Report::Decision(
             Client::atlas_decide_at(&root, decision.ok_or(Refusal::InvalidInput)?)?.into(),
         ),
-        Operation::PlanAudit => {
-            let audit = Client::invoice_audit_at(&root)?;
-            Report::PlanAudit(
-                audit
-                    .into_iter()
-                    .map(|event| PlanAudit {
-                        sequence: event.sequence,
-                        at: event.at,
-                        kind: event.kind,
-                    })
-                    .collect(),
-            )
-        }
+        Operation::PlanAudit => Report::PlanAudit(Client::invoice_audit_at(&root)?),
         Operation::BackupCheck => Report::Sqlite(Client::backup_check_at(&root)?.into()),
         Operation::Snapshot => {
             let summary = Client::archive_capture_at(&root)?;
