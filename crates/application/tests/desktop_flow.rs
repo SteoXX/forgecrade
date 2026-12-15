@@ -1528,6 +1528,11 @@ async fn cancelled_t3_accepts_only_its_late_receipt_across_two_reopens() {
     client.execute(Command::Select(pending.id)).await.unwrap();
     let run = &pending.runs[0];
     let attempt = run.planning.as_ref().unwrap().id;
+    fs::rename(
+        dir.path().join("Città di prova/Receipt"),
+        dir.path().join("moved-receipt"),
+    )
+    .unwrap();
     let cancelled = client
         .execute_for(&pending, Command::CancelPlanner(run.id, attempt))
         .await

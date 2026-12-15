@@ -312,6 +312,18 @@ impl Session {
         if project.version != scope.version && !matches!(command, Command::Pause(_)) {
             return Err(AppError::Stale);
         }
+        if let Command::CancelPlanner(run, attempt) = command {
+            self.store.append_project_event(
+                root,
+                &ProjectAction::CancelPlanner {
+                    scope,
+                    run,
+                    attempt,
+                },
+                now()?,
+            )?;
+            return Ok(Prepared::Recorded);
+        }
         if let Command::Pause(run) = command {
             return Ok(Prepared::Workflow(
                 root,
@@ -364,11 +376,6 @@ impl Session {
                 let job = suggestions::reserve(&mut self.store, repo, &entry, scope, run, bundle)?;
                 return Ok(Prepared::Planning(Box::new(job)));
             }
-            Command::CancelPlanner(run, attempt) => ProjectAction::CancelPlanner {
-                scope,
-                run,
-                attempt,
-            },
             Command::Launch(id) | Command::ConfirmLaunch(id, _) => {
                 let confirmation = if let Command::ConfirmLaunch(_, confirm) = command {
                     Some(confirm)
