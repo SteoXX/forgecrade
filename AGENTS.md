@@ -1,20 +1,9 @@
-@/home/stefano/.codex/RTK.md
+# ForgeCrade
 
-# Istruzioni di progetto
+Leggi [stato](docs/STATUS.md), [runbook](docs/ORCHESTRATOR.md) e [regole Rust](docs/agents/rust.md) prima di intervenire. Per la migrazione verifica [progressi](docs/migration/PROGRESS.md), Git e [matrice](docs/migration/PARITY-MATRIX.md). La specifica v1.1, se disponibile in una copia privata autorizzata, resta un riferimento funzionale. L'allegato non avvia milestone.
 
-Consulta le sezioni pertinenti della [specifica v1.1](docs/SPECIFICATION.md).
-Le milestone e le istruzioni operative nell'allegato descrivono il piano di lavoro.
-Avvia solo le attività richieste. Usa fixture sintetiche e tieni dati e segreti fuori da log e artefatti.
-Richiedi approvazione esplicita per azioni rischiose, provider reali, push, PR, merge e deploy.
-
-## Skill locali
-
-Apri il relativo `SKILL.md` prima del lavoro indicato. Combina le skill quando serve.
-
-- [$vercel-react-best-practices](.agents/skills/vercel-react-best-practices/SKILL.md) per implementare, rifattorizzare o rivedere componenti React/Vite, caricamento dati, rendering e bundle.
-- [$design-taste-frontend](.agents/skills/design-taste-frontend/SKILL.md) per progettare dashboard e landing page e per la review visiva e di accessibilità delle schermate.
-- [$playwright-cli](.agents/skills/playwright-cli/SKILL.md) per ispezionare il browser, acquisire screenshot e riprodurre flussi. Mantieni i test di regressione ripetibili nella repo con Playwright Test.
-- [$factory-backend](.agents/skills/factory-backend/SKILL.md) per API Fastify, contratti, adapter T3 Code, approvazioni, persistenza e recupero dopo il riavvio.
-
-Verifica i cambiamenti con i controlli disponibili e indica quelli non eseguiti.
-Per aggiornare le skill segui il [registro delle fonti e delle revisioni](docs/SKILL-SOURCES.md).
+- Lavora solo sull'incarico ricevuto e preserva le modifiche locali. Usa dati sintetici e directory temporanee private. Tieni percorsi, dati di progetto e segreti fuori da log e artefatti. Richiedi approvazione esplicita per azioni rischiose, provider reali, push, PR, merge e deploy.
+- Usa Rust 2024, il toolchain fissato e Cargo.lock. Dioxus Desktop chiama il client applicativo in-process. Non aggiungere un frontend web, un launcher Node o Python, un listener locale o un fallback che aggiri l'isolamento.
+- Apri i relativi `SKILL.md` in [.agents/skills](.agents/skills) prima del lavoro. Usa `factory-backend` per contratti, motore, persistenza, recovery, Git e T3. Per Dioxus usa `design-taste-frontend`, `idiomatic-rust` e `async-rust`. Per i port usa `port-to-rust` e la guida specifica del linguaggio di origine. Abbina le skill Rust pertinenti a tipi, ownership, errori, concorrenza, Serde, osservabilità, prestazioni, testing, review, dipendenze e documentazione.
+- Esegui i [controlli](docs/TESTING.md). Riporta prove non eseguite, esclusioni, piattaforme effettive e limiti. Le prove visive riguardano la finestra nativa in una sessione isolata. I componenti in `legacy/` sono riferimenti temporanei. Mantienili fuori dal prodotto fino alla verifica di parità e alla rimozione.
+- Per aggiornare una skill verifica il [registro](docs/SKILL-SOURCES.md). Non importare configurazioni personali o file ignorati.
