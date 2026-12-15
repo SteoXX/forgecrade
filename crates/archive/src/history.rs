@@ -650,3 +650,64 @@ fn valid_binding(turn: &TurnBinding) -> bool {
         && turn.started_at() <= turn.completed_at()
         && turn.completed_at() <= 8_640_000_000_000_000
 }
+
+#[test]
+fn archived_auditor_veto_retains_every_typed_reason_on_restore() {
+    use forgecrade_t3::DispatchVersion;
+    let base = "a".repeat(40);
+    let sha: Sha = base.parse().unwrap();
+    let key = format!("{}-audit", uuid::Uuid::new_v4());
+    let intent = TurnIntent::new(&key, &base, DispatchVersion::Scoped).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let area = "workflows/text";
+    let dir = scratch.path().join(area).join("t3-receipts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{key}.intent")),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    let turn = serde_json::json!({
+        "projectId":"project", "threadId":"thread", "runId":"run", "worktree":"factory-audit",
+        "inputSha":base, "startedAt":12, "completedAt":13,
+    });
+    for (code, reason) in [
+        ("LOGIC", RepairReason::Logic),
+        ("TESTS", RepairReason::Tests),
+        ("SCOPE", RepairReason::Scope),
+        ("UNREADABLE", RepairReason::Unreadable),
+        ("OTHER", RepairReason::Other),
+    ] {
+        let reply = format!("REJECT {sha} {code}");
+        let record = serde_json::json!({"output":reply, "turn":turn});
+        std::fs::write(
+            dir.join(format!("{key}.receipt")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let mut records = ArchiveRecords {
+            minutes: None,
+            native_minutes: None,
+            proposals: vec![],
+            held: vec![],
+            receipts: vec![],
+        };
+        for source in [Some(scratch.path()), None] {
+            let mut history = History::new(area.into(), base.clone()).unwrap();
+            let mut evidence = Evidence {
+                records: &mut records,
+                source,
+                next_receipt: 0,
+                held: 0,
+            };
+            let text = evidence
+                .checked_turn(&mut history, &key, &turn, Some(2), false, |text| {
+                    verdict(text, sha) == Some((false, Some(reason)))
+                })
+                .unwrap();
+            assert_eq!(text, reply);
+            assert_eq!(evidence.next_receipt, 1);
+            records = serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap();
+        }
+    }
+}
