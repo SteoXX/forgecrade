@@ -82,11 +82,11 @@ impl VerifiedBundle {
             // Stage only pinned public binaries here. Keep profile and IPC
             // state separate and ephemeral. Never retry a failed allocation.
             .tempdir_in("/var/tmp")
-            .map_err(|_| BundleError::Unavailable)?;
+            .map_err(staging_error)?;
         let bundle_path = private.path().join("bundle");
         forgecrade_platform::private_directory()
             .create(&bundle_path)
-            .map_err(|_| BundleError::Unavailable)?;
+            .map_err(staging_error)?;
         for file in PINNED_FILES {
             check_cancel(cancel)?;
             let source =
@@ -96,7 +96,7 @@ impl VerifiedBundle {
             forgecrade_platform::private_directory()
                 .recursive(true)
                 .create(parent)
-                .map_err(|_| BundleError::Unavailable)?;
+                .map_err(staging_error)?;
             let actual =
                 copy_verified(source, &destination, file.length, file.permissions, cancel)?;
             if actual != file.sha256 || destination_len(&destination)? != file.length {
@@ -111,7 +111,7 @@ impl VerifiedBundle {
         let staged_modules = bundle_path.join("node_modules");
         forgecrade_platform::private_directory()
             .create(&staged_modules)
-            .map_err(|_| BundleError::Unavailable)?;
+            .map_err(staging_error)?;
         let mut tree = ModuleTree {
             destination: &staged_modules,
             cancel,
@@ -310,7 +310,7 @@ impl ModuleTree<'_> {
                 self.record_path(&path);
                 forgecrade_platform::private_directory()
                     .create(&destination)
-                    .map_err(|_| BundleError::Unavailable)?;
+                    .map_err(staging_error)?;
                 self.copy_tree(&from, &path, depth + 1)?;
             } else if info.is_file() && info.nlink() == 1 {
                 self.remaining_bytes = self

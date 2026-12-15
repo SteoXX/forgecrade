@@ -45,7 +45,7 @@ cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-thre
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
 
-Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Le prove T3 usano il runtime confinato senza accesso esterno. La prova Preview legge e scrive lo stesso formato con entrambe le versioni della CLI su dati temporanei.
+Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Le prove T3 usano il runtime confinato senza accesso esterno. Servono spazio per i binari verificati in `/var/tmp` e spazio separato per profili e socket in `/tmp`. Eseguire i comandi in sequenza. I peer di quota e frequenza sono esempi esclusi dal pacchetto. Il test nativo li abbina al programma di prova con collegamenti fisici temporanei nella directory di compilazione. La prova Preview legge e scrive lo stesso formato con entrambe le versioni della CLI su dati temporanei.
 
 ```sh
 cargo build --locked -p forgecrade-t3 --bins --examples
@@ -54,7 +54,8 @@ install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t
 install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_t3 -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
-FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked offline_invoice_ -- --ignored --test-threads=1
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact
 FORGECRADE_OBSERVER_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-observer --test observed recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored --exact
 target/release/forgecrade-t3-check --bundle "$T3_BUNDLE"

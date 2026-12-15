@@ -321,7 +321,12 @@ pub(crate) fn recover(
         .prefix("forgecrade-query-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(temp)
-        .map_err(|_| Reason::Unavailable)?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                Reason::SnapshotUnavailable
+            }
+            _ => Reason::Unavailable,
+        })?;
     let dir = scratch.path();
     // Only the public runtime is copied to disk. The historical journal,
     // intervals and project objects stay in the private observation scratch.
