@@ -486,9 +486,13 @@ impl OfflineInvoice {
                     if self.invoice.binding()?.seed != plan.seed || self.snapshot()? != *plan {
                         return Err(InvoiceError::Conflict);
                     }
-                    forgecrade_t3::RoleProof { intent, receipt }
-                        .attest_completion(&self.invoice.workspace)
-                        .map_err(|_| InvoiceError::Conflict)?;
+                    forgecrade_t3::RoleProof {
+                        intent,
+                        receipt,
+                        attestation: None,
+                    }
+                    .attest_completion(&self.invoice.workspace)
+                    .map_err(|_| InvoiceError::Conflict)?;
                 }
                 Ok(())
             };

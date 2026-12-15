@@ -405,23 +405,38 @@ impl Minutes {
                     NAMES,
                 )?;
                 let (root, snapshot, stop) = (self.root.clone(), history.clone(), cancel.clone());
+                let request = forgecrade_t3::RoleRequest::minutes(
+                    intent.clone(),
+                    lease,
+                    project.run,
+                    project.base,
+                )
+                .map_err(|_| MinutesError::State)?;
                 let (receipt, edits) = runtime
-                    .block_on(peer.role(
-                        state,
-                        intent.clone(),
-                        lease,
-                        cancel.child_token(),
-                        move || {
+                    .block_on(
+                        peer.role(state, request.clone(), cancel.child_token(), move || {
                             journal::still_current(&root, &snapshot)
                                 .map_err(|_| ProviderError::Conflict)?;
                             if stop.is_cancelled() {
                                 return Err(ProviderError::Cancelled);
                             }
                             Ok(())
-                        },
-                    ))
+                        }),
+                    )
                     .map_err(|_| MinutesError::Interrupted)?;
-                Ok((RoleProof { intent, receipt }, edits))
+                let attestation = Some(
+                    request
+                        .attest(&receipt, &edits)
+                        .map_err(|_| MinutesError::State)?,
+                );
+                Ok((
+                    RoleProof {
+                        intent,
+                        receipt,
+                        attestation,
+                    },
+                    edits,
+                ))
             }
         };
         let changes_path = self.root.join("author-changes-v1.json");
@@ -853,6 +868,19 @@ fn verify_candidate(
     {
         return Err(MinutesError::Stale);
     }
+    if let Some(Event::Evaluated {
+        roles: Some(roles), ..
+    }) = record.events.get(1)
+        && let Some(proof) = &roles.author.attestation
+    {
+        let files = git.read_flat(candidate, NAMES)?;
+        let [code, tests] = files.as_slice() else {
+            return Err(MinutesError::State);
+        };
+        if proof.changes() != change_digests(code, tests)? {
+            return Err(MinutesError::Stale);
+        }
+    }
     let author = repo.verify_worktree(evaluation.implementer, base, candidate)?;
     let reviewer = repo.verify_worktree(evaluation.reviewer, candidate, candidate)?;
     let original = git.path();
@@ -889,6 +917,7 @@ mod tests {
                      at: u64|
          -> Result<RoleProof, Box<dyn std::error::Error>> {
             Ok(RoleProof {
+                attestation: None,
                 intent: TurnIntent::new(
                     &format!("{id}-{role}"),
                     sha.as_str(),

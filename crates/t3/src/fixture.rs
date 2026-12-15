@@ -576,14 +576,116 @@ fn turn_shape(id: Uuid, status: &str, started_at: u64, completed_at: Option<u64>
 
 const IMPLEMENTATION: &str = "export function formatMinutes(minutes) {\n  const pad = (value) => String(value).padStart(2, '0')\n  return pad(Math.floor(minutes / 60)) + ':' + pad(minutes % 60)\n}\n";
 const REGRESSION: &str = "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {formatMinutes} from './format.mjs'\ntest('zero', () => assert.equal(formatMinutes(0), '00:00'))\ntest('hour boundary', () => assert.equal(formatMinutes(65), '01:05'))\ntest('upper boundary', () => assert.equal(formatMinutes(5999), '99:59'))\n";
-const TRIM: &str = "export function format(value) { return value.trim() }\n";
-const EXAMPLES: &str = r#"import test from 'node:test'
-import assert from 'node:assert/strict'
-import {format} from './index.mjs'
-test('case 0',()=>assert.equal(format("  LuNa  BLU "),"LuNa  BLU"))
-test('case 1',()=>assert.equal(format("  Alba  "),"Alba"))
-test('case 2',()=>assert.equal(format(""),""))
-"#;
+fn proposal(text: &str) -> Result<String, ProviderError> {
+    let uses = |words: &[&str]| {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| words.contains(&word))
+    };
+    let mut ops = Vec::new();
+    if uses(&["compatta", "normalizza", "riduci", "comprimi"]) {
+        ops.push("spaces");
+    } else if uses(&["togli", "taglia", "elimina", "rimuovi"]) {
+        ops.push("trim");
+    }
+    if uses(&["minuscolo", "minuscole"]) {
+        ops.push("lower");
+    }
+    if uses(&["maiuscolo", "maiuscole"]) {
+        ops.push("upper");
+    }
+    if ops.is_empty() {
+        return Err(ProviderError::Scope);
+    }
+    Ok(format!(r#"{{"ops":{},"files":"index"}}"#, json!(ops)))
+}
+
+fn text_change(
+    selection: &forgecrade_domain::TextSelection,
+    task: forgecrade_domain::WorkTask,
+    number: u8,
+) -> Result<String, ProviderError> {
+    use forgecrade_domain::{TextOperation, WorkTask, format_example};
+    use std::fmt::Write as _;
+    if task == WorkTask::Examples {
+        let mut suite = String::from(
+            "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {format} from './index.mjs'\n",
+        );
+        for (i, input) in [selection.input.as_str(), "  Alba  ", ""]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = format_example(&selection.operations, input);
+            writeln!(
+                suite,
+                "test('case {i}',()=>assert.equal(format({}),{}))",
+                json!(input),
+                json!(expected)
+            )
+            .map_err(|_| ProviderError::Scope)?;
+        }
+        return Ok(suite);
+    }
+    let mut module = String::from("export function format(value) { return value");
+    for &op in &selection.operations {
+        module.push_str(match op {
+            TextOperation::Spaces if number > 1 => r".trim().replace(/\s+/g, ' ')",
+            TextOperation::Trim | TextOperation::Spaces => ".trim()",
+            TextOperation::Upper => ".toUpperCase()",
+            TextOperation::Lower => ".toLowerCase()",
+        });
+        if WorkTask::from(op) == task {
+            module.push_str(" }\n");
+            return Ok(module);
+        }
+    }
+    Err(ProviderError::Scope)
+}
+
+fn review_files(role: &str, sha: &str, code: &str, tests: &str) -> String {
+    let (api, cases) = if role == "audit" {
+        ("format", vec!["format("])
+    } else {
+        (
+            "formatMinutes",
+            vec![
+                "formatMinutes(0)",
+                "formatMinutes(65)",
+                "formatMinutes(5999)",
+            ],
+        )
+    };
+    let compact: String = tests.chars().filter(|c| !c.is_whitespace()).collect();
+    if !code.contains("export ")
+        || !code.contains(api)
+        || code.lines().any(|l| l.trim_start().starts_with("import "))
+    {
+        format!("REJECT {sha} SCOPE")
+    } else if !compact.contains("assert.equal(") || !cases.iter().all(|case| compact.contains(case))
+    {
+        format!("REJECT {sha} TESTS")
+    } else {
+        format!("APPROVE {sha}")
+    }
+}
+
+#[test]
+fn reviewer_checks_contract_independently_of_writer_spelling() {
+    let sha = "a".repeat(40);
+    for code in [
+        IMPLEMENTATION,
+        "export const formatMinutes = n => [Math.trunc(n/60),n%60].map(x => ('0'+x).slice(-2)).join(':')",
+    ] {
+        assert_eq!(
+            review_files("inspect", &sha, code, REGRESSION),
+            format!("APPROVE {sha}")
+        );
+        let missing = REGRESSION.lines().take(5).collect::<String>();
+        assert_eq!(
+            review_files("inspect", &sha, code, &missing),
+            format!("REJECT {sha} TESTS")
+        );
+    }
+}
 
 async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
     async fn edit(name: &str, expected: &str, value: &str) -> Result<(), ProviderError> {
@@ -606,9 +708,23 @@ async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
             .map_err(|_| ProviderError::Storage)?;
         file.sync_all().await.map_err(|_| ProviderError::Storage)
     }
-    let empty = "// Add regression tests here.\n";
+    let bytes = tokio::fs::read("/tmp/role-request.json")
+        .await
+        .map_err(|_| ProviderError::Storage)?;
+    let input: crate::roles::Input =
+        serde_json::from_slice(&bytes).map_err(|_| ProviderError::Scope)?;
+    let request = match input {
+        crate::roles::Input::Proposal(text) if role == "suggest" => return proposal(&text),
+        crate::roles::Input::Task(request)
+            if request.intent().role() == role && request.intent().sha() == sha =>
+        {
+            request
+        }
+        _ => return Err(ProviderError::Scope),
+    };
+    request.validate()?;
+    request.lease().check()?;
     match role {
-        "suggest" => return Ok(r#"{"ops":["trim"],"files":"index"}"#.into()),
         "minutes" => {
             edit(
                 "format.mjs",
@@ -616,36 +732,34 @@ async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
                 IMPLEMENTATION,
             )
             .await?;
-            edit("format.test.mjs", empty, REGRESSION).await?;
-        }
-        "module" => {
             edit(
-                "index.mjs",
-                "export function format(value) { return value }\n",
-                TRIM,
+                "format.test.mjs",
+                "// Add regression tests here.\n",
+                REGRESSION,
             )
-            .await?
+            .await?;
         }
-        "examples" => edit("index.test.mjs", empty, EXAMPLES).await?,
-        "audit" | "inspect" => {
-            let (file, suite, module, tests) = if role == "audit" {
-                ("index.mjs", "index.test.mjs", TRIM, EXAMPLES)
+        "module" | "examples" => {
+            let (selection, task, number) = request.text_task().ok_or(ProviderError::Scope)?;
+            let file = if role == "examples" {
+                "index.test.mjs"
             } else {
-                ("format.mjs", "format.test.mjs", IMPLEMENTATION, REGRESSION)
+                "index.mjs"
             };
-            let code = tokio::fs::read(file)
+            let original = tokio::fs::read_to_string(file)
                 .await
                 .map_err(|_| ProviderError::Scope)?;
-            let spec = tokio::fs::read(suite)
+            edit(file, &original, &text_change(selection, task, number)?).await?;
+        }
+        "audit" | "inspect" => {
+            let [module, tests] = crate::bridge::file_grants(role)?.ok_or(ProviderError::Scope)?;
+            let code = tokio::fs::read_to_string(module.name)
                 .await
                 .map_err(|_| ProviderError::Scope)?;
-            return Ok(if code != module.as_bytes() {
-                format!("REJECT {sha} LOGIC")
-            } else if spec != tests.as_bytes() {
-                format!("REJECT {sha} TESTS")
-            } else {
-                format!("APPROVE {sha}")
-            });
+            let tests = tokio::fs::read_to_string(tests.name)
+                .await
+                .map_err(|_| ProviderError::Scope)?;
+            return Ok(review_files(role, sha, &code, &tests));
         }
         _ => return Err(ProviderError::Scope),
     }
@@ -736,7 +850,13 @@ pub(crate) async fn planner_server(
                 .await?;
                 return Ok(());
             }
-            let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":role_answer(role,sha).await?,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
+            // The synthetic provider reports actual processing intervals.
+            if cfg!(debug_assertions) && matches!(role, "module" | "examples") {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            let answer = role_answer(role, sha).await?;
+            let end = now_ms()?;
+            let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":answer,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
             write_frame(&mut stdout,&json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item,"completedAtMs":end}})).await?;
             write_frame(&mut stdout,&json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn_shape(turn,"completed",start,Some(end))}})).await?;
         }

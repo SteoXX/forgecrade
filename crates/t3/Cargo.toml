@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forgecrade-domain.workspace = true
 forgecrade-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true

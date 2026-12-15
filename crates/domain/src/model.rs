@@ -184,10 +184,8 @@ pub enum WorkMode {
 impl TextSelection {
     /// Closed input accepted by the networkless three-role Text qualification.
     pub fn supports_offline_roles(&self) -> bool {
-        self.operations == [TextOperation::Trim]
-            && self.files == [WorkFile::Index, WorkFile::IndexTest]
-            && self.input == "  LuNa  BLU "
-            && self.expected == "LuNa  BLU"
+        self.files == [WorkFile::Index, WorkFile::IndexTest]
+            && crate::selection_issue(self).is_none()
     }
 }
 

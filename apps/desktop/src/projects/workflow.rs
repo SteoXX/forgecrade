@@ -68,7 +68,7 @@ pub(super) fn proposal(
                     button {class:"btn outline",r#type:"button", onclick:move |_|{
                         let proof=proof.clone();
                         spawn(async move{
-                            if confirm("Conferma digest e autorizza Testo T3 offline",format!("Tre turni senza rete per modulo, esempi e revisione. Solo copie isolate dei due file. Limite di 12 minuti. Digest {}",proof.digest)).await
+                            if confirm("Conferma digest e autorizza Testo T3 offline",format!("Fino a nove tentativi complessivi, inclusi QA e due correzioni, senza rete. Solo copie isolate dei due file. Limite di 12 minuti. Digest {}",proof.digest)).await
                                 && let Some(path)=super::choose_directory("Seleziona T3 Code 0.1.16 per Testo").await {
                                 on_action.call(Command::LaunchOffline(run,proof,path));
                             }

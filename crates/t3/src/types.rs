@@ -215,7 +215,7 @@ impl From<TurnIntent> for IntentWire {
 }
 
 /// A caller-supplied fence with an absolute UTC deadline.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DispatchLease {
     token: u64,
@@ -393,6 +393,9 @@ impl TurnReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleProof {
+    /// Explicit scope and change/verdict evidence on new reservations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<Box<crate::RoleAttestation>>,
     /// Original authorized attempt and input revision.
     pub intent: TurnIntent,
     /// Correlated provider result.
@@ -419,6 +422,9 @@ impl RoleProof {
             || self.receipt.turn.completed_at > end
         {
             return Err(ProviderError::Conflict);
+        }
+        if let Some(record) = &self.attestation {
+            record.verify(&expected, &self.receipt)?;
         }
         self.receipt.validate(&expected)
     }
@@ -467,6 +473,12 @@ impl MinutesProof {
             first.completed_at(),
             evaluated,
         )?;
+        match (&self.author.attestation, &self.review.attestation) {
+            (None, None) => {}
+            (Some(author), Some(review))
+                if author.request().paired_minutes(review.request(), at) => {}
+            _ => return Err(ProviderError::Conflict),
+        }
         Ok(self.review.receipt.output() == format!("APPROVE {candidate}"))
     }
 }

@@ -414,6 +414,9 @@ fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Chi
                 }
             }
             return child
+                .arg("--ro-bind")
+                .arg(&binding.request)
+                .arg("/tmp/role-request.json")
                 .arg("--chdir")
                 .arg(checkout)
                 .args([

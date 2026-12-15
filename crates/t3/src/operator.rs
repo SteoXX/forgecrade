@@ -151,7 +151,7 @@ impl OfflineCheck {
             state,
             intent,
             lease,
-            message,
+            crate::roles::Input::Proposal(message),
             cancel,
             std::sync::Arc::new(claim),
         )
@@ -168,12 +168,14 @@ impl OfflineCheck {
     pub async fn role(
         &self,
         state: tempfile::TempDir,
-        intent: crate::TurnIntent,
-        lease: crate::DispatchLease,
+        request: crate::RoleRequest,
         cancel: CancellationToken,
         claim: impl Fn() -> Result<(), crate::ProviderError> + Send + Sync + 'static,
     ) -> Result<(crate::TurnReceipt, Vec<String>), crate::ProviderError> {
         use crate::ProviderError;
+        request.validate()?;
+        let intent = request.intent().clone();
+        let lease = request.lease();
         if !matches!(
             intent.role(),
             "minutes" | "inspect" | "module" | "examples" | "audit"
@@ -187,7 +189,7 @@ impl OfflineCheck {
             state,
             intent,
             lease,
-            "Execute the authorized synthetic role only.".into(),
+            crate::roles::Input::Task(Box::new(request)),
             cancel,
             std::sync::Arc::new(claim),
         )
@@ -630,7 +632,7 @@ mod linux {
         state: tempfile::TempDir,
         intent: TurnIntent,
         lease: DispatchLease,
-        message: String,
+        input: crate::roles::Input,
         cancel: CancellationToken,
         claim: crate::broker::Claim,
     ) -> Result<(TurnReceipt, tempfile::TempDir), ProviderError> {
@@ -643,7 +645,12 @@ mod linux {
             .verify_source(&cancel)
             .await
             .map_err(|_| ProviderError::Scope)?;
+        let message = match &input {
+            crate::roles::Input::Proposal(text) => text.clone(),
+            crate::roles::Input::Task(_) => "Execute the authorized synthetic role only.".into(),
+        };
         let grant = crate::broker::Grant::new(
+            input,
             intent.clone(),
             lease,
             std::sync::Arc::new(fixture.verify(&cancel)),

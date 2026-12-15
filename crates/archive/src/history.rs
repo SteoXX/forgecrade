@@ -46,6 +46,8 @@ pub(crate) struct Held {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<Box<forgecrade_t3::RoleAttestation>>,
     pub intent: TurnIntent,
     pub receipt: TurnReceipt,
 }
@@ -202,13 +204,26 @@ impl Evidence<'_> {
             let base = root.join(&history.area).join("t3-receipts");
             let intent = read_json(&base.join(format!("{key}.intent")), 4_096)?;
             let receipt = read_json(&base.join(format!("{key}.receipt")), 4_096)?;
-            self.records.receipts.push(Receipt { intent, receipt });
+            let path = base.join(format!("{key}.attestation"));
+            let attestation = crate::present(&path)?
+                .then(|| read_json(&path, 4096))
+                .transpose()?;
+            self.records.receipts.push(Receipt {
+                intent,
+                receipt,
+                attestation,
+            });
         }
         let proof = self
             .records
             .receipts
             .get(self.next_receipt)
             .ok_or(ArchiveError::Invalid("missing recorded provider receipt"))?;
+        if let Some(record) = &proof.attestation {
+            record
+                .verify(&proof.intent, &proof.receipt)
+                .map_err(|_| ArchiveError::Invalid("scoped role receipt"))?;
+        }
         let expected = serde_json::from_slice::<TurnBinding>(&serde_json::to_vec(expected)?)?;
         let scoped = proof
             .intent
@@ -544,6 +559,16 @@ pub(crate) fn derive(
                             }
                         },
                     )?;
+                    if work.mode == forgecrade_domain::WorkMode::Offline {
+                        let record = &evidence.records.receipts[evidence.next_receipt - 1];
+                        if let Some(proof) = &record.attestation {
+                            let request = forgecrade_t3::RoleRequest::text(work, attempt)
+                                .map_err(|_| ArchiveError::Invalid("Text role request"))?;
+                            if proof.request() != &request {
+                                return Err(ArchiveError::Invalid("Text scope mismatch"));
+                            }
+                        }
+                    }
                 }
             }
             if let Some(gate) = work.gate() {

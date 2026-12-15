@@ -291,7 +291,9 @@ impl WorkRepository {
                     return Err(TextError::Unavailable);
                 }
                 let role = match attempt.task {
-                    WorkTask::Trim => "module",
+                    WorkTask::Trim | WorkTask::Spaces | WorkTask::Upper | WorkTask::Lower => {
+                        "module"
+                    }
                     WorkTask::Examples => "examples",
                     WorkTask::Review => "audit",
                     _ => return Err(TextError::State),
@@ -305,6 +307,30 @@ impl WorkRepository {
                 .map_err(|_| TextError::State)?;
                 let proof = forgecrade_t3::RoleProof::retained(root, intent)
                     .map_err(|_| TextError::State)?;
+                if let Some(record) = &proof.attestation {
+                    let expected = forgecrade_t3::RoleRequest::text(flow, attempt)
+                        .map_err(|_| TextError::State)?;
+                    if record.request() != &expected {
+                        return Err(TextError::State);
+                    }
+                    if role != "audit" {
+                        let files = self.candidate(outcome.commit)?;
+                        let index = usize::from(role == "examples");
+                        if record.changes()
+                            != [forgecrade_domain::Digest::from_bytes(
+                                Sha256::digest(&files[index]).into(),
+                            )]
+                        {
+                            return Err(TextError::State);
+                        }
+                    }
+                    if capture {
+                        paths.push(
+                            root.join("t3-receipts")
+                                .join(format!("{}.attestation", proof.intent.key())),
+                        );
+                    }
+                }
                 if serde_json::to_value(proof.receipt.turn())? != serde_json::to_value(turn)?
                     || (role == "audit"
                         && match forgecrade_domain::review_verdict(

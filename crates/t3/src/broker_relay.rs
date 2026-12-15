@@ -14,6 +14,7 @@ pub(crate) type Claim = Arc<dyn Fn() -> Result<(), ProviderError> + Send + Sync>
 
 #[derive(Clone)]
 pub(crate) struct Grant {
+    input: crate::roles::Input,
     intent: TurnIntent,
     lease: DispatchLease,
     verify: Arc<Verifier>,
@@ -25,12 +26,14 @@ pub(crate) struct Grant {
 impl Grant {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn new(
+        input: crate::roles::Input,
         intent: TurnIntent,
         lease: DispatchLease,
         verify: Arc<Verifier>,
         claim: Claim,
     ) -> Self {
         Self {
+            input,
             intent,
             lease,
             verify,
@@ -60,6 +63,10 @@ impl Grant {
             })?;
             let files =
                 crate::bridge::file_grants(self.intent.role())?.ok_or(ProviderError::Scope)?;
+            let request = root.join("role-request.json");
+            let mut handle =
+                std::fs::File::create_new(&request).map_err(|_| ProviderError::Storage)?;
+            serde_json::to_writer(&mut handle, &self.input).map_err(|_| ProviderError::Storage)?;
             let outputs = root.join("role-output");
             if files.iter().any(|f| f.writable) {
                 forgecrade_platform::private_directory()
@@ -90,6 +97,7 @@ impl Grant {
                 role,
                 sha,
                 outputs,
+                request,
                 bridge: Arc::new(Mutex::new(bridge)),
                 lease: self.lease,
                 verify: self.verify,
@@ -106,6 +114,7 @@ pub(super) struct Relay {
     pub(super) role: String,
     pub(super) sha: String,
     pub(super) outputs: PathBuf,
+    pub(super) request: PathBuf,
     stop: Arc<std::sync::OnceLock<crate::StopCode>>,
     pub(super) files: [crate::bridge::FileGrant; 2],
     claim: Claim,

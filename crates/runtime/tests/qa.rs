@@ -201,6 +201,15 @@ async fn minutes_oracle_rejects_missed_boundary_even_with_green_target_suite() {
     assert_eq!(good.exit, 0);
     assert_eq!(good.summary, "# tests 1 · # pass 1 · # fail 0");
     assert!(good.accepted);
+    let alternative = b"export const formatMinutes = n => [Math.trunc(n/60),n%60].map(x => ('0'+x).slice(-2)).join(':')";
+    let equivalent = run_minutes(
+        alternative,
+        TEST,
+        Duration::from_secs(8),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(equivalent.accepted);
     let broken = FORMAT.replace("return pad", "if (m === 5999) return '00:00'; return pad");
     let bad = run_minutes(
         broken.as_bytes(),

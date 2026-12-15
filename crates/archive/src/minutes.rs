@@ -463,6 +463,11 @@ impl NativeJournal {
             return Err(ArchiveError::Invalid("native Minutes roles"));
         }
         if let Some(roles) = roles {
+            if let Some(proof) = &roles.author.attestation
+                && !proof.request().matches_minutes(run, self.project.base, *at)
+            {
+                return Err(ArchiveError::Invalid("Minutes run mismatch"));
+            }
             let approved = roles
                 .approved(
                     *implementer,

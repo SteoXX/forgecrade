@@ -14,6 +14,8 @@ pub use m2::{M2Adapter, M2Binding, M2Input, M2Snapshot};
 pub use operator::{
     OfflineCheck, OfflineFailure, OfflineProfile, OfflineStage, OfflineSummary, check_offline,
 };
+mod roles;
+pub use roles::{RoleAttestation, RoleRequest};
 mod types;
 mod wire;
 

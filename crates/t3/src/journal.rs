@@ -50,6 +50,10 @@ impl crate::RoleProof {
         let journal = Journal::open(root)?;
         let _owner = journal.lock()?;
         journal.ensure_file(&journal.path(&self.intent, "intent"), &self.intent)?;
+        if let Some(record) = &self.attestation {
+            record.verify(&self.intent, &self.receipt)?;
+            journal.ensure_file(&journal.path(&self.intent, "attestation"), record)?;
+        }
         journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
     }
 
@@ -64,6 +68,10 @@ impl crate::RoleProof {
         let journal = Journal::open(root)?;
         let _guard = journal.lock()?;
         journal.verify_dispatch(&self.intent)?;
+        if let Some(record) = &self.attestation {
+            record.verify(&self.intent, &self.receipt)?;
+            journal.ensure_file(&journal.path(&self.intent, "attestation"), record)?;
+        }
         journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
     }
 
@@ -80,7 +88,20 @@ impl crate::RoleProof {
         let receipt = journal
             .read_receipt(&intent)?
             .ok_or(ProviderError::Conflict)?;
-        Ok(Self { intent, receipt })
+        let attestation = read(&journal.path(&intent, "attestation"))?
+            .map(|bytes| {
+                serde_json::from_slice::<Box<crate::RoleAttestation>>(&bytes)
+                    .map_err(|_| ProviderError::Conflict)
+            })
+            .transpose()?;
+        if let Some(record) = &attestation {
+            record.verify(&intent, &receipt)?;
+        }
+        Ok(Self {
+            intent,
+            receipt,
+            attestation,
+        })
     }
 }
 

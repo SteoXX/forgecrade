@@ -76,6 +76,14 @@ impl MinutesCheckpoint {
                 self.at,
             )
             .map_err(|_| MinutesError::State)?;
+        if let Some(proof) = &self.author.attestation
+            && (proof.changes() != self.changes
+                || !proof
+                    .request()
+                    .matches_minutes(self.run, project.base, start))
+        {
+            return Err(MinutesError::State);
+        }
         if let Some(review) = &self.review {
             if !self.claimed {
                 return Err(MinutesError::State);
@@ -192,6 +200,13 @@ impl Journal {
             return Err(MinutesError::State);
         }
         if let Some(roles) = roles {
+            if let Some(proof) = &roles.author.attestation
+                && !proof
+                    .request()
+                    .matches_minutes(self.project.run, self.project.base, *at)
+            {
+                return Err(MinutesError::State);
+            }
             let approved = roles
                 .approved(
                     *implementer,

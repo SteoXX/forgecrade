@@ -66,15 +66,6 @@ impl TextWorkflow {
             else {
                 return Ok(());
             };
-            if control.peer.is_some() {
-                // Both reservations are durable. Only one confined runtime may own
-                // the staged bundle at a time, including shutdown and verification.
-                for attempt in attempts {
-                    self.perform(control, &work, &selection, attempt, check_budget)
-                        .await?;
-                }
-                continue;
-            }
             match attempts.pop() {
                 Some(right) => {
                     if let Some(left) = attempts.pop() {
@@ -175,26 +166,16 @@ impl TextWorkflow {
         Vec<String>,
         Option<RepairReason>,
     )> {
-        use forgecrade_t3::{DispatchLease, DispatchVersion, ProviderError, RoleProof, TurnIntent};
+        use forgecrade_t3::{ProviderError, RoleProof, RoleRequest};
         let Some(peer) = &control.peer else {
             return Ok((None, vec![], None));
         };
-        let (role, token) = match (attempt.task, attempt.number) {
-            (WorkTask::Qa, _) => return Ok((None, vec![], None)),
-            (WorkTask::Trim, 1) => ("module", 1),
-            (WorkTask::Examples, 1) => ("examples", 2),
-            (WorkTask::Review, 1) => ("audit", 3),
-            _ => return Err(TextError::Unavailable),
-        };
+        if attempt.task == WorkTask::Qa {
+            return Ok((None, vec![], None));
+        }
         let scope = control.scope;
         let sha = attempt.input;
         let id = uuid::Uuid::parse_str(attempt.id.as_str()).map_err(|_| TextError::State)?;
-        let intent = TurnIntent::new(
-            &format!("{id}-{role}"),
-            sha.as_str(),
-            DispatchVersion::Scoped,
-        )
-        .map_err(|_| TextError::State)?;
         let area = Arc::clone(work);
         let reservation = attempt.clone();
         let authority = move |this: &TextWorkflow| -> Result<u64> {
@@ -211,7 +192,8 @@ impl TextWorkflow {
         };
         let check = authority.clone();
         let owner = Arc::clone(&control.owner);
-        let (at, state) = self
+        let reservation = attempt.clone();
+        let (at, state, request) = self
             .blocking(move |this| {
                 let _owner = owner;
                 let at = check(&this)?;
@@ -225,24 +207,20 @@ impl TextWorkflow {
                         sha.as_str(),
                         &["index.mjs", "index.test.mjs"],
                     )?;
-                Ok((at, state))
+                let view = this.running(scope)?;
+                let request = RoleRequest::text(workflow(scope, &view)?, &reservation)
+                    .map_err(|_| TextError::State)?;
+                Ok((at, state, request))
             })
             .await?;
         control.check()?;
-        let expires = crate::coordinator::now()?.saturating_add(
-            u64::try_from(
-                control
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .map_err(|_| TextError::State)?,
-        );
-        let lease = DispatchLease::new(token, expires).map_err(|_| TextError::State)?;
+        let intent = request.intent().clone();
+        let role = intent.role().to_owned();
+        let expires = request.lease().expires_at();
         let cancel = control.cancel.child_token();
         let session = self.clone();
         let stop = cancel.clone();
-        let job = peer.role(state, intent.clone(), lease, cancel.clone(), move || {
+        let job = peer.role(state, request.clone(), cancel.clone(), move || {
             if authority(&session).ok() != Some(at) || stop.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
@@ -252,9 +230,18 @@ impl TextWorkflow {
             .observe_check(control, &cancel, job)
             .await?
             .map_err(|_| TextError::Unavailable)?;
-        let proof = RoleProof { intent, receipt };
+        let attestation = Some(
+            request
+                .attest(&receipt, &edits)
+                .map_err(|_| TextError::State)?,
+        );
+        let proof = RoleProof {
+            intent,
+            receipt,
+            attestation,
+        };
         proof
-            .verify(id, role, sha.as_str(), at, expires)
+            .verify(id, &role, sha.as_str(), at, expires)
             .map_err(|_| TextError::State)?;
         let turn = proof.receipt.turn();
         let evidence = forgecrade_domain::PlanTurn {
@@ -360,7 +347,17 @@ impl TextWorkflow {
                             let [peer_output] = edits.as_slice() else {
                                 return Err(TextError::State);
                             };
-                            if peer_output != &text {
+                            if peer_output.is_empty()
+                                || peer_output.len() > 16384
+                                || peer_output.contains('\0')
+                                || (task == WorkTask::Examples
+                                    && attempt.number > 1
+                                    && !forgecrade_runtime::corrected_suite(
+                                        selection,
+                                        &suite,
+                                        peer_output.as_bytes(),
+                                    ))
+                            {
                                 return Err(TextError::State);
                             }
                             peer_output

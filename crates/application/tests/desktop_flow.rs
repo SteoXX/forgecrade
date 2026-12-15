@@ -1282,18 +1282,25 @@ async fn window_reopens_its_own_intent_and_retries_without_a_second_start() {
 #[tokio::test]
 #[ignore = "requires pinned T3 bundle, sibling sidecar and networkless Bubblewrap"]
 async fn one_networkless_suggestion_survives_lost_window_reply() {
-    networkless_proposal_path(false).await
+    networkless_proposal_path(false, false).await
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 #[ignore = "requires pinned T3 bundle, sibling sidecar and networkless Bubblewrap"]
 async fn three_scoped_text_roles_survive_delivery_restart() {
-    networkless_proposal_path(true).await
+    networkless_proposal_path(true, false).await
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn networkless_proposal_path(offline: bool) {
+#[tokio::test]
+#[ignore = "requires confined T3 and sibling sidecar"]
+async fn unicode_operations_repair_and_review_the_original_graph() {
+    networkless_proposal_path(true, true).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn networkless_proposal_path(offline: bool, combined: bool) {
     let bundle = PathBuf::from(std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("state");
@@ -1312,6 +1319,11 @@ async fn networkless_proposal_path(offline: bool) {
         .unwrap();
     let mut request = intake(&configured, r#""  LuNa  BLU " → "LuNa  BLU""#);
     request.request = "Per le etichette della biblioteca togli gli spazi esterni.".into();
+    if combined {
+        request.criteria = r#""  Caffè   blu " → "CAFFÈ BLU""#.into();
+        request.request =
+            "Togli gli spazi esterni e compatta quelli interni e converti in maiuscolo.".into();
+    }
     let view = client
         .execute_for(
             configured.selected.as_ref().unwrap(),
@@ -1392,14 +1404,29 @@ async fn networkless_proposal_path(offline: bool) {
     let flow = gated.runs[0].workflow.as_ref().unwrap();
     if offline {
         assert_eq!(flow.mode, WorkMode::Offline);
-        assert_eq!(flow.attempts.len(), 4, "phase {:?}", flow.phase);
+        assert_eq!(
+            flow.attempts.len(),
+            if combined { 7 } else { 4 },
+            "phase {:?}",
+            flow.phase
+        );
         let turns: Vec<_> = flow
             .attempts
             .iter()
             .filter_map(|a| a.outcome.as_ref()?.turn.as_ref())
             .collect();
-        assert_eq!(turns.len(), 3);
-        assert_eq!(turns[2].input_sha, flow.gate().unwrap().candidate);
+        assert_eq!(turns.len(), if combined { 5 } else { 3 });
+        if combined {
+            assert_eq!(flow.attempts.iter().filter(|a| a.number == 2).count(), 2);
+        }
+        assert_eq!(
+            turns.last().unwrap().input_sha,
+            flow.gate().unwrap().candidate
+        );
+        assert!(
+            turns[0].started_at < turns[1].completed_at
+                && turns[1].started_at < turns[0].completed_at
+        );
         assert_ne!(turns[0].thread_id, turns[1].thread_id);
         assert_ne!(turns[0].worktree, turns[1].worktree);
     } else {
@@ -1425,7 +1452,13 @@ async fn networkless_proposal_path(offline: bool) {
             .await
             .unwrap()
             .receipts,
-        if offline { 4 } else { 1 }
+        if combined {
+            6
+        } else if offline {
+            4
+        } else {
+            1
+        }
     );
     assert_eq!(
         reopened

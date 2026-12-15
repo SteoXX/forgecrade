@@ -1797,6 +1797,7 @@ dependencies = [
 name = "forgecrade-t3"
 version = "1.0.0-rc.1"
 dependencies = [
+ "forgecrade-domain",
  "forgecrade-platform",
  "rustix",
  "serde",
