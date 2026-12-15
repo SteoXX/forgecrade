@@ -348,6 +348,27 @@ impl Invoice {
         Self::required(&change.events)
     }
 
+    /// Continue only a durable resume that has not yet produced a reservation.
+    /// A replay after the first subsequent event is observation only.
+    ///
+    /// # Errors
+    ///
+    /// Rejects inconsistent journal state and propagates scoped execution failures.
+    pub fn resume_pending(&self) -> Result<Option<Plan>> {
+        let events = journal::load(&self.database)?;
+        let Some(plan) = journal::state(&events)? else {
+            return Ok(None);
+        };
+        if plan.seed.runtime.is_none()
+            && plan.status == Status::Running
+            && !plan.paused
+            && matches!(events.last(),Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
+        {
+            return self.run(plan.seed.scenario, plan.seed.limits).map(Some);
+        }
+        Ok(Some(plan))
+    }
+
     /// Records a decision for an exact gate and settles the synthetic local effect.
     ///
     /// A replay can confirm an earlier effect. The invocation that commits a new

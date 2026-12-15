@@ -84,8 +84,15 @@ impl Client {
 
     /// Apply a control bound to the fixture run.
     pub async fn invoice_control(&self, command: Control) -> Result<Option<Plan>, AppError> {
-        self.fixture(move |invoice| invoice.control(command).map(Some))
-            .await
+        self.fixture(move |invoice| {
+            let plan = invoice.control(command)?;
+            if command.action == invoice::ControlAction::Resume {
+                invoice.resume_pending()
+            } else {
+                Ok(Some(plan))
+            }
+        })
+        .await
     }
 
     /// Record a candidate-bound fixture decision.

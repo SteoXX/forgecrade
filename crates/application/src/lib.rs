@@ -265,6 +265,11 @@ impl Client {
             let invoice = fixtures::journal(&root, &database, &store)?;
             checks::recover(&mut store, &database)?;
             suggestions::recover(&mut store, &database)?;
+            if invoice::Invoice::execution_supported() {
+                invoice::Invoice::open(&invoice, &root.join("invoice"))
+                    .and_then(|engine| engine.resume_pending())
+                    .map_err(|_| AppError::Uncertain)?;
+            }
             let text = TextWorkflow::new(database.clone(), root);
             Ok::<_, AppError>((
                 Session {

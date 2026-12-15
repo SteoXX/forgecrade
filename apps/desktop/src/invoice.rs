@@ -25,7 +25,6 @@ enum Tab {
 enum Action {
     Read,
     Reconcile,
-    Resume(Control, Scenario),
     Run(Scenario),
     Control(Control),
     Decide(Box<Decision>),
@@ -376,10 +375,6 @@ async fn apply(client: &Client, action: Action) -> Result<Option<Plan>, AppError
     match action {
         Action::Read => client.invoice_snapshot().await,
         Action::Reconcile => client.invoice_reconcile().await,
-        Action::Resume(command, scenario) => {
-            client.invoice_control(command).await?;
-            client.invoice_run(scenario).await
-        }
         Action::Run(scenario) => client.invoice_run(scenario).await,
         Action::Control(control) => client.invoice_control(control).await,
         Action::Decide(decision) => client.invoice_decide(*decision).await,
@@ -428,7 +423,6 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
             Status::Running | Status::Reserved | Status::Cancelling | Status::AwaitingApproval
         );
     let run = plan.seed.run;
-    let scenario = plan.seed.scenario;
     let pause_action = if plan.paused {
         ControlAction::Resume
     } else {
@@ -537,11 +531,10 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                 if plan.status != Status::Cancelling && supported {
                     {
                         let paused = plan.paused;
-                        let continue_run = paused && plan.status != Status::AwaitingApproval;
                         rsx! { button { r#type: "button", class: "btn outline", disabled: control_pending || (paused && pending),
                             onclick: move |_| {
                                 let control = Control::new(run, pause_action);
-                                submit.call(if continue_run { Action::Resume(control, scenario) } else { Action::Control(control) });
+                                submit.call(Action::Control(control));
                             },
                             "{pause_label}"
                         } }

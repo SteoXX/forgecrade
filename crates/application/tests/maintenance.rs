@@ -667,3 +667,36 @@ async fn live_dispatcher_observes_cli_controls_before_second_wave() -> TestResul
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reopen_continues_only_the_unconsumed_invoice_resume() -> TestResult {
+    use forgecrade_application::{
+        Client,
+        invoice::{Control, ControlAction, Invoice, Scenario, Status},
+    };
+    let dir = tempfile::tempdir()?;
+    let root = private_state(&dir)?;
+    let fixture = Invoice::open(&root.join("forgecrade.sqlite"), &root.join("invoice"))?;
+    let paused = fixture.run_observed(Scenario::Standard, None, |plan| {
+        fixture
+            .control(Control::new(plan.seed.run, ControlAction::Pause))
+            .unwrap();
+    })?;
+    assert!(paused.paused);
+    let first = Client::open_at(root.clone()).await?;
+    assert_eq!(first.invoice_snapshot().await?, Some(paused.clone()));
+    drop(first);
+    let resume = Control::new(paused.seed.run, ControlAction::Resume);
+    fixture.control(resume)?;
+    let client = Client::open_at(root.clone()).await?;
+    let gate = client.invoice_snapshot().await?.ok_or("gate")?;
+    assert_eq!(gate.status, Status::AwaitingApproval);
+    let events = fixture.audit()?;
+    assert_eq!(client.invoice_control(resume).await?, Some(gate.clone()));
+    drop(client);
+    let next = Client::open_at(root).await?;
+    assert_eq!(next.invoice_snapshot().await?, Some(gate));
+    assert_eq!(events, fixture.audit()?);
+    Ok(())
+}
