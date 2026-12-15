@@ -61,6 +61,7 @@ pub struct OfflineT3Session {
     broker: crate::broker::Broker,
     socket: Arc<tempfile::TempDir>,
     worktrees: PathBuf,
+    pub(crate) journal: Journal,
 }
 
 impl OfflineT3Session {
@@ -115,6 +116,7 @@ impl OfflineT3Session {
             owner,
             socket,
             worktrees,
+            journal,
         } = prepare_async(cancel, move || PreparedState::open(&root, profile)).await?;
         let bundle = files.bundle_path();
         let sidecar = files.sidecar_path();
@@ -233,6 +235,7 @@ impl OfflineT3Session {
             broker,
             socket,
             worktrees,
+            journal,
         };
         let startup = async {
             for _ in 0..120 {
@@ -288,6 +291,7 @@ struct PreparedState {
     owner: Arc<RuntimeLock>,
     socket: Arc<tempfile::TempDir>,
     worktrees: PathBuf,
+    pub(crate) journal: Journal,
 }
 
 impl PreparedState {
@@ -302,10 +306,11 @@ impl PreparedState {
         if repo.join(".git/objects/info/alternates").exists() {
             return Err(ProviderError::Scope);
         }
-        for directory in ["t3-runtime", "intervals", "t3-receipts"] {
+        for directory in ["t3-runtime", "intervals"] {
             create_private_directory(&state.join(directory))?;
         }
         let owner = Arc::new(runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?);
+        let journal = Journal::open(state)?;
         bind_profile(&state.join("t3-runtime"), profile)?;
         let worktrees_root = state.join("t3-runtime/worktrees");
         create_private_directory(&worktrees_root)?;
@@ -326,6 +331,7 @@ impl PreparedState {
             owner,
             socket,
             worktrees,
+            journal,
         })
     }
 }
@@ -1004,6 +1010,17 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, ProviderE
 
 #[cfg(test)]
 mod lock_tests {
+    #[test]
+    fn unavailable_journal_prevents_spawn_and_releases_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(state.join("repo/.git")).unwrap();
+        std::fs::write(state.join("t3-receipts"), b"unavailable").unwrap();
+        assert!(PreparedState::open(&state, FixtureProfile::M2).is_err());
+        assert!(!state.join("t3-runtime/forgecrade.profile").exists());
+        let _owner = runtime_lock(&state.join("t3-runtime/forgecrade.lock")).unwrap();
+    }
+
     #[tokio::test]
     async fn cancellation_and_timer_remain_live_during_blocking_preparation() {
         let cancel = CancellationToken::new();

@@ -108,13 +108,27 @@ impl<T: T3Transport> T3Adapter<T> {
         if state.parent().is_none() || worktrees == state || !worktrees.starts_with(state) {
             return Err(ProviderError::Scope);
         }
-        Ok(Self {
+        Ok(Self::prepared(
             transport,
-            journal: Journal::open(state)?,
+            Journal::open(state)?,
+            worktrees,
+            verify,
+        ))
+    }
+
+    pub(crate) fn prepared(
+        transport: T,
+        journal: Journal,
+        worktrees: PathBuf,
+        verify: impl Fn(&WorktreeProof<'_>) -> Result<(), ProviderError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            transport,
+            journal,
             worktrees,
             verify: Arc::new(verify),
             probe: tokio::sync::OnceCell::new(),
-        })
+        }
     }
 
     /// Verifies the pinned release and exact documented flags.

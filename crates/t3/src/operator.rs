@@ -448,13 +448,13 @@ mod linux {
             .await
             .map_err(adapter_failure(stage))?;
             let worktrees = session.worktrees().to_owned();
-            M2Adapter::new(
+            let journal = session.journal.clone();
+            Ok::<_, Failure>(M2Adapter::prepared(
                 session,
-                fixture_ref.state.path(),
+                journal,
                 worktrees,
                 fixture_ref.verify(cancel),
-            )
-            .map_err(adapter_failure(stage))
+            ))
         };
         let first = open(Stage::Launch).await?;
         let observed = async {
@@ -528,13 +528,13 @@ mod linux {
             .await
             .map_err(adapter_failure(stage))?;
             let worktrees = session.worktrees().to_owned();
-            T3Adapter::new(
+            let journal = session.journal.clone();
+            Ok::<_, Failure>(T3Adapter::prepared(
                 session,
-                fixture_ref.state.path(),
+                journal,
                 worktrees,
                 fixture_ref.verify(cancel),
-            )
-            .map_err(adapter_failure(stage))
+            ))
         };
         let adapter = open(Stage::Launch).await?;
         let produced = invoice_turns(&adapter, &fixture.seed, &staging, cancel).await;
