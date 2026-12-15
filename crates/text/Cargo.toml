@@ -16,6 +16,8 @@ forgecrade-domain.workspace = true
 forgecrade-git.workspace = true
 forgecrade-persistence.workspace = true
 forgecrade-runtime.workspace = true
+forgecrade-t3.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -23,6 +25,3 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

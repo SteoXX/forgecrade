@@ -739,7 +739,8 @@ pub(crate) fn open_planning(
     at: u64,
 ) -> Result<()> {
     require(
-        run.planning.is_none()
+        mode != WorkMode::Offline
+            && run.planning.is_none()
             && run.proposal.is_none()
             && run.selection.is_none()
             && run.status == IntakeStatus::Ready

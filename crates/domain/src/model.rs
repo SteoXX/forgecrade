@@ -177,6 +177,18 @@ pub enum WorkMode {
     Local,
     /// Separate T3 runtime.
     T3,
+    /// Explicitly authorized networkless Text workflow (never a planner).
+    Offline,
+}
+
+impl TextSelection {
+    /// Closed input accepted by the networkless three-role Text qualification.
+    pub fn supports_offline_roles(&self) -> bool {
+        self.operations == [TextOperation::Trim]
+            && self.files == [WorkFile::Index, WorkFile::IndexTest]
+            && self.input == "  LuNa  BLU "
+            && self.expected == "LuNa  BLU"
+    }
 }
 
 /// Explicit choices and an example illustrating the requested changes.

@@ -276,7 +276,7 @@ impl WorkRepository {
     fn verified_paths(&self, run: &IntakeRun, capture: bool) -> Result<Vec<std::path::PathBuf>> {
         let original = self.original(run)?;
         let flow = run.workflow.as_ref().ok_or(TextError::State)?;
-        if flow.mode != WorkMode::Local {
+        if flow.mode == WorkMode::T3 {
             return Err(TextError::Unavailable);
         }
         let repo = self.isolated.repository();
@@ -286,8 +286,40 @@ impl WorkRepository {
         let mut paths = Vec::new();
         for attempt in &flow.attempts {
             let outcome = attempt.outcome.as_ref().ok_or(TextError::State)?;
-            if outcome.turn.is_some() {
-                return Err(TextError::Unavailable);
+            if let Some(turn) = &outcome.turn {
+                if flow.mode != WorkMode::Offline {
+                    return Err(TextError::Unavailable);
+                }
+                let role = match attempt.task {
+                    WorkTask::Trim => "module",
+                    WorkTask::Examples => "examples",
+                    WorkTask::Review => "audit",
+                    _ => return Err(TextError::State),
+                };
+                let root = repo.path().parent().ok_or(TextError::State)?;
+                let intent = forgecrade_t3::TurnIntent::new(
+                    &format!("{}-{role}", attempt.id),
+                    attempt.input.as_str(),
+                    forgecrade_t3::DispatchVersion::Scoped,
+                )
+                .map_err(|_| TextError::State)?;
+                let proof = forgecrade_t3::RoleProof::retained(root, intent)
+                    .map_err(|_| TextError::State)?;
+                if serde_json::to_value(proof.receipt.turn())? != serde_json::to_value(turn)?
+                    || (role == "audit"
+                        && (proof.receipt.output() == format!("APPROVE {}", attempt.input))
+                            != (outcome.verdict == WorkVerdict::Approved))
+                {
+                    return Err(TextError::State);
+                }
+                if capture {
+                    for suffix in ["intent", "receipt"] {
+                        paths.push(
+                            root.join("t3-receipts")
+                                .join(format!("{}.{suffix}", proof.intent.key())),
+                        );
+                    }
+                }
             }
             if self.profile == Profile::Flat {
                 self.candidate(outcome.commit)?;

@@ -807,7 +807,7 @@ fn finish(
     require(
         a.outcome.is_none()
             && at >= a.started_at
-            && outcome.turn.is_some() == (flow.mode == WorkMode::T3 && !qa),
+            && outcome.turn.is_some() == (flow.mode != WorkMode::Local && !qa),
         DomainError::Workflow,
     )?;
     if let Some(turn) = &outcome.turn {

@@ -186,6 +186,18 @@ impl Evidence<'_> {
         version: Option<u8>,
         output_ok: impl FnOnce(&str) -> bool,
     ) -> Result<String> {
+        self.checked_turn(history, key, expected, version, true, output_ok)
+    }
+
+    fn checked_turn(
+        &mut self,
+        history: &mut History,
+        key: &str,
+        expected: &impl Serialize,
+        version: Option<u8>,
+        persistent_branch: bool,
+        output_ok: impl FnOnce(&str) -> bool,
+    ) -> Result<String> {
         if let Some(root) = self.source {
             let base = root.join(&history.area).join("t3-receipts");
             let intent = read_json(&base.join(format!("{key}.intent")), 4_096)?;
@@ -213,11 +225,15 @@ impl Evidence<'_> {
         {
             return Err(ArchiveError::Invalid("provider receipt mismatch"));
         }
-        history.reference(
-            format!("refs/heads/{}", proof.intent.branch()),
-            proof.intent.sha(),
-            RefEvidence::Exact,
-        );
+        // The three confined roles run in disposable repositories. Their SHA,
+        // checkout name, receipt and durable attempt refs remain independently checked.
+        if persistent_branch {
+            history.reference(
+                format!("refs/heads/{}", proof.intent.branch()),
+                proof.intent.sha(),
+                RefEvidence::Exact,
+            );
+        }
         history.tip(proof.intent.sha());
         self.next_receipt += 1;
         Ok(output.to_owned())
@@ -506,11 +522,12 @@ pub(crate) fn derive(
                         WorkTask::Review => "audit",
                         _ => "module",
                     };
-                    evidence.turn(
+                    evidence.checked_turn(
                         &mut history,
                         &format!("{}-{role}", attempt.id),
                         turn,
                         Some(2),
+                        work.mode != forgecrade_domain::WorkMode::Offline,
                         |text| {
                             if role == "audit" {
                                 match verdict(text, attempt.input) {

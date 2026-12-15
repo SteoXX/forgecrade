@@ -1832,6 +1832,7 @@ dependencies = [
  "forgecrade-persistence",
  "forgecrade-platform",
  "forgecrade-runtime",
+ "forgecrade-t3",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",

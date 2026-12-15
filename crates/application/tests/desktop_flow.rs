@@ -1282,6 +1282,18 @@ async fn window_reopens_its_own_intent_and_retries_without_a_second_start() {
 #[tokio::test]
 #[ignore = "requires pinned T3 bundle, sibling sidecar and networkless Bubblewrap"]
 async fn one_networkless_suggestion_survives_lost_window_reply() {
+    networkless_proposal_path(false).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires pinned T3 bundle, sibling sidecar and networkless Bubblewrap"]
+async fn three_scoped_text_roles_survive_delivery_restart() {
+    networkless_proposal_path(true).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn networkless_proposal_path(offline: bool) {
     let bundle = PathBuf::from(std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("state");
@@ -1362,14 +1374,37 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
     );
     fs::write(&proof, original).unwrap();
     assert_eq!(planning_journal(&root).len(), before.len() + 2);
+    let launch = if offline {
+        Command::LaunchOffline(
+            id,
+            confirm,
+            PathBuf::from(std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").unwrap()),
+        )
+    } else {
+        Command::ConfirmLaunch(id, confirm)
+    };
     let gated = client
-        .execute_for(&after, Command::ConfirmLaunch(id, confirm))
+        .execute_for(&after, launch)
         .await
         .unwrap()
         .selected
         .unwrap();
     let flow = gated.runs[0].workflow.as_ref().unwrap();
-    assert_eq!(flow.mode, WorkMode::Local);
+    if offline {
+        assert_eq!(flow.mode, WorkMode::Offline);
+        assert_eq!(flow.attempts.len(), 4, "phase {:?}", flow.phase);
+        let turns: Vec<_> = flow
+            .attempts
+            .iter()
+            .filter_map(|a| a.outcome.as_ref()?.turn.as_ref())
+            .collect();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[2].input_sha, flow.gate().unwrap().candidate);
+        assert_ne!(turns[0].thread_id, turns[1].thread_id);
+        assert_ne!(turns[0].worktree, turns[1].worktree);
+    } else {
+        assert_eq!(flow.mode, WorkMode::Local);
+    }
     let gate = flow.gate().unwrap();
     let delivered = client
         .execute_for(&gated, Command::Decide(id, gate, Choice::Approve))
@@ -1390,7 +1425,7 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
             .await
             .unwrap()
             .receipts,
-        1
+        if offline { 4 } else { 1 }
     );
     assert_eq!(
         reopened

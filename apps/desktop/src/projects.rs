@@ -700,9 +700,9 @@ fn Run(
             }
             if let Some(plan) = &run.proposal {
                 if run.workflow.is_none() && run.planning.as_ref().is_some_and(|p|p.turn.is_some()) {
-                    p { class:"muted", "Proposta T3. La conferma autorizza solo il piano locale, senza altri turni T3." }
+                    p { class:"muted", "Proposta T3. «Conferma digest e avvia» esegue il piano locale. I ruoli T3 offline richiedono un’autorizzazione separata." }
                 }
-                {workflow::proposal(plan, run.workflow.is_none() && checks_available && !disabled && run.status == IntakeStatus::Ready, id, confirmation, on_action)}
+                {workflow::proposal(plan, run.workflow.is_none() && checks_available && !disabled && run.status == IntakeStatus::Ready, id, confirmation, run.planning.as_ref().is_some_and(|p|p.mode==forgecrade_application::WorkMode::T3), on_action)}
             }
             if let Some(flow) = &run.workflow {
                 {workflow::render(flow, id, run.sha, disabled, control_enabled, (scope.id, mode), on_action)}

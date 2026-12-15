@@ -295,6 +295,14 @@ impl Replay {
                 }
                 require(
                     Some(plan) == run.proposal.as_ref()
+                        && (*mode != WorkMode::Offline
+                            || (run
+                                .planning
+                                .as_ref()
+                                .is_some_and(|p| p.mode == WorkMode::T3 && p.turn.is_some())
+                                && confirmation
+                                    .as_ref()
+                                    .is_some_and(|c| c.selection.supports_offline_roles())))
                         && (*mode == WorkMode::Local
                             || plan
                                 .binding

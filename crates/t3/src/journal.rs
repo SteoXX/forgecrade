@@ -40,6 +40,36 @@ struct Cancellation {
     run: Uuid,
 }
 
+impl crate::RoleProof {
+    /// Preserve completed evidence in a workflow journal without creating dispatch authority.
+    ///
+    /// # Errors
+    /// Refuses mismatched, partial or conflicting records.
+    pub fn retain(&self, root: &Path) -> Result<(), ProviderError> {
+        self.receipt.validate(&self.intent)?;
+        let journal = Journal::open(root)?;
+        let _owner = journal.lock()?;
+        journal.ensure_file(&journal.path(&self.intent, "intent"), &self.intent)?;
+        journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
+    }
+
+    /// Read an exact retained pair without creating a directory or acquiring dispatch rights.
+    ///
+    /// # Errors
+    /// Refuses a missing or inconsistent record.
+    pub fn retained(root: &Path, intent: TurnIntent) -> Result<Self, ProviderError> {
+        check_directory(root)?;
+        let journal = Journal {
+            directory: root.join("t3-receipts"),
+            intervals: root.join("intervals"),
+        };
+        let receipt = journal
+            .read_receipt(&intent)?
+            .ok_or(ProviderError::Conflict)?;
+        Ok(Self { intent, receipt })
+    }
+}
+
 impl Journal {
     pub(crate) fn open(root: &Path) -> Result<Self, ProviderError> {
         check_directory(root)?;

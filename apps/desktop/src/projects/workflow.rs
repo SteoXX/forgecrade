@@ -23,9 +23,14 @@ pub(super) fn proposal(
     can_launch: bool,
     run: RunId,
     confirmation: Option<Confirmation>,
+    t3: bool,
     on_action: Callback<Command>,
 ) -> Element {
     let confirmed_label = confirmation.as_ref().map(|value| value.digest.to_string());
+    let scoped = confirmation.clone().filter(|c| {
+        t3 && forgecrade_application::T3Diagnostic::SUPPORTED
+            && c.selection.supports_offline_roles()
+    });
     let launch_label = if confirmation.is_some() {
         "Conferma digest e avvia"
     } else {
@@ -59,6 +64,17 @@ pub(super) fn proposal(
                 }
             }
             if can_launch {
+                if let Some(proof)=scoped {
+                    button {class:"btn outline",r#type:"button", onclick:move |_|{
+                        let proof=proof.clone();
+                        spawn(async move{
+                            if confirm("Conferma digest e autorizza Testo T3 offline",format!("Tre turni senza rete per modulo, esempi e revisione. Solo copie isolate dei due file. Limite di 12 minuti. Digest {}",proof.digest)).await
+                                && let Some(path)=super::choose_directory("Seleziona T3 Code 0.1.16 per Testo").await {
+                                on_action.call(Command::LaunchOffline(run,proof,path));
+                            }
+                        });
+                    },"Avvia i tre ruoli T3 offline"}
+                }
                 button {
                     class: "btn accent action-start", r#type: "button",
                     onclick: move |_| {
@@ -86,6 +102,7 @@ pub(super) fn render(
     let (label, tone) = workflow_label(flow.phase);
     let mode_label = match flow.mode {
         WorkMode::Local => "Worker locali",
+        WorkMode::Offline => "T3 offline · ruoli isolati",
         WorkMode::T3 => "T3 Code · storico in sola lettura",
     };
     rsx! {
@@ -101,7 +118,7 @@ pub(super) fn render(
             if let Some(reason) = flow.reason() {
                 p { class: "notice warning", "{hold_label(reason)}" }
             }
-            if flow.mode==WorkMode::Local && matches!(flow.phase, ApprovalPhase::Running) {
+            if flow.mode!=WorkMode::T3 && matches!(flow.phase, ApprovalPhase::Running) {
                 button {
                     r#type: "button", class: "btn outline action-start",
                     disabled: !control_enabled,

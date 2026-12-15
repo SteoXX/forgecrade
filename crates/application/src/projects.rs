@@ -101,6 +101,15 @@ pub(super) fn repeats(command: &Command, action: &ProjectAction) -> bool {
             id == run && value == attempt
         }
         (
+            Command::LaunchOffline(id, value, _),
+            A::Launch {
+                run,
+                mode: WorkMode::Offline,
+                confirmation: Some(confirm),
+                ..
+            },
+        ) => id == run && value == confirm,
+        (
             Command::ConfirmLaunch(id, value),
             A::Launch {
                 run,
@@ -292,7 +301,7 @@ impl Session {
         recorded: bool,
     ) -> Result<(), AppError> {
         use sha2::{Digest as _, Sha256};
-        let Command::SuggestOffline(..) = command else {
+        let (Command::SuggestOffline(..) | Command::LaunchOffline(..)) = command else {
             return Ok(());
         };
         let path = self
@@ -422,8 +431,16 @@ impl Session {
                 let job = suggestions::reserve(&mut self.store, repo, &entry, scope, run, bundle)?;
                 return Ok(Prepared::Planning(Box::new(job)));
             }
-            Command::Launch(id) | Command::ConfirmLaunch(id, _) => {
-                let confirmation = if let Command::ConfirmLaunch(_, confirm) = command {
+            Command::Launch(id)
+            | Command::ConfirmLaunch(id, _)
+            | Command::LaunchOffline(id, _, _) => {
+                let offline = matches!(command, Command::LaunchOffline(..));
+                if offline && !T3Diagnostic::SUPPORTED {
+                    return Err(AppError::Unavailable);
+                }
+                let confirmation = if let Command::ConfirmLaunch(_, confirm)
+                | Command::LaunchOffline(_, confirm, _) = command
+                {
                     Some(confirm)
                 } else {
                     None
@@ -437,7 +454,11 @@ impl Session {
                     scope,
                     run: id,
                     sha: run.sha,
-                    mode: WorkMode::Local,
+                    mode: if offline {
+                        WorkMode::Offline
+                    } else {
+                        WorkMode::Local
+                    },
                     plan,
                     confirmation,
                 }

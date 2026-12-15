@@ -66,6 +66,15 @@ impl TextWorkflow {
             else {
                 return Ok(());
             };
+            if control.peer.is_some() {
+                // Both reservations are durable. Only one confined runtime may own
+                // the staged bundle at a time, including shutdown and verification.
+                for attempt in attempts {
+                    self.perform(control, &work, &selection, attempt, check_budget)
+                        .await?;
+                }
+                continue;
+            }
             match attempts.pop() {
                 Some(right) => {
                     if let Some(left) = attempts.pop() {
@@ -155,6 +164,116 @@ impl TextWorkflow {
         .await
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    async fn scoped_role(
+        &self,
+        control: &Control,
+        work: &Arc<WorkRepository>,
+        attempt: &WorkAttempt,
+    ) -> Result<(Option<forgecrade_domain::PlanTurn>, Vec<String>, bool)> {
+        use forgecrade_t3::{DispatchLease, DispatchVersion, ProviderError, RoleProof, TurnIntent};
+        let Some(peer) = &control.peer else {
+            return Ok((None, vec![], true));
+        };
+        let (role, token) = match (attempt.task, attempt.number) {
+            (WorkTask::Qa, _) => return Ok((None, vec![], true)),
+            (WorkTask::Trim, 1) => ("module", 1),
+            (WorkTask::Examples, 1) => ("examples", 2),
+            (WorkTask::Review, 1) => ("audit", 3),
+            _ => return Err(TextError::Unavailable),
+        };
+        let scope = control.scope;
+        let sha = attempt.input;
+        let id = uuid::Uuid::parse_str(attempt.id.as_str()).map_err(|_| TextError::State)?;
+        let intent = TurnIntent::new(
+            &format!("{id}-{role}"),
+            sha.as_str(),
+            DispatchVersion::Scoped,
+        )
+        .map_err(|_| TextError::State)?;
+        let area = Arc::clone(work);
+        let reservation = attempt.clone();
+        let authority = move |this: &TextWorkflow| -> Result<u64> {
+            let view = this.running(scope)?;
+            let flow = workflow(scope, &view)?;
+            if flow.mode != forgecrade_domain::WorkMode::Offline {
+                return Err(TextError::State);
+            }
+            flow.attempts
+                .iter()
+                .find(|r| r.attempt == reservation && r.outcome.is_none())
+                .map(|r| r.started_at)
+                .ok_or(TextError::State)
+        };
+        let check = authority.clone();
+        let owner = Arc::clone(&control.owner);
+        let (at, state) = self
+            .blocking(move |this| {
+                let _owner = owner;
+                let at = check(&this)?;
+                let state = tempfile::Builder::new()
+                    .prefix("forgecrade-text-")
+                    .tempdir_in("/tmp")
+                    .map_err(|_| TextError::Unavailable)?;
+                forgecrade_git::IsolatedRepository::create(&state.path().join("repo"))?
+                    .reproduce_flat(
+                        area.owned()?.repository(),
+                        sha.as_str(),
+                        &["index.mjs", "index.test.mjs"],
+                    )?;
+                Ok((at, state))
+            })
+            .await?;
+        control.check()?;
+        let expires = crate::coordinator::now()?.saturating_add(
+            u64::try_from(
+                control
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .map_err(|_| TextError::State)?,
+        );
+        let lease = DispatchLease::new(token, expires).map_err(|_| TextError::State)?;
+        let cancel = control.cancel.child_token();
+        let session = self.clone();
+        let stop = cancel.clone();
+        let job = peer.role(state, intent.clone(), lease, cancel.clone(), move || {
+            if authority(&session).ok() != Some(at) || stop.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(())
+        });
+        let (receipt, edits) = self
+            .observe_check(control, &cancel, job)
+            .await?
+            .map_err(|_| TextError::Unavailable)?;
+        let proof = RoleProof { intent, receipt };
+        proof
+            .verify(id, role, sha.as_str(), at, expires)
+            .map_err(|_| TextError::State)?;
+        let turn = proof.receipt.turn();
+        let evidence = forgecrade_domain::PlanTurn {
+            thread_id: turn.thread_id().into(),
+            run_id: turn.run_id().into(),
+            project_id: turn.project_id().into(),
+            worktree: turn.worktree().into(),
+            input_sha: sha,
+            started_at: turn.started_at(),
+            completed_at: turn.completed_at(),
+        };
+        let accepted = role != "audit" || proof.receipt.output() == format!("APPROVE {sha}");
+        let owner = Arc::clone(&control.owner);
+        self.blocking(move |this| {
+            let _owner = owner;
+            proof
+                .retain(&this.workspace()?.join(scope.run.as_str()))
+                .map_err(|_| TextError::State)
+        })
+        .await?;
+        Ok((Some(evidence), edits, accepted))
+    }
+
     async fn perform(
         &self,
         control: &Control,
@@ -169,6 +288,15 @@ impl TextWorkflow {
         let token = control.cancel.clone();
         let owner = Arc::clone(&control.owner);
         let work_area = Arc::clone(work);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (turn, edits, accepted) = self.scoped_role(control, work, &attempt).await?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (turn, edits, accepted) = if control.peer.is_some() {
+            return Err(TextError::Unavailable);
+        } else {
+            (None, Vec::<String>::new(), true)
+        };
+        let scoped = turn.is_some();
         let (attempt, started) = self
             .blocking(move |this| {
                 let _owner = owner;
@@ -216,7 +344,18 @@ impl TextWorkflow {
                         };
                         check_deadline(&token, deadline)?;
                         this.running(scope)?;
-                        Started::Written(work_area.record(&checkout, &attempt, previous, &text)?)
+                        let output = if scoped {
+                            let [peer_output] = edits.as_slice() else {
+                                return Err(TextError::State);
+                            };
+                            if peer_output != &text {
+                                return Err(TextError::State);
+                            }
+                            peer_output
+                        } else {
+                            &text
+                        };
+                        Started::Written(work_area.record(&checkout, &attempt, previous, output)?)
                     }
                 };
                 Ok((attempt, started))
@@ -230,7 +369,7 @@ impl TextWorkflow {
             commit: attempt.input,
             checks: None,
             verdict: WorkVerdict::Written,
-            turn: None,
+            turn,
             exit: None,
             duration_ms: None,
             reason: None,
@@ -296,8 +435,8 @@ impl TextWorkflow {
                     )
                     .await?;
                 match review {
-                    TextReview::Approved => outcome.verdict = WorkVerdict::Approved,
-                    TextReview::Rejected => {
+                    TextReview::Approved if accepted => outcome.verdict = WorkVerdict::Approved,
+                    TextReview::Approved | TextReview::Rejected => {
                         outcome.verdict = WorkVerdict::Rejected;
                         outcome.reason = Some(RepairReason::Tests);
                     }

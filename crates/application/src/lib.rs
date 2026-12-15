@@ -72,6 +72,8 @@ pub enum Command {
     CancelPlanner(RunId, AttemptId),
     /// Confirm the displayed proposal and authorize a local workflow.
     ConfirmLaunch(RunId, Confirmation),
+    /// Confirm the exact T3 proposal and separately authorize three networkless roles.
+    LaunchOffline(RunId, Confirmation, PathBuf),
     /// Start the exact manual plan from the displayed revision.
     Launch(RunId),
     /// Stop dispatching work on this revision.
@@ -402,7 +404,7 @@ impl Client {
                 .iter()
                 .filter(|r| {
                     r.workflow.as_ref().is_some_and(|flow| {
-                        flow.mode == WorkMode::Local
+                        flow.mode != WorkMode::T3
                             && (!snapshot.branches.is_empty()
                                 || matches!(
                                     flow.phase,
@@ -552,6 +554,10 @@ impl Client {
         if self.cancellation.is_cancelled() {
             return Err(AppError::Unavailable);
         }
+        let bundle = match &command {
+            Command::LaunchOffline(_, _, path) => Some(path.clone()),
+            _ => None,
+        };
         let checks = self.checks.clone();
         let workflow = Arc::clone(&self.text);
         let (next, _slot) = self
@@ -578,9 +584,12 @@ impl Client {
                 self.check(check).await?;
             }
             Prepared::Workflow(root, action) => {
-                let operation = self
-                    .text
-                    .apply(root, *action, self.cancellation.child_token());
+                let operation = self.text.apply_with_bundle(
+                    root,
+                    *action,
+                    bundle,
+                    self.cancellation.child_token(),
+                );
                 tokio::pin!(operation);
                 let mut refresh = tokio::time::interval(std::time::Duration::from_millis(350));
                 refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

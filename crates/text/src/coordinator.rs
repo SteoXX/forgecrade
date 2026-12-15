@@ -62,6 +62,7 @@ impl Scope {
 }
 
 pub(crate) struct Control {
+    pub(crate) peer: Option<forgecrade_t3::OfflineCheck>,
     pub(crate) scope: Scope,
     pub(crate) deadline: Instant,
     pub(crate) cancel: CancellationToken,
@@ -160,6 +161,30 @@ impl TextWorkflow {
         action: ProjectAction,
         cancel: CancellationToken,
     ) -> Result<ProjectView> {
+        self.apply_with_bundle(root, action, None, cancel).await
+    }
+
+    /// Apply a Text command with a separate, explicit grant for the synthetic roles.
+    ///
+    /// # Errors
+    /// An absent or mismatched grant cannot authorize a dispatch.
+    pub async fn apply_with_bundle(
+        &self,
+        root: Digest,
+        action: ProjectAction,
+        bundle: Option<PathBuf>,
+        cancel: CancellationToken,
+    ) -> Result<ProjectView> {
+        let offline = matches!(
+            &action,
+            ProjectAction::Launch {
+                mode: WorkMode::Offline,
+                ..
+            }
+        );
+        if offline != bundle.is_some() {
+            return Err(TextError::Unavailable);
+        }
         let run = match &action {
             ProjectAction::Launch { run, .. }
             | ProjectAction::Decide { run, .. }
@@ -217,7 +242,17 @@ impl TextWorkflow {
         }
         let cancel = cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
+        let peer = if let Some(bundle) = bundle {
+            Some(
+                forgecrade_t3::OfflineCheck::prepare(bundle, &cancel)
+                    .await
+                    .map_err(|_| TextError::Unavailable)?,
+            )
+        } else {
+            None
+        };
         let control = Control {
+            peer,
             scope,
             deadline: Instant::now() + Duration::from_millis(PLAN_MS),
             cancel,
@@ -226,7 +261,7 @@ impl TextWorkflow {
         control.check()?;
         let approved = match &action {
             ProjectAction::Launch {
-                mode: WorkMode::Local,
+                mode: WorkMode::Local | WorkMode::Offline,
                 ..
             } => None,
             ProjectAction::Decide { gate, .. } => Some(*gate),
@@ -436,7 +471,11 @@ impl TextWorkflow {
             } => {
                 let binding = plan.binding.as_ref().ok_or(TextError::State)?;
                 crate::git::verify_planner(&self.state, run)?;
-                if *mode != WorkMode::Local {
+                if *mode == WorkMode::T3
+                    || (*mode == WorkMode::Offline
+                        && (!binding.selection.supports_offline_roles()
+                            || binding.source != PlanSource::Standard))
+                {
                     return Err(TextError::Unavailable);
                 }
                 if run.status != IntakeStatus::Ready
