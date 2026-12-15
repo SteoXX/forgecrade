@@ -53,16 +53,21 @@ mod entry {
             eprintln!("{USAGE}");
             return ExitCode::from(1);
         };
-        let configuration = std::env::var_os("FORGECRADE_T3_BINARY").map(|path| OverlayRuntime {
-            t3_binary: PathBuf::from(path),
-            helper: std::env::current_exe()
-                .and_then(|exe| exe.canonicalize())
-                .unwrap_or_default(),
-        });
         let cancel = tokio_util::sync::CancellationToken::new();
         let observe = async {
-            if let Some(configuration) = &configuration {
-                observe_worker_with_bundle(&request, configuration, cancel.clone()).await
+            if let Some(binary) = std::env::var_os("FORGECRADE_T3_BINARY") {
+                let helper = tokio::task::spawn_blocking(|| {
+                    std::env::current_exe().and_then(|exe| exe.canonicalize())
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let configuration = OverlayRuntime {
+                    t3_binary: binary.into(),
+                    helper,
+                };
+                observe_worker_with_bundle(&request, &configuration, cancel.clone()).await
             } else {
                 observe_worker(&request, cancel.clone()).await
             }

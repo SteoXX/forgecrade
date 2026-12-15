@@ -140,6 +140,56 @@ mod linux {
             .ok_or(CodaError::Unavailable)
     }
 
+    async fn prepare<T: Send + 'static>(
+        cancel: &CancellationToken,
+        deadline: u64,
+        operation: impl FnOnce() -> Result<T, CodaError> + Send + 'static,
+    ) -> Result<T, CodaError> {
+        let signal = cancel.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            if signal.is_cancelled() || now_ns()? >= deadline {
+                return Err(CodaError::Interrupted);
+            }
+            let value = operation()?;
+            if signal.is_cancelled() || now_ns()? >= deadline {
+                return Err(CodaError::Interrupted);
+            }
+            Ok(value)
+        })
+        .await
+        .map_err(|_| CodaError::Unavailable)??;
+        if cancel.is_cancelled() || now_ns()? >= deadline {
+            return Err(CodaError::Interrupted);
+        }
+        Ok(value)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_staging_rechecks_cancellation_and_deadline() {
+        for abort in [false, true] {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let (release, latch) = std::sync::mpsc::channel();
+            let cancel = CancellationToken::new();
+            let deadline = now_ns().unwrap() + if abort { 2_000_000_000 } else { 20_000_000 };
+            let signal = cancel.clone();
+            let work = tokio::spawn(async move {
+                prepare(&signal, deadline, move || {
+                    send.send(()).unwrap();
+                    latch.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                })
+                .await
+            });
+            receive.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if abort {
+                cancel.cancel();
+            }
+            release.send(()).unwrap();
+            assert!(matches!(work.await.unwrap(), Err(CodaError::Interrupted)));
+        }
+    }
+
     pub(super) async fn launch(
         files: &[(&str, &[u8])],
         invocation: CodaInvocation<'_>,
@@ -155,10 +205,6 @@ mod linux {
         let deadline_ns = now_ns()?
             .checked_add(nanos)
             .ok_or(CodaError::InvalidInput)?;
-        let mut staging = tempfile::Builder::new()
-            .prefix(PREFIX)
-            .tempfile_in("/tmp")
-            .map_err(|_| CodaError::Unavailable)?;
         let request = Request {
             files: files
                 .iter()
@@ -167,18 +213,22 @@ mod linux {
             command: invocation.into(),
             deadline_ns,
         };
-        let wire = serde_json::to_vec(&request).map_err(|_| CodaError::InvalidInput)?;
-        if wire.len() as u64 > MAX_REQUEST {
-            return Err(CodaError::InvalidInput);
-        }
-        staging
-            .write_all(&wire)
-            .map_err(|_| CodaError::Unavailable)?;
+        let (staging, program) = prepare(cancel, deadline_ns, move || {
+            let mut staging = tempfile::Builder::new()
+                .prefix(PREFIX)
+                .tempfile_in("/tmp")
+                .map_err(|_| CodaError::Unavailable)?;
+            let wire = serde_json::to_vec(&request).map_err(|_| CodaError::InvalidInput)?;
+            if wire.len() as u64 > MAX_REQUEST {
+                return Err(CodaError::InvalidInput);
+            }
+            staging
+                .write_all(&wire)
+                .map_err(|_| CodaError::Unavailable)?;
+            Ok((staging, helper()?))
+        })
+        .await?;
         let path = staging.path();
-        let program = helper()?;
-        if cancel.is_cancelled() || now_ns()? >= deadline_ns {
-            return Err(CodaError::Interrupted);
-        }
         let mut child = Command::new(program)
             .arg("--qa-worker")
             .arg(path)
@@ -300,13 +350,21 @@ mod linux {
     pub(super) async fn serve(path: &Path) -> bool {
         let report = run(path).await;
         let reply = Reply::from(report);
-        let mut stdout = BufWriter::new(std::io::stdout().lock());
-        serde_json::to_writer(&mut stdout, &reply).is_ok() && stdout.flush().is_ok()
+        tokio::task::spawn_blocking(move || {
+            let mut stdout = BufWriter::new(std::io::stdout().lock());
+            serde_json::to_writer(&mut stdout, &reply).is_ok() && stdout.flush().is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn run(path: &Path) -> Result<CodaOutput, CodaError> {
-        let lease = inherited_lease()?;
-        let request = read_request(path)?;
+        let path = path.to_owned();
+        let (lease, request) = tokio::task::spawn_blocking(move || {
+            Ok::<_, CodaError>((inherited_lease()?, read_request(&path)?))
+        })
+        .await
+        .map_err(|_| CodaError::Unavailable)??;
         let remaining = |deadline: u64| -> Result<Duration, CodaError> {
             let duration = Duration::from_nanos(deadline.saturating_sub(now_ns()?));
             if duration > MAX_INVOCATION {

@@ -152,7 +152,9 @@ pub(crate) async fn validate(intent: &Intent) -> Result<CodaCase, Refusal> {
 
 pub(crate) async fn executable() -> Result<(), Refusal> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        || !crate::worker::available()
+        || !tokio::task::spawn_blocking(crate::worker::available)
+            .await
+            .unwrap_or(false)
         || !forgecrade_runtime::probe_check_support().await
     {
         return Err(Refusal::ExecutionUnavailable);
