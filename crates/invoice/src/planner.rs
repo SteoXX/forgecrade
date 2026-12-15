@@ -63,6 +63,20 @@ pub struct Invoice {
     cancel: CancellationToken,
 }
 
+// A live PID alone is not proof that its dispatcher survived a failed write.
+// Only this process can attest that one of its own executions has unwound.
+type Execution = (Uuid, u64);
+static ENDED: std::sync::Mutex<std::collections::BTreeSet<Execution>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct ExecutionOwner(Execution);
+impl Drop for ExecutionOwner {
+    fn drop(&mut self) {
+        if let Ok(mut ended) = ENDED.lock() {
+            ended.insert(self.0);
+        }
+    }
+}
+
 impl Invoice {
     /// Binds an Invoice planner to its journal and private workspace.
     ///
@@ -260,8 +274,15 @@ impl Invoice {
             let Some(lease) = current.lease.filter(|_| claim.appended) else {
                 return Ok(current);
             };
+            let owner = ExecutionOwner((current.seed.run, lease.token));
             reserved(&current);
             plan = self.execute(&repo, lease.token)?;
+            let key = owner.0;
+            drop(owner);
+            ENDED
+                .lock()
+                .map_err(|_| InvoiceError::LeaseLost)?
+                .remove(&key);
         }
         Ok(plan)
     }
@@ -377,11 +398,21 @@ impl Invoice {
             return self.settle(repo, None);
         }
         if let Some(lease) = plan.lease {
-            if !owner_exited(lease.pid) {
+            let key = (plan.seed.run, lease.token);
+            let ended = lease.pid == std::process::id()
+                && ENDED
+                    .lock()
+                    .map_err(|_| InvoiceError::LeaseLost)?
+                    .contains(&key);
+            if !ended && !owner_exited(lease.pid) {
                 return Ok(plan);
             }
             repo.assert_idle()?;
             plan = self.stop(repo, lease.token, StopReason::Interrupted)?;
+            ENDED
+                .lock()
+                .map_err(|_| InvoiceError::LeaseLost)?
+                .remove(&key);
         }
         if plan.status == Status::Reserved && !plan.pending.is_empty() {
             plan = self.collect(repo, None)?;
@@ -954,6 +985,44 @@ mod tests {
             })
             .unwrap();
         assert_eq!(invoice.snapshot().unwrap(), Some(plan));
+    }
+
+    #[test]
+    fn same_process_abandoned_wave_can_be_cancelled_once() {
+        let (_temp, invoice, _) = test_fixture().unwrap();
+        let other = invoice.clone();
+        let (hold, wait) = std::sync::mpsc::channel();
+        let (go, start) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            other.run_observed(Scenario::Standard, None, |plan| {
+                hold.send(plan.clone()).unwrap();
+                start
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+        });
+        let active = wait
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(invoice.reconcile().unwrap(), Some(active));
+        invoice
+            .update(|_, _| {
+                go.send(()).unwrap();
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Err(InvoiceError::Store(_))
+                ));
+                Ok(Vec::new())
+            })
+            .unwrap();
+        let plan = invoice.snapshot().unwrap().unwrap();
+        invoice
+            .control(Control::new(plan.seed.run, crate::ControlAction::Cancel))
+            .unwrap();
+        let stopped = invoice.reconcile().unwrap().unwrap();
+        assert_eq!(stopped.status, Status::Cancelled);
+        assert_eq!(stopped.turns, plan.turns);
+        assert_eq!(invoice.reconcile().unwrap(), Some(stopped));
     }
 
     #[test]
