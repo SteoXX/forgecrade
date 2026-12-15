@@ -31,6 +31,21 @@ enum Action {
     Decide(Box<Decision>),
 }
 
+#[derive(Clone, Copy)]
+enum Ticket {
+    Read(u64),
+    Mutation(u64),
+}
+
+impl Ticket {
+    fn current(self, reads: u64, mutations: u64) -> bool {
+        match self {
+            Self::Read(epoch) => epoch == reads,
+            Self::Mutation(epoch) => epoch == mutations,
+        }
+    }
+}
+
 #[component]
 pub(crate) fn Invoice(
     client: Signal<Option<Client>>,
@@ -91,7 +106,11 @@ pub(crate) fn Invoice(
             revision += 1;
         }
         reads += 1;
-        let ticket = *reads.peek();
+        let ticket = if reading {
+            Ticket::Read(*reads.peek())
+        } else {
+            Ticket::Mutation(*revision.peek())
+        };
         if concurrent {
             control_pending.set(true);
         } else {
@@ -100,10 +119,9 @@ pub(crate) fn Invoice(
         failure.set(None);
         spawn(async move {
             let result = apply(&handle, action).await;
-            if !reading || ticket == *reads.peek() {
+            if ticket.current(*reads.peek(), *revision.peek()) {
                 match result {
-                    Ok(next) if ticket == *reads.peek() => plan.set(next),
-                    Ok(_) => {}
+                    Ok(next) => plan.set(next),
                     Err(error) => failure.set(Some(error.to_string())),
                 }
             }
@@ -645,6 +663,21 @@ fn pending_gates(time: Option<u64>, invoice: Option<u64>, atlas: Option<u64>) ->
 #[cfg(test)]
 mod inbox_tests {
     use super::*;
+    #[test]
+    fn running_refresh_cannot_discard_terminal_mutation() {
+        let run = Ticket::Mutation(1);
+        let refresh = Ticket::Read(2);
+        let mut status = None;
+        for (ticket, update) in [(refresh, Status::Running), (run, Status::AwaitingApproval)] {
+            if ticket.current(2, 1) {
+                status = Some(update);
+            }
+        }
+        assert_eq!(status, Some(Status::AwaitingApproval));
+        assert!(!refresh.current(3, 1));
+        assert!(!run.current(4, 2));
+    }
+
     #[test]
     fn pending_decisions_follow_expiry_and_concurrent_consumption() {
         assert_eq!(pending_gates(Some(1), None, None), [false, false]);
