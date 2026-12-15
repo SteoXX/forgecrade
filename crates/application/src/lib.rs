@@ -197,6 +197,7 @@ struct Session {
 #[derive(Clone)]
 pub struct Client {
     session: Arc<Mutex<Session>>,
+    invoice_supported: bool,
     changes: watch::Sender<u64>,
     checks: Arc<Semaphore>,
     text: Arc<TextWorkflow>,
@@ -235,7 +236,7 @@ impl Client {
 
     /// Open one specific application root, also used for isolated end-to-end testing.
     pub async fn open_at(root: PathBuf) -> Result<Self, AppError> {
-        let (mut session, text) = tokio::task::spawn_blocking(move || {
+        let (mut session, text, invoice_supported) = tokio::task::spawn_blocking(move || {
             let owner = Instance::acquire(&root).map_err(|_| AppError::Locked)?;
             let root = owner.root().to_path_buf();
             let database = receipts::database(&root)?;
@@ -257,6 +258,7 @@ impl Client {
                     restore: None,
                 },
                 text,
+                invoice::Invoice::execution_supported(),
             ))
         })
         .await
@@ -265,6 +267,7 @@ impl Client {
         tracing::info!(name:"desktop.session.opened", checks_available = session.checks_available);
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
+            invoice_supported,
             text: Arc::new(text),
             checks: Arc::new(Semaphore::new(STANDALONE_CHECKS)),
             changes: watch::channel(0).0,

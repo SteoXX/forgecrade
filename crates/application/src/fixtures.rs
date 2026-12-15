@@ -68,7 +68,7 @@ impl Client {
 
     /// Whether this build can execute the local Invoice profile.
     pub fn invoice_supported(&self) -> bool {
-        Invoice::execution_supported()
+        self.invoice_supported
     }
 
     /// Read the synthetic Invoice profile without dispatching work.

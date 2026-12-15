@@ -109,36 +109,16 @@ impl OfflineT3Session {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        check_directory(state)?;
-        if state.parent().is_none() {
-            return Err(ProviderError::Scope);
-        }
+        let root = state.to_owned();
+        let PreparedState {
+            repo,
+            owner,
+            socket,
+            worktrees,
+        } = prepare_async(cancel, move || PreparedState::open(&root, profile)).await?;
         let bundle = files.bundle_path();
         let sidecar = files.sidecar_path();
-        let repo = state.join("repo");
-        check_directory(&repo)?;
-        check_directory(&repo.join(".git"))?;
-        if repo.join(".git/objects/info/alternates").exists() {
-            return Err(ProviderError::Scope);
-        }
-        for directory in ["t3-runtime", "intervals", "t3-receipts"] {
-            create_private_directory(&state.join(directory))?;
-        }
-        let owner = Arc::new(runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?);
-        bind_profile(&state.join("t3-runtime"), profile)?;
-        let worktrees_root = state.join("t3-runtime/worktrees");
-        create_private_directory(&worktrees_root)?;
-        let worktrees = worktrees_root.join("repo");
-        create_private_directory(&worktrees)?;
-        let socket = Arc::new(
-            tempfile::Builder::new()
-                .prefix("forgecrade-t3-")
-                .tempdir_in("/tmp")
-                .map_err(|_| ProviderError::Storage)?,
-        );
-
         let control = socket.path().join("control");
-        create_private_directory(&control)?;
         let provider_socket = socket.path().join("codex.sock");
         let mut broker = crate::broker::Broker::start(
             &provider_socket,
@@ -260,7 +240,10 @@ impl OfflineT3Session {
                     return Err(ProviderError::Cancelled);
                 }
                 session.runtime.check_alive()?;
-                if session.socket.path().join("control/t3.sock").exists() {
+                if tokio::fs::try_exists(session.socket.path().join("control/t3.sock"))
+                    .await
+                    .map_err(|_| ProviderError::Storage)?
+                {
                     return Ok(());
                 }
                 tokio::select! {
@@ -297,6 +280,65 @@ impl OfflineT3Session {
         let provider = self.broker.shutdown().await;
         let runtime = self.runtime.stop_and_reap().await;
         provider.and(runtime)
+    }
+}
+
+struct PreparedState {
+    repo: PathBuf,
+    owner: Arc<RuntimeLock>,
+    socket: Arc<tempfile::TempDir>,
+    worktrees: PathBuf,
+}
+
+impl PreparedState {
+    fn open(state: &Path, profile: FixtureProfile) -> Result<Self, ProviderError> {
+        check_directory(state)?;
+        if state.parent().is_none() {
+            return Err(ProviderError::Scope);
+        }
+        let repo = state.join("repo");
+        check_directory(&repo)?;
+        check_directory(&repo.join(".git"))?;
+        if repo.join(".git/objects/info/alternates").exists() {
+            return Err(ProviderError::Scope);
+        }
+        for directory in ["t3-runtime", "intervals", "t3-receipts"] {
+            create_private_directory(&state.join(directory))?;
+        }
+        let owner = Arc::new(runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?);
+        bind_profile(&state.join("t3-runtime"), profile)?;
+        let worktrees_root = state.join("t3-runtime/worktrees");
+        create_private_directory(&worktrees_root)?;
+        let worktrees = worktrees_root.join("repo");
+        create_private_directory(&worktrees)?;
+        let socket = Arc::new(
+            tempfile::Builder::new()
+                .prefix("forgecrade-t3-")
+                .tempdir_in("/tmp")
+                .map_err(|_| ProviderError::Storage)?,
+        );
+
+        let control = socket.path().join("control");
+        create_private_directory(&control)?;
+
+        Ok(Self {
+            repo,
+            owner,
+            socket,
+            worktrees,
+        })
+    }
+}
+
+async fn prepare_async<T: Send + 'static>(
+    cancel: &CancellationToken,
+    prepare: impl FnOnce() -> Result<T, ProviderError> + Send + 'static,
+) -> Result<T, ProviderError> {
+    // Preparation cannot dispatch. A cancelled blocking job drops its private resources on return.
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        result = tokio::task::spawn_blocking(prepare) => result.map_err(|_| ProviderError::Storage)?,
     }
 }
 
@@ -962,6 +1004,27 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, ProviderE
 
 #[cfg(test)]
 mod lock_tests {
+    #[tokio::test]
+    async fn cancellation_and_timer_remain_live_during_blocking_preparation() {
+        let cancel = CancellationToken::new();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, started) = oneshot::channel();
+        let pending = prepare_async(&cancel, move || {
+            ready.send(()).unwrap();
+            blocked
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| ProviderError::Storage)
+        });
+        let stop = async {
+            started.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(pending, stop);
+        assert!(matches!(result, Err(ProviderError::Cancelled)));
+        release.send(()).unwrap();
+    }
+
     use super::*;
     #[test]
     fn only_last_owner_releases_lock_even_with_a_duplicate_descriptor() {
