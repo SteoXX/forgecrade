@@ -366,6 +366,11 @@ pub(crate) fn derive(
     if let Some(plan) = &inventory.invoice {
         let mut history = History::new("invoice".into(), plan.seed.base_sha.to_string())?;
         let first = evidence.next_receipt;
+        if let Some(root) = evidence.source
+            && plan.seed.runtime.is_some()
+        {
+            ensure_invoice_inventory(&root.join("invoice"), plan)?;
+        }
         for review in &plan.reviews {
             history.tip(review.sha);
             for parent in &review.parents {
@@ -611,6 +616,57 @@ pub(crate) fn derive(
 }
 
 pub(crate) use forgecrade_domain::review_verdict as verdict;
+
+// V2 can only represent correlated journal turns. Never certify a snapshot
+// that would discard a private claim, receipt or commit from a partial wave.
+fn ensure_invoice_inventory(area: &Path, plan: &Plan) -> Result<()> {
+    let mut roles = std::collections::BTreeSet::new();
+    for review in &plan.reviews {
+        if review.turn.is_some() {
+            roles.insert(format!("{}-{}", module_name(review.task), review.attempt));
+        }
+    }
+    if plan.candidate.is_some() {
+        roles.insert("review".into());
+    }
+    let receipts = area.join("t3-receipts");
+    for dir in [area, receipts.as_path()] {
+        if !crate::present(dir)? {
+            continue;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            if !(if dir == area {
+                matches!(ext, "verified" | "claim")
+            } else {
+                matches!(ext, "intent" | "invoice" | "receipt" | "attestation")
+            }) {
+                continue;
+            }
+            let key = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .ok_or(ArchiveError::Invalid("Invoice evidence name"))?;
+            let role = if dir == area {
+                key
+            } else {
+                key.strip_prefix(&format!("{}-", plan.seed.run))
+                    .ok_or(ArchiveError::Invalid("Invoice evidence run"))?
+            };
+            if !roles.contains(role) {
+                return Err(ArchiveError::Invalid("unaggregated Invoice evidence"));
+            }
+            if ext == "invoice" && !crate::present(&path.with_extension("attestation"))? {
+                return Err(ArchiveError::Invalid("missing Invoice attestation"));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn module_name(module: Module) -> &'static str {
     match module {

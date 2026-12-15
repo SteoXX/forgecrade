@@ -587,7 +587,7 @@ impl Repository {
         oid(&read(&checkout, &["rev-parse", "--verify", "HEAD"])?)
     }
 
-    fn verify_input(&self, job: &Job, input: Oid) -> Result<()> {
+    pub(crate) fn verify_input(&self, job: &Job, input: Oid) -> Result<()> {
         let (_, body) = object(&self.path, &input.to_string(), "commit")?;
         match job.parents.as_slice() {
             [parent] => verified(*parent == input),

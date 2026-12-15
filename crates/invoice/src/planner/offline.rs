@@ -604,7 +604,7 @@ impl OfflineInvoice {
         })
     }
 
-    /// Consolidate missing evidence for a completed review under existing consent.
+    /// Consolidate completed roles independently of aggregation, gate or terminal status.
     /// No dispatch is possible on this path.
     ///
     /// # Errors
@@ -613,10 +613,7 @@ impl OfflineInvoice {
         if !invoice.authorized_offline() {
             return Ok(());
         }
-        let Some(plan) = invoice
-            .snapshot()?
-            .filter(|p| p.candidate.as_ref().is_some_and(|c| c.pass))
-        else {
+        let Some(plan) = invoice.snapshot()?.filter(|p| p.lease.is_none()) else {
             return Ok(());
         };
         let dir = invoice.workspace.join("t3-receipts");
@@ -624,9 +621,13 @@ impl OfflineInvoice {
             .reviews
             .iter()
             .map(|r| r.job().name())
+            .chain(plan.pending.iter().map(crate::Job::name))
             .chain(std::iter::once("review".to_owned()))
         {
             let prefix = format!("{}-{role}", plan.seed.run);
+            if !dir.join(format!("{prefix}.intent")).try_exists()? {
+                continue;
+            }
             if !dir.join(format!("{prefix}.receipt")).try_exists()?
                 || (dir.join(format!("{prefix}.invoice")).try_exists()?
                     && !dir.join(format!("{prefix}.attestation")).try_exists()?)
@@ -749,7 +750,7 @@ impl OfflineInvoice {
         let cancel = &self.invoice.cancel;
         let peers = self.peers(rt, plan)?;
         let result = (|| {
-            let verify = |role: &str, turn: &Turn, output: &str, parents: &[Oid]| {
+            let verify = |role: &str, turn: Option<&Turn>, output: &str, parents: &[Oid]| {
                 let claim: JobClaim =
                     read_record(&self.invoice.workspace.join(format!("{role}.claim")))?;
                 if !matches!(
@@ -757,17 +758,36 @@ impl OfflineInvoice {
                     (1, None) | (2 | 3, Some(_))
                 ) || claim.role != role
                     || claim.run != self.run
-                    || claim.input != turn.input_sha
+                    || turn.is_some_and(|t| claim.input != t.input_sha)
+                    || (turn.is_none() && claim.version != 3)
                     || claim.parents != parents
                 {
                     return Err(InvoiceError::Conflict);
                 }
                 let intent = TurnIntent::new(
                     &format!("{}-{role}", self.run),
-                    &turn.input_sha.to_string(),
+                    &claim.input.to_string(),
                     DispatchVersion::Scoped,
                 )
                 .map_err(|_| InvoiceError::Conflict)?;
+                if turn.is_none() {
+                    let Some(grant) = peers
+                        .for_role(role)
+                        .invoice_grant(&intent)
+                        .map_err(|_| InvoiceError::Conflict)?
+                    else {
+                        return Ok(());
+                    };
+                    crate::verify_role(&journal::load(&self.invoice.database)?, &grant)?;
+                    if role != "review" {
+                        let job = plan
+                            .pending
+                            .iter()
+                            .find(|job| job.name() == role)
+                            .ok_or(InvoiceError::Conflict)?;
+                        self.invoice.repo()?.verify_input(job, claim.input)?;
+                    }
+                }
                 let Observation::Completed(receipt) = rt
                     .block_on(peers.for_role(role).inspect_snapshot(&intent, cancel))
                     .map_err(|_| InvoiceError::ExternalRuntime)?
@@ -775,14 +795,21 @@ impl OfflineInvoice {
                     return Err(InvoiceError::Conflict);
                 };
                 let t = receipt.turn();
-                if receipt.output() != output
-                    || t.thread_id() != turn.thread_id
-                    || t.worktree() != turn.worktree
-                    || t.project_id() != turn.project_id
-                    || t.run_id() != turn.run_id
-                    || t.started_at() != turn.started_at
-                    || t.completed_at() != turn.completed_at
-                    || t.input_sha() != turn.input_sha.to_string()
+                if (receipt.output() != output
+                    && !(turn.is_none()
+                        && role == "review"
+                        && receipt.output() == format!("REJECT {}", claim.input)))
+                    || t.input_sha() != claim.input.to_string()
+                    || t.started_at() < plan.seed.at
+                    || t.completed_at() > self.invoice.now()?
+                    || turn.is_some_and(|turn| {
+                        t.thread_id() != turn.thread_id
+                            || t.worktree() != turn.worktree
+                            || t.project_id() != turn.project_id
+                            || t.run_id() != turn.run_id
+                            || t.started_at() != turn.started_at
+                            || t.completed_at() != turn.completed_at
+                    })
                 {
                     return Err(InvoiceError::Conflict);
                 }
@@ -823,22 +850,46 @@ impl OfflineInvoice {
             for review in &plan.reviews {
                 verify(
                     &review.job().name(),
-                    review.turn.as_ref().ok_or(InvoiceError::Conflict)?,
+                    Some(review.turn.as_ref().ok_or(InvoiceError::Conflict)?),
                     &plan.seed.expected(review.task).to_string(),
                     &review.parents,
                 )?;
             }
-            let candidate = plan
-                .candidate
-                .as_ref()
-                .filter(|c| c.pass)
-                .ok_or(InvoiceError::Conflict)?;
-            verify(
-                "review",
-                &candidate.turn,
-                &format!("APPROVE {}", candidate.sha),
-                &[],
-            )
+            let pending = |role: &str| {
+                self.invoice
+                    .workspace
+                    .join("t3-receipts")
+                    .join(format!("{}-{role}.intent", plan.seed.run))
+                    .try_exists()
+            };
+            for job in &plan.pending {
+                let role = job.name();
+                if pending(&role)? {
+                    verify(
+                        &role,
+                        None,
+                        &plan.seed.expected(job.task).to_string(),
+                        &job.parents,
+                    )?;
+                }
+            }
+            if let Some(candidate) = &plan.candidate {
+                let verdict = if candidate.pass { "APPROVE" } else { "REJECT" };
+                verify(
+                    "review",
+                    Some(&candidate.turn),
+                    &format!("{verdict} {}", candidate.sha),
+                    &[],
+                )?;
+            } else if pending("review")? {
+                let total = plan
+                    .reviews
+                    .last()
+                    .filter(|r| r.task == Module::Total)
+                    .ok_or(InvoiceError::Conflict)?;
+                verify("review", None, &format!("APPROVE {}", total.sha), &[])?;
+            }
+            Ok(())
         })();
         peers.shutdown(rt)?;
         result
@@ -868,6 +919,9 @@ impl OfflineInvoice {
         let repo = self.invoice.repo()?;
         if decision.choice == Choice::Approve {
             self.invoice.authority()?;
+            if !seen.candidate.as_ref().is_some_and(|c| c.pass) {
+                return Err(InvoiceError::Conflict);
+            }
             self.verify_turns(rt, &seen)?;
             repo.diff(&seen)?;
         }
@@ -1881,6 +1935,10 @@ async fn partial_wave_observes_committed_job_without_recharging() {
         let original = std::fs::read(&lost).unwrap();
         std::fs::remove_file(&lost).unwrap();
         drop(profile);
+        OfflineInvoice::consolidate(&open(), &rt).unwrap();
+        assert_eq!(std::fs::read(&lost).unwrap(), original);
+        assert_eq!(open().snapshot().unwrap(), Some(held.clone()));
+        std::fs::remove_file(&lost).unwrap();
         open()
             .control_offline(Control::new(held.seed.run, crate::ControlAction::Resume))
             .unwrap();

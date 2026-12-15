@@ -1874,6 +1874,98 @@ async fn desktop_invoice_reject_recovers_archive_before_and_after_decision()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn desktop_invoice_terminal_and_partial_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_invoice::{Control, ControlAction, Limits, Status};
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    for partial in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("state");
+        let client = Client::open_at(root.clone()).await?;
+        let receipts = root.join("invoice/t3-receipts");
+        let run = client.invoice_offline_inputs(
+            bundle.clone().into(),
+            Limits {
+                concurrency: 1,
+                turns: 1,
+                ..Default::default()
+            },
+            Some(forgecrade_invoice::InvoiceInputs { net: 284, tax: 57 }),
+        );
+        let control = async {
+            if partial {
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+                loop {
+                    if let Some(plan) = client.invoice_snapshot().await? {
+                        let grant = receipts.join(format!("{}-net-1.invoice", plan.seed.run));
+                        if fs::read(grant)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                            .is_some_and(|v| v["granted"] == true)
+                        {
+                            client
+                                .invoice_control(Control::new(plan.seed.run, ControlAction::Pause))
+                                .await?;
+                            break;
+                        }
+                    }
+                    assert!(tokio::time::Instant::now() < until);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            Ok::<_, AppError>(())
+        };
+        let (done, control) = tokio::join!(run, control);
+        control?;
+        let done = done?.ok_or("missing Invoice plan")?;
+        assert_eq!(done.turns, 1);
+        assert!(done.candidate.is_none());
+        let lost = receipts.join(format!("{}-net-1.receipt", done.seed.run));
+        let original = fs::read(&lost)?;
+        if partial {
+            assert!(done.paused && done.reviews.is_empty());
+            assert!(matches!(
+                client.archive_capture().await,
+                Err(AppError::InvalidArchiveEvidence)
+            ));
+        } else {
+            assert_eq!(done.status, Status::BudgetExhausted);
+            assert_eq!(done.reviews.len(), 1);
+        }
+        let audit = client.invoice_audit().await?;
+        drop(client);
+        fs::remove_file(&lost)?;
+        let reopened = Client::open_at(root.clone()).await?;
+        assert_eq!(fs::read(&lost)?, original);
+        assert_eq!(reopened.invoice_snapshot().await?, Some(done));
+        assert_eq!(reopened.invoice_audit().await?, audit);
+        assert_eq!(
+            fs::read_dir(&receipts)?
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "intent"))
+                .count(),
+            1
+        );
+        if partial {
+            assert!(matches!(
+                reopened.archive_capture().await,
+                Err(AppError::InvalidArchiveEvidence)
+            ));
+        } else {
+            let backup = reopened.archive_capture().await?;
+            let copy = reopened.archive_restore(backup.digest).await?;
+            assert_eq!(copy.receipts, 1);
+            assert!(matches!(
+                Client::open_at(root.join("restored").join(copy.folder)).await,
+                Err(AppError::HistoricalState)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn desktop_invoice_recovery(reject: bool) -> Result<(), Box<dyn std::error::Error>> {
     use forgecrade_invoice::{Choice, Decision, Limits, Status};
     let dir = tempfile::tempdir()?;

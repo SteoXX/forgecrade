@@ -79,7 +79,13 @@ impl Client {
 
     /// Reconcile previous effects without repeating a dispatch.
     pub async fn invoice_reconcile(&self) -> Result<Option<Plan>, AppError> {
-        self.fixture(Invoice::reconcile).await
+        self.fixture(|invoice| {
+            let plan = invoice.reconcile()?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            invoice::OfflineInvoice::consolidate(invoice, &tokio::runtime::Handle::current())?;
+            Ok(plan)
+        })
+        .await
     }
 
     /// Whether this build can execute the local Invoice profile.
