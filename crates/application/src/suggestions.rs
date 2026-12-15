@@ -364,7 +364,15 @@ impl Client {
         if !active().await.unwrap_or(false) {
             return Err(PlanningIssue::Cancelled);
         }
-        let operation = check.suggest(state, intent, lease, input.text, cancel.clone());
+        // The same Session mutex serializes this durable one-shot claim with
+        // CancelPlanner. No Git or provider call runs inside this critical section.
+        let session = self.session.clone();
+        let reservation = p.reservation;
+        let claim = move || {
+            let mut session = session.lock().map_err(|_| ProviderError::Storage)?;
+            claim_dispatch(&mut session, root, project, id, reservation)
+        };
+        let operation = check.suggest(state, intent, lease, input.text, cancel.clone(), claim);
         tokio::pin!(operation);
         loop {
             tokio::select! {
@@ -380,6 +388,168 @@ impl Client {
                     if changed.is_err() || !active().await.unwrap_or(false){cancel.cancel();}
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn claim_dispatch(
+    session: &mut Session,
+    root: Digest,
+    project: ProjectId,
+    id: RunId,
+    reservation: Reservation,
+) -> Result<(), forgecrade_t3::ProviderError> {
+    use forgecrade_t3::ProviderError;
+    let view = session
+        .store
+        .read_project(root, project)
+        .map_err(|_| ProviderError::Storage)?;
+    let planning = view
+        .runs
+        .iter()
+        .find(|r| r.id == id && r.status == IntakeStatus::Planning)
+        .and_then(|r| r.planning.as_ref())
+        .filter(|p| p.mode == WorkMode::T3 && p.reservation == reservation)
+        .ok_or(ProviderError::Cancelled)?;
+    if now().map_err(|_| ProviderError::Storage)? >= planning.expires_at {
+        return Err(ProviderError::Expired);
+    }
+    let path = session
+        .owner
+        .root()
+        .join(format!("t3-claim-{}.json", reservation.id));
+    receipts::write(&path, &(root, project, id, reservation)).map_err(|_| ProviderError::Conflict)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn pending(session: &mut Session, at: u64) -> (Digest, ProjectId, RunId, Reservation) {
+        let root = Digest::from_bytes([7; 32]);
+        let entry = session
+            .store
+            .register_project(
+                root,
+                "Testo",
+                Digest::from_bytes([9; 32]),
+                OperationId::new(),
+                1,
+                None,
+            )
+            .unwrap();
+        let project = entry.id;
+        let scope = |version| CommandScope {
+            project,
+            key: OperationId::new(),
+            version,
+        };
+        let sha = "a".repeat(40).parse().unwrap();
+        let configure = ProjectAction::Configure {
+            scope: scope(1),
+            profile: Profile::Test,
+        };
+        let start = ProjectAction::Start {
+            scope: scope(2),
+            request: IntakeRequest {
+                branch: "main".to_owned().try_into().unwrap(),
+                sha,
+                profile: Profile::Test,
+                request: "Per le etichette della biblioteca togli gli spazi esterni.".into(),
+                criteria: r#"" Luna " → "Luna""#.into(),
+                question: String::new(),
+                priority: Priority::Normal,
+                seconds: 10,
+            },
+        };
+        let store = &mut session.store;
+        store.append_project_event(root, &configure, 2).unwrap();
+        let view = store
+            .append_project_event(root, &start, 3)
+            .unwrap()
+            .into_value();
+        let run = &view.runs[0];
+        let version = PlanningVersion::Two;
+        let mut action = ProjectAction::Suggest {
+            scope: scope(3),
+            run: run.id,
+            sha,
+            files: SuggestionFiles,
+            mode: WorkMode::T3,
+            reservation: None,
+        };
+        let context = planner_context(&entry, run, &action, version).unwrap();
+        let lease = Reservation::new(AttemptId::new(), 123, context, version);
+        if let ProjectAction::Suggest { reservation, .. } = &mut action {
+            *reservation = Some(lease);
+        }
+        store.append_project_event(root, &action, at).unwrap();
+        (root, project, run.id, lease)
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_claim_are_durably_ordered_before_peer_send() {
+        for cancel_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let client = Client::open_at(temp.path().join("state")).await.unwrap();
+            let (root, project, run, lease) =
+                pending(&mut client.session.lock().unwrap(), now().unwrap());
+            let session = client.session.clone();
+            let barrier = Arc::new(Barrier::new(2));
+            let peer = barrier.clone();
+            let send = std::thread::spawn(move || {
+                if cancel_first {
+                    peer.wait();
+                }
+                let sent =
+                    claim_dispatch(&mut session.lock().unwrap(), root, project, run, lease).is_ok();
+                if !cancel_first {
+                    peer.wait();
+                }
+                sent
+            });
+            if !cancel_first {
+                barrier.wait();
+            }
+            let cancel = ProjectAction::CancelPlanner {
+                scope: CommandScope {
+                    project,
+                    key: OperationId::new(),
+                    version: 4,
+                },
+                run,
+                attempt: lease.id,
+            };
+            client
+                .session
+                .lock()
+                .unwrap()
+                .store
+                .append_project_event(root, &cancel, now().unwrap())
+                .unwrap();
+            if cancel_first {
+                barrier.wait();
+            }
+            assert_eq!(send.join().unwrap(), !cancel_first);
+            assert!(
+                claim_dispatch(
+                    &mut client.session.lock().unwrap(),
+                    root,
+                    project,
+                    run,
+                    lease
+                )
+                .is_err()
+            );
+            assert_eq!(
+                temp.path()
+                    .join("state")
+                    .join(format!("t3-claim-{}.json", lease.id))
+                    .exists(),
+                !cancel_first
+            );
         }
     }
 }

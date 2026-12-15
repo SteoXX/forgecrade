@@ -121,12 +121,22 @@ impl OfflineCheck {
         lease: crate::DispatchLease,
         message: String,
         cancel: CancellationToken,
+        claim: impl Fn() -> Result<(), crate::ProviderError> + Send + Sync + 'static,
     ) -> Result<crate::TurnReceipt, crate::ProviderError> {
         if intent.role() != "suggest" {
             return Err(crate::ProviderError::Scope);
         }
         lease.check()?;
-        linux::suggest(&self.staged, state, intent, lease, message, cancel).await
+        linux::suggest(
+            &self.staged,
+            state,
+            intent,
+            lease,
+            message,
+            cancel,
+            std::sync::Arc::new(claim),
+        )
+        .await
     }
 
     /// Runs one fixture and returns its verified turn count. State and Git
@@ -523,6 +533,7 @@ mod linux {
         lease: DispatchLease,
         message: String,
         cancel: CancellationToken,
+        claim: crate::broker::Claim,
     ) -> Result<TurnReceipt, ProviderError> {
         let fixture = Fixture {
             repo: state.path().join("repo"),
@@ -537,6 +548,7 @@ mod linux {
             intent.clone(),
             lease,
             std::sync::Arc::new(fixture.verify(&cancel)),
+            claim,
         );
         let session = OfflineT3Session::launch_bound(
             fixture.state.path(),

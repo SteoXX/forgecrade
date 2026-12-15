@@ -10,21 +10,30 @@ use std::{
 };
 use tokio::io::AsyncWrite;
 
+pub(crate) type Claim = Arc<dyn Fn() -> Result<(), ProviderError> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct Grant {
     intent: TurnIntent,
     lease: DispatchLease,
     verify: Arc<Verifier>,
     claimed: Arc<AtomicBool>,
+    claim: Claim,
 }
 
 impl Grant {
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn new(intent: TurnIntent, lease: DispatchLease, verify: Arc<Verifier>) -> Self {
+    pub(crate) fn new(
+        intent: TurnIntent,
+        lease: DispatchLease,
+        verify: Arc<Verifier>,
+        claim: Claim,
+    ) -> Self {
         Self {
             intent,
             lease,
             verify,
+            claim,
             claimed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -60,6 +69,7 @@ impl Grant {
                 bridge: Arc::new(Mutex::new(bridge)),
                 lease: self.lease,
                 verify: self.verify,
+                claim: self.claim,
             })
         })
         .await
@@ -68,6 +78,7 @@ impl Grant {
 }
 
 pub(super) struct Relay {
+    claim: Claim,
     bridge: Arc<Mutex<CodexBridge>>,
     lease: DispatchLease,
     verify: Arc<Verifier>,
@@ -102,9 +113,16 @@ pub(super) async fn send_request(
     let verify = relay.verify.clone();
     let lease = relay.lease;
     let bridge = relay.bridge.clone();
+    let claim = relay.claim.clone();
     let frame = tokio::task::spawn_blocking(move || {
         let mut bridge = bridge.lock().map_err(|_| ProviderError::Transport)?;
-        bridge.to_provider(&bytes, lease, |proof| verify(proof))
+        let frame = bridge.to_provider(&bytes, lease, |proof| verify(proof))?;
+        let message: serde_json::Value =
+            serde_json::from_slice(&frame).map_err(|_| ProviderError::Protocol)?;
+        if message["method"] == "turn/start" {
+            claim()?;
+        }
+        Ok::<_, ProviderError>(frame)
     })
     .await
     .map_err(|_| ProviderError::Transport)??;

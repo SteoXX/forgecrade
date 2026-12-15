@@ -1,7 +1,7 @@
 //! Host-side broker for the strictly offline, compiled fixture peer.
 #[path = "broker_relay.rs"]
 mod relay;
-pub(crate) use relay::Grant;
+pub(crate) use relay::{Claim, Grant};
 use relay::{Relay, send_request};
 
 use std::{
