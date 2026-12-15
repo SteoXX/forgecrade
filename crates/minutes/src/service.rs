@@ -340,15 +340,12 @@ impl Minutes {
         } else {
             (*implementer, "minutes", history.project.base)
         };
-        self.read_answer(id, role, sha).is_ok()
+        self.idle_role(id)
+            .and_then(|_owner| self.read_answer(id, role, sha))
+            .is_ok()
     }
 
-    fn read_answer(
-        &self,
-        id: Uuid,
-        role: &str,
-        sha: Sha,
-    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+    fn pending_root(&self, id: Uuid) -> Result<PathBuf, MinutesError> {
         let parent = self.root.join(format!("pending-{id}"));
         verify_root(&parent)?;
         let mut dirs = fs::read_dir(&parent)?;
@@ -357,6 +354,31 @@ impl Minutes {
             return Err(MinutesError::State);
         }
         verify_root(&state)?;
+        Ok(state)
+    }
+
+    fn idle_role(&self, id: Uuid) -> Result<Box<dyn Send>, MinutesError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let state = self.pending_root(id)?;
+            let fence = forgecrade_t3::OfflineT3Session::fence_idle(&state, false)
+                .map_err(|_| MinutesError::Interrupted)?;
+            Ok(Box::new(fence))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = id;
+            Err(MinutesError::Interrupted)
+        }
+    }
+
+    fn read_answer(
+        &self,
+        id: Uuid,
+        role: &str,
+        sha: Sha,
+    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+        let state = self.pending_root(id)?;
         let intent = forgecrade_t3::TurnIntent::new(
             &format!("{id}-{role}"),
             sha.as_str(),
@@ -572,13 +594,27 @@ impl Minutes {
                 ))
             }
         };
+        let consume = |history: &Journal, id: Uuid, role: &str, sha: Sha| {
+            let owner = self.idle_role(id)?;
+            let (proof, edits) = self.read_answer(id, role, sha)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            runtime
+                .block_on(forgecrade_t3::OfflineCheck::verify_role_source(
+                    &self.pending_root(id)?,
+                    &proof.intent,
+                    cancel,
+                ))
+                .map_err(|_| MinutesError::State)?;
+            journal::still_current(&self.root, history)?;
+            verify_draft(&repo, history)?;
+            remaining()?;
+            Ok::<_, MinutesError>((owner, proof, edits))
+        };
         let changes_path = self.root.join("author-changes-v1.json");
         if let Some(peer) = peer
             && history.checkpoint.is_none()
         {
-            let (author, edits) = if recovering {
-                self.read_answer(implementer, "minutes", project.base)?
-            } else {
+            if !recovering {
                 dispatch(
                     &history,
                     peer,
@@ -587,8 +623,9 @@ impl Minutes {
                     project.base,
                     1,
                     None,
-                )?
-            };
+                )?;
+            }
+            let (_owner, author, edits) = consume(&history, implementer, "minutes", project.base)?;
             let [code, tests] = edits.as_slice() else {
                 return Err(MinutesError::State);
             };
@@ -748,7 +785,7 @@ impl Minutes {
         let roles = if let Some(peer) = peer {
             let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
             if stage.claimed && stage.review.is_none() {
-                let (review, _) = self.read_answer(reviewer, "inspect", candidate)?;
+                let (_owner, review, _) = consume(&history, reviewer, "inspect", candidate)?;
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
                 fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
             } else if !stage.claimed {
@@ -796,7 +833,7 @@ impl Minutes {
                 }
                 remaining()?;
                 checkpoint(&mut history, &|s| s.claimed = true)?;
-                let (review, edits) = dispatch(
+                let (returned, edits) = dispatch(
                     &history,
                     peer,
                     reviewer,
@@ -805,7 +842,8 @@ impl Minutes {
                     2,
                     Some(checks),
                 )?;
-                if !edits.is_empty() {
+                let (_owner, review, _) = consume(&history, reviewer, "inspect", candidate)?;
+                if returned != review || !edits.is_empty() {
                     return Err(MinutesError::State);
                 }
                 #[cfg(test)]
@@ -1246,6 +1284,40 @@ mod tests {
             };
             service.read_answer(implementer, "minutes", project.base)?;
             assert!(log.checkpoint.is_none() && service.view().offline_recovery);
+            let assert_blocked = |id| -> Result<(), MinutesError> {
+                let pending = service.pending_root(id)?;
+                let log = journal::load(&root)?;
+                let lock = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(pending.join("t3-runtime/forgecrade.lock"))?;
+                for quarantined in [false, true] {
+                    if quarantined {
+                        lock.set_len(1)?;
+                    } else {
+                        lock.try_lock().unwrap();
+                    }
+                    let _blocked = service.execute(
+                        project,
+                        &CancellationToken::new(),
+                        &rt,
+                        Some(&peer),
+                        || {},
+                    );
+                    assert_eq!(journal::load(&root)?, log);
+                    assert!(pending.is_dir() && service.view().gate.is_none());
+                    if id == implementer {
+                        assert!(!root.join(id.to_string()).exists());
+                    }
+                    if quarantined {
+                        lock.set_len(0)?;
+                    } else {
+                        lock.unlock()?;
+                    }
+                }
+                Ok(())
+            };
+            assert_blocked(implementer)?;
             let mut original = Some(service.read_answer(implementer, "minutes", project.base)?.0);
             for step in 0..10 {
                 if step == 9 {
@@ -1265,6 +1337,7 @@ mod tests {
                     let pending = journal::load(&root)?.unwrap().checkpoint.unwrap();
                     assert!(pending.claimed && pending.review.is_none());
                     service.read_answer(reviewer, "inspect", pending.candidate.unwrap())?;
+                    assert_blocked(reviewer)?;
                 }
                 let qa_calls = std::cell::Cell::new(0);
                 let cancel = CancellationToken::new();

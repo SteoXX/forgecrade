@@ -111,6 +111,21 @@ impl OfflineCheck {
         }
     }
 
+    /// Recheck the original source after an interrupted role has stopped.
+    ///
+    /// # Errors
+    /// Refuses a changed source, remote, dirty checkout or lost authority.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn verify_role_source(
+        state: &std::path::Path,
+        intent: &crate::TurnIntent,
+        cancel: &CancellationToken,
+    ) -> Result<(), crate::ProviderError> {
+        linux::verify_source(&state.join("repo"), intent.sha(), cancel)
+            .await
+            .map_err(|_| crate::ProviderError::Scope)
+    }
+
     /// Open the pinned networkless peer for an isolated Invoice scheduler.
     /// The caller retains its private workspace until shutdown is confirmed.
     ///
@@ -341,6 +356,28 @@ mod linux {
         Ok(sidecar)
     }
 
+    pub(super) async fn verify_source(
+        repo: &Path,
+        seed: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), Failure> {
+        for (args, expected) in [
+            (&["rev-parse", "--verify", "HEAD"][..], seed),
+            (&["symbolic-ref", "--short", "HEAD"][..], "main"),
+            (&["status", "--porcelain"][..], ""),
+            (&["remote"][..], ""),
+        ] {
+            if git(cancel, repo, args)
+                .await
+                .map_err(adapter_failure(Stage::Evidence))?
+                != expected
+            {
+                return Err(rejected(Stage::Evidence, "source-changed"));
+            }
+        }
+        Ok(())
+    }
+
     struct Fixture {
         state: tempfile::TempDir,
         repo: PathBuf,
@@ -370,21 +407,7 @@ mod linux {
         }
 
         async fn verify_source(&self, cancel: &CancellationToken) -> Result<(), Failure> {
-            for (args, expected) in [
-                (&["rev-parse", "--verify", "HEAD"][..], self.seed.as_str()),
-                (&["symbolic-ref", "--short", "HEAD"][..], "main"),
-                (&["status", "--porcelain"][..], ""),
-                (&["remote"][..], ""),
-            ] {
-                if git(cancel, &self.repo, args)
-                    .await
-                    .map_err(adapter_failure(Stage::Evidence))?
-                    != expected
-                {
-                    return Err(rejected(Stage::Evidence, "source-changed"));
-                }
-            }
-            Ok(())
+            verify_source(&self.repo, &self.seed, cancel).await
         }
 
         fn verify(

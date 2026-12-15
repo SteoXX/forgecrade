@@ -79,7 +79,7 @@ impl OfflineT3Session {
     ///
     /// # Errors
     /// Rejects missing or changed lock files and live supervisors.
-    pub fn fence_idle(state: &Path, parallel: bool) -> Result<impl Send, ProviderError> {
+    pub fn fence_idle(state: &Path, parallel: bool) -> Result<impl Send + use<>, ProviderError> {
         let primary = Self::fence_directory(&state.join(FixtureProfile::Invoice.directory()))?;
         let tax = state.join(FixtureProfile::Tax.directory());
         let auxiliary = match fs::symlink_metadata(&tax) {
@@ -111,6 +111,15 @@ impl OfflineT3Session {
             return Err(ProviderError::Scope);
         }
         file.try_lock().map_err(|_| ProviderError::Conflict)?;
+        // Quarantine may have been recorded between inspection and acquisition.
+        let current = fs::symlink_metadata(&path).map_err(|_| ProviderError::Storage)?;
+        if current.len() != 0
+            || current.nlink() != 1
+            || current.ino() != opened.ino()
+            || current.dev() != opened.dev()
+        {
+            return Err(ProviderError::Conflict);
+        }
         Ok(RuntimeLock(file))
     }
 
