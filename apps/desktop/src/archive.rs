@@ -5,7 +5,7 @@ use forgecrade_application::{AuditKind, Client, FixtureProjection, FixtureStatus
 use std::time::Duration;
 
 use crate::projects::{ShaLine, workflow::now};
-use crate::visual::{Badge, Glyph, Icon, IconButton};
+use crate::visual::{Badge, Glyph, Icon, IconButton, RestoreDisclosure};
 
 #[component]
 pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
@@ -190,8 +190,7 @@ pub(crate) fn ArchiveControls(disabled: bool) -> Element {
     let mut digest = use_signal(String::new);
     let busy = working();
     rsx! {
-        details { class: "restore",
-            summary { "Archivio di storico e riscontri" }
+        RestoreDisclosure { label: "Archivio di storico e riscontri", panel_id: "archive-restore-panel",
             form {
                 class: "form",
                 onsubmit: move |event| {

@@ -133,8 +133,11 @@ kbd, .eyebrow { font-size: 11px; }
 .repo-list .repo span { min-width: 0; flex: 1; }
 .rail-action { padding-top: 16px; margin-top: 8px; border-top: 1px solid var(--stroke); }
 .rail-action small { color: var(--muted); font-size: 13px; }
-.restore { font-size: 13px; }
-.restore form, .compose form { margin-top: 10px; }
+.rail-action .restore-disclosure { font-size: 13px; }
+.restore-disclosure form, .compose form { margin-top: 10px; }
+.restore-toggle { display: flex; align-items: baseline; gap: .35em; width: 100%; padding: 6px 0; border: 0; background: none; color: inherit; text-align: start; font-weight: 550; }
+.restore-toggle::before { content: ''; flex: none; border-block: .35em solid transparent; border-inline-start: .55em solid currentColor; }
+.restore-toggle[aria-expanded='true']::before { transform: rotate(90deg); }
 .project-welcome { align-self: start; max-width: 700px; padding: clamp(28px, 6vw, 88px) var(--pad); display: grid; gap: 18px; justify-items: start; }
 .project-welcome h2 { font-size: clamp(26px, 3vw, 40px); }
 .project-welcome p { color: var(--muted); line-height: 1.6; font-size: 15px; }

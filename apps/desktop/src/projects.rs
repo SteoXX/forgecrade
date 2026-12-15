@@ -9,7 +9,7 @@ use forgecrade_application::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::visual::{Badge, EmptyPanel, Glyph, Icon, IconButton};
+use crate::visual::{Badge, EmptyPanel, Glyph, Icon, IconButton, RestoreDisclosure};
 use crate::{ProjectScope, Request};
 
 pub(crate) mod workflow;
@@ -179,8 +179,7 @@ pub(crate) async fn choose_directory(title: &str) -> Option<PathBuf> {
 fn Restore(send: Callback<Request>, disabled: bool) -> Element {
     let mut invalid = use_signal(|| false);
     rsx! {
-        details { class: "restore",
-            summary { "Verifica una copia SQLite" }
+        RestoreDisclosure { label: "Verifica una copia SQLite", panel_id: "sqlite-restore-panel",
             form {
                 class: "form",
                 onsubmit: move |event: FormEvent| async move {
@@ -300,6 +299,11 @@ fn Project(
         .and_then(|id| view.runs.iter().find(|run| run.id == id))
         .or_else(|| view.runs.first());
     let branch_available = !branches.is_empty();
+    let profile_restore_panel = if mode.is_pilot() {
+        "pilot-profile-restore-panel"
+    } else {
+        "project-profile-restore-panel"
+    };
 
     rsx! {
         article { class: "project-main",
@@ -369,8 +373,9 @@ fn Project(
                     }
                 }
                 if view.profile != Profile::Intake {
-                    details {
-                        summary { "Ripristino del profilo" }
+                    RestoreDisclosure {
+                        label: "Ripristino del profilo",
+                        panel_id: profile_restore_panel,
                         p { class: "muted", "Torna alla sola raccolta preservando lo storico. Le richieste ancora in attesa verranno superate." }
                         button {
                             class: "btn outline", r#type: "button", disabled,
@@ -925,7 +930,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_restore_dialogs_render_the_complete_digest_quantifier() {
+    fn both_restore_forms_render_inside_collapsed_button_disclosures() {
         fn forms() -> Element {
             use_context_provider(|| Signal::new(None::<forgecrade_application::Client>));
             use_context_provider(|| Signal::new(false));
@@ -938,6 +943,23 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert_eq!(html.matches(r#"pattern="[0-9a-f]{64}""#).count(), 2);
+        for (panel_id, label) in [
+            ("sqlite-restore-panel", "Verifica una copia SQLite"),
+            ("archive-restore-panel", "Archivio di storico e riscontri"),
+        ] {
+            let button = html
+                .split("<button ")
+                .find(|markup| markup.contains(&format!(r#"aria-controls="{panel_id}""#)))
+                .unwrap_or_else(|| panic!("missing disclosure button for {panel_id}: {html}"));
+            let (attributes, text) = button.split_once('>').unwrap();
+            assert!(attributes.contains(r#"type="button""#), "{attributes}");
+            assert!(attributes.contains("aria-expanded=false"), "{attributes}");
+            assert!(text.starts_with(&format!("{label}</button>")), "{text}");
+            assert!(
+                html.contains(&format!(r#"<div id="{panel_id}" hidden"#)),
+                "{html}"
+            );
+        }
     }
 
     #[test]

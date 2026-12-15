@@ -159,6 +159,28 @@ pub(crate) fn IconButton(
 }
 
 #[component]
+pub(crate) fn RestoreDisclosure(
+    label: &'static str,
+    panel_id: &'static str,
+    children: Element,
+) -> Element {
+    let mut expanded = use_signal(|| false);
+    rsx! {
+        div { class: "restore-disclosure",
+            button {
+                class: "restore-toggle",
+                r#type: "button",
+                aria_expanded: expanded(),
+                aria_controls: panel_id,
+                onclick: move |_| expanded.toggle(),
+                "{label}"
+            }
+            div { id: panel_id, hidden: !expanded(), {children} }
+        }
+    }
+}
+
+#[component]
 pub(crate) fn EmptyPanel(title: &'static str, text: &'static str, glyph: Glyph) -> Element {
     rsx! {
         section { class: "panel blank",
