@@ -18,10 +18,14 @@ resta incerta e si può osservare senza ripetere l'effetto.
 ## Compatibilità
 
 Il peer e la review del nuovo profilo sono deterministici. Nessun provider
-esterno è avviato da questo crate. Lo stato legacy JSON è consultabile in
-sola lettura dalla relativa directory. Un gate legacy non consumato rimane
-sospeso o scaduto. Il nuovo profilo non adotta autorizzazioni e worktree del
-runtime precedente. Le consegne storiche con decisione verificabile sono
+esterno è avviato da questo crate. La consultazione dei file JSON storici resta osservativa.
+Su Linux, con i controlli isolati disponibili e un gate ancora valido, scegli
+**Riassocia il progetto originale**. ForgeCrade ricontrolla identità del repository,
+base, draft, worktree dei due ruoli, turni e ricevute. La riassociazione vale
+per la sola sessione e richiede una decisione separata. Alla riapertura una
+decisione identica già registrata restituisce lo stato verificato, senza
+pubblicare una seconda volta. Le copie ripristinate rimangono inattive.
+Una modifica delle prove ritira il gate, mantenendo visibile il diff. Le consegne storiche con decisione verificabile sono
 confermate soltanto con la stessa associazione fra ref, reflog e oggetti.
 Le ricevute discordanti rimangono incerte. Il runner JavaScript è richiesto
 solo per eseguire il codice del repository di prova. Senza la sandbox Linux
@@ -34,3 +38,5 @@ ownership esclusiva, arresto prima dell'invio e riapertura senza reinvio.
 `cargo test -p forgecrade-minutes --locked -- --ignored` richiede il runner
 Linux e verifica il flusso di approvazione, la perdita o il drift delle prove
 dopo riavvio e la conferma in sola lettura di un registro legacy sintetico.
+La prova `original_legacy_gate_requires_explicit_binding_and_unchanged_trees`
+controlla la riassociazione, la deriva e il replay della decisione.

@@ -39,7 +39,8 @@ Eseguile su un account di test con Git, Bubblewrap, namespace utente, `prlimit` 
 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -p forgecrade-git -p forgecrade-text -p forgecrade-coda --locked
 cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --locked -- --ignored
 cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
-cargo test -p forgecrade-desktop --test native --locked -- --ignored
+cargo build -p forgecrade-desktop --example native_probe --locked
+cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1
 ```
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
