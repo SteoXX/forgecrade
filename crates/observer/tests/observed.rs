@@ -306,7 +306,8 @@ async fn verify(
         let refused =
             forgecrade_observer::observe_worker_with_bundle(&request, &config, Default::default())
                 .await;
-        assert_eq!(refused.reason, Reason::Unavailable);
+        assert_eq!(refused.reason, Reason::BundleMismatch);
+        assert!(refused.commit.is_none());
         let observed = observe_worker_with_overlay(&request, &config, Default::default()).await;
         assert_eq!(observed.reason, Reason::EvidenceVerified, "{observed:?}");
         assert_eq!(
