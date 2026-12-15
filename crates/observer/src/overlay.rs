@@ -226,6 +226,7 @@ fn reason_now(until: Instant, cancel: &CancellationToken, default: Reason) -> Re
 
 pub(crate) struct OverlayProof {
     _scratch: TempDir,
+    _binary_scratch: TempDir,
     _runtime_lock: Option<File>,
     runtime: CopyProof,
     metadata: CopyProof,
@@ -322,6 +323,16 @@ pub(crate) fn recover(
         .tempdir_in(temp)
         .map_err(|_| Reason::Unavailable)?;
     let dir = scratch.path();
+    // Only the public runtime is copied to disk. The historical journal,
+    // intervals and project objects stay in the private observation scratch.
+    let binary_scratch = tempfile::Builder::new()
+        .prefix("forgecrade-query-bin-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/var/tmp")
+        .map_err(|e| copy_failure(e.kind()))?;
+    if binary_scratch.path().starts_with(workflow) || binary_scratch.path().starts_with(bundle) {
+        return Err(Reason::Unavailable);
+    }
     let proof = OverlayProof {
         runtime: CopyProof::new(
             &runtime,
@@ -353,12 +364,13 @@ pub(crate) fn recover(
         )?,
         bundle: CopyProof::new(
             bundle,
-            dir.join("bundle"),
+            binary_scratch.path().join("bundle"),
             CopyContents::Bundle,
             until,
             cancel,
         )?,
         _scratch: scratch,
+        _binary_scratch: binary_scratch,
         _runtime_lock: runtime_lock,
     };
     proof.verify(until, cancel)?;

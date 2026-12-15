@@ -79,7 +79,9 @@ impl VerifiedBundle {
         }
         let private = tempfile::Builder::new()
             .prefix("forgecrade-t3-bundle-")
-            .tempdir_in("/tmp")
+            // Stage only pinned public binaries here. Keep profile and IPC
+            // state separate and ephemeral. Never retry a failed allocation.
+            .tempdir_in("/var/tmp")
             .map_err(|_| BundleError::Unavailable)?;
         let bundle_path = private.path().join("bundle");
         forgecrade_platform::private_directory()
