@@ -40,7 +40,107 @@ struct Cancellation {
     run: Uuid,
 }
 
+// A released OS lock alone says nothing about descendants of an exited
+// coordinator. A missing, active or mismatched epoch is a durable quarantine.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Epoch {
+    session: Uuid,
+    contract: crate::RoleRequest,
+    stopped: bool,
+}
+
+impl Journal {
+    fn stopped(&self, id: Uuid) -> Result<crate::RoleRequest, ProviderError> {
+        let bytes = read(&self.directory.join("epoch-v1"))?.ok_or(ProviderError::Conflict)?;
+        let epoch: Epoch = serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+        let intent = epoch.contract.intent();
+        if !epoch.stopped
+            || epoch.session.is_nil()
+            || intent.run() != id
+            || !matches!(intent.role(), "minutes" | "inspect")
+            || !self.equal_file(&self.path(intent, "contract"), &epoch.contract)?
+        {
+            return Err(ProviderError::Conflict);
+        }
+        epoch.contract.validate()?;
+        Ok(epoch.contract)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct SessionEpoch(Journal, Epoch);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl SessionEpoch {
+    pub(crate) async fn arm(
+        root: &Path,
+        intent: TurnIntent,
+        initial: Option<Box<crate::RoleRequest>>,
+    ) -> Result<Self, ProviderError> {
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let journal = Journal::open(&root)?;
+            let _guard = journal.lock()?;
+            let replace = initial.is_none();
+            let contract = match initial {
+                Some(request) => {
+                    request.validate()?;
+                    journal.ensure_file(&journal.path(&intent, "contract"), &request)?;
+                    *request
+                }
+                None => journal.stopped(intent.run())?,
+            };
+            let epoch = Epoch {
+                session: Uuid::new_v4(),
+                contract,
+                stopped: false,
+            };
+            if epoch.contract.intent() != &intent
+                || !publish(&journal.directory.join("epoch-v1"), &epoch, replace)?
+            {
+                return Err(ProviderError::Conflict);
+            }
+            Ok(Self(journal, epoch))
+        })
+        .await
+        .map_err(|_| ProviderError::Storage)?
+    }
+
+    pub(crate) async fn reaped(self) -> Result<(), ProviderError> {
+        tokio::task::spawn_blocking(move || {
+            let Self(journal, mut epoch) = self;
+            let _guard = journal.lock()?;
+            let path = journal.directory.join("epoch-v1");
+            if !journal.equal_file(&path, &epoch)? {
+                return Err(ProviderError::Conflict);
+            }
+            epoch.stopped = true;
+            if !publish(&path, &epoch, true)? {
+                return Err(ProviderError::Storage);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ProviderError::Storage)?
+    }
+}
+
 impl crate::RoleProof {
+    /// Require an exact, durably reaped Minutes session in addition to the runtime lock.
+    ///
+    /// # Errors
+    /// Never adopts a missing or active generation.
+    pub fn stopped_minutes(root: &Path, id: Uuid) -> Result<crate::RoleRequest, ProviderError> {
+        check_directory(root)?;
+        let journal = Journal {
+            directory: root.join("t3-receipts"),
+            intervals: root.join("intervals"),
+        };
+        check_directory(&journal.directory)?;
+        journal.stopped(id)
+    }
+
     /// Preserve completed evidence in a workflow journal without creating dispatch authority.
     ///
     /// # Errors
@@ -93,6 +193,9 @@ impl crate::RoleProof {
             directory: root.join("t3-receipts"),
             intervals: root.join("intervals"),
         };
+        if journal.stopped(intent.run())?.intent() != &intent {
+            return Err(ProviderError::Conflict);
+        }
         journal.verify_dispatch(&intent)?;
         let missing_receipt = read(&journal.path(&intent, "receipt"))?.is_none();
         let mut proof = if missing_receipt {
@@ -409,16 +512,6 @@ impl Journal {
         Ok(Some(receipt))
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn reserve_minutes(
-        &self,
-        request: &crate::RoleRequest,
-    ) -> Result<(), ProviderError> {
-        request.validate()?;
-        let _owner = self.lock()?;
-        self.ensure_file(&self.path(request.intent(), "contract"), request)
-    }
-
     // Snapshot the exact response and the output digests before making the
     // standalone receipt visible. This record never grants another send.
     fn stage_minutes(
@@ -720,4 +813,56 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, ProviderError> {
         return Err(ProviderError::Conflict);
     }
     Ok(Some(bytes))
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn coordinator_exit_does_not_certify_cessation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{DispatchLease, DispatchVersion, RoleProof, RoleRequest};
+    let id = Uuid::from_u128(42);
+    let sha = "a".repeat(40);
+    let intent = TurnIntent::new(&format!("{id}-minutes"), &sha, DispatchVersion::Scoped)?;
+    let request = RoleRequest::minutes(
+        intent.clone(),
+        DispatchLease::new(1, 1_900_000_000_000)?,
+        Uuid::from_u128(123),
+        sha.parse()?,
+    )?;
+    if let Some(dir) = std::env::var_os("FORGECRADE_TEST_EPOCH_CHILD") {
+        let root = PathBuf::from(dir);
+        let _lock = crate::offline::runtime_lock(&root.join("t3-runtime/forgecrade.lock"))?;
+        let _live = SessionEpoch::arm(&root, intent, Some(Box::new(request))).await?;
+        std::process::exit(42);
+    }
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("t3-runtime"))?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "journal::coordinator_exit_does_not_certify_cessation",
+        ])
+        .env("FORGECRADE_TEST_EPOCH_CHILD", dir.path())
+        .status()?;
+    assert_eq!(status.code(), Some(42));
+    let _fence = crate::OfflineT3Session::fence_idle(dir.path(), false)?;
+    assert!(RoleProof::stopped_minutes(dir.path(), id).is_err());
+    assert!(
+        SessionEpoch::arm(dir.path(), intent.clone(), None)
+            .await
+            .is_err()
+    );
+    let normal = tempfile::tempdir()?;
+    let epoch = SessionEpoch::arm(
+        normal.path(),
+        intent.clone(),
+        Some(Box::new(request.clone())),
+    )
+    .await?;
+    epoch.reaped().await?;
+    assert_eq!(RoleProof::stopped_minutes(normal.path(), id)?, request);
+    let observing = SessionEpoch::arm(normal.path(), intent, None).await?;
+    assert!(RoleProof::stopped_minutes(normal.path(), id).is_err());
+    observing.reaped().await?;
+    assert!(RoleProof::stopped_minutes(normal.path(), Uuid::new_v4()).is_err());
+    Ok(())
 }

@@ -141,9 +141,11 @@ impl OfflineCheck {
             return Err(crate::ProviderError::Scope);
         }
         Self::verify_role_source(state, &proof.intent, cancel).await?;
+        let epoch = crate::journal::SessionEpoch::arm(state, proof.intent.clone(), None).await?;
         let adapter = self.invoice_adapter(state, cancel).await?;
         let observed = adapter.inspect_snapshot(&proof.intent, cancel).await;
         adapter.into_transport().shutdown().await?;
+        epoch.reaped().await?;
         if !matches!(observed?,crate::Observation::Completed(original) if original==proof.receipt) {
             return Err(crate::ProviderError::Conflict);
         }
@@ -736,6 +738,18 @@ mod linux {
             claim,
         );
         let stop = grant.stop.clone();
+        let epoch = if let Some(contract) = durable.clone() {
+            Some(
+                crate::journal::SessionEpoch::arm(
+                    fixture.state.path(),
+                    intent.clone(),
+                    Some(contract),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let session = OfflineT3Session::launch_bound(
             fixture.state.path(),
             files,
@@ -748,9 +762,6 @@ mod linux {
         let trees = session.worktrees().to_owned();
         let adapter = T3Adapter::prepared(session, journal, trees, fixture.verify(&cancel));
         let result = tokio::time::timeout(OBSERVATION_BUDGET, async {
-            if let Some(request) = durable.clone() {
-                adapter.disk(move |j| j.reserve_minutes(&request)).await?;
-            }
             let mut observed = adapter
                 .start(&intent, &message, &mut || Ok(lease), &cancel)
                 .await?;
@@ -814,6 +825,9 @@ mod linux {
             Ok(())
         };
         adapter.into_transport().shutdown().await?;
+        if let Some(epoch) = epoch {
+            epoch.reaped().await?;
+        }
         stored?;
         if let Some(code) = stop.get() {
             if result.is_ok() {

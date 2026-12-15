@@ -367,6 +367,8 @@ impl Minutes {
             let state = self.pending_root(id)?;
             let fence = forgecrade_t3::OfflineT3Session::fence_idle(&state, false)
                 .map_err(|_| MinutesError::Interrupted)?;
+            forgecrade_t3::RoleProof::stopped_minutes(&state, id)
+                .map_err(|_| MinutesError::Interrupted)?;
             Ok(Box::new(fence))
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
