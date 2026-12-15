@@ -379,7 +379,7 @@ impl Minutes {
          -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             {
-                let _ = (peer, id, role, sha, token);
+                let _ = (history, at, peer, id, role, sha, token);
                 Err(MinutesError::Interrupted)
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
