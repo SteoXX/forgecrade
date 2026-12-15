@@ -37,8 +37,8 @@ forgecrade-t3 = { version = "=1.0.0-rc.1", path = "crates/t3" }
 forgecrade-preview = { version = "=1.0.0-rc.1", path = "crates/preview" }
 forgecrade-invoice = { version = "=1.0.0-rc.1", path = "crates/invoice" }
 forgecrade-text = { version = "=1.0.0-rc.1", path = "crates/text" }
-dioxus = { version = "0.7.10", default-features = false, features = ["minimal", "desktop", "document", "mounted"] }
-dioxus-ssr = "0.7.10"
+dioxus = { version = "0.6.3", default-features = false, features = ["minimal", "desktop", "document", "mounted"] }
+dioxus-ssr = "0.6"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 directories = "6"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
@@ -54,3 +54,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 tempfile = "3"
 proptest = "1"
+
+[patch.crates-io]
+# Use Dioxus’ WebView protocol without its old browser implementation.
+webbrowser = { path = "compat/webbrowser" }

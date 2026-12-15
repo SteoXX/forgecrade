@@ -1,0 +1,9 @@
+[package]
+name = "webbrowser"
+version = "0.8.16"
+edition = "2024"
+publish = false
+description = "Dioxus Desktop 0.6 browser API compatibility facade for ForgeCrade"
+
+[dependencies]
+webbrowser-current = { package = "webbrowser", version = "1.2.8" }
