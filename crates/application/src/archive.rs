@@ -38,8 +38,8 @@ impl Client {
     pub fn backup_check_at(root: &Path) -> Result<BackupSummary, AppError> {
         let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
         let scratch = scratch_directory()?;
-        let path =
-            copy_primary(&owner, scratch.path())?.unwrap_or_else(|| scratch.path().join(PRIMARY));
+        let path = copy_primary(owner.root(), scratch.path())?
+            .unwrap_or_else(|| scratch.path().join(PRIMARY));
         let mut store = Store::open(&path)?;
         let backup = store.backup_with_invoice::<invoice::PlanEvent>(invoice::validate_history)?;
         let verified = backup.restore_with_invoice(scratch.path(), invoice::validate_history)?;
@@ -48,11 +48,11 @@ impl Client {
 
     /// Read and validate Invoice history in a verified scratch copy only.
     pub fn invoice_audit_at(root: &Path) -> Result<Vec<invoice::AuditEntry>, AppError> {
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        forgecrade_platform::validate_state_directory(root).map_err(|_| AppError::Locked)?;
         let scratch = scratch_directory()?;
         let primary =
-            copy_primary(&owner, scratch.path())?.unwrap_or_else(|| scratch.path().join(PRIMARY));
-        copy_database(&owner, Path::new("invoice.sqlite"), scratch.path())?;
+            copy_primary(root, scratch.path())?.unwrap_or_else(|| scratch.path().join(PRIMARY));
+        copy_database(root, Path::new("invoice.sqlite"), scratch.path())?;
         let store = Store::open(&primary)?;
         let journal = fixtures::journal(scratch.path(), &primary, &store)?;
         invoice::Invoice::open(&journal, scratch.path())
@@ -64,8 +64,8 @@ impl Client {
     pub fn archive_capture_at(root: &Path) -> Result<SnapshotSummary, AppError> {
         let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
         let scratch = scratch_directory()?;
-        let path =
-            copy_primary(&owner, scratch.path())?.unwrap_or_else(|| scratch.path().join(PRIMARY));
+        let path = copy_primary(owner.root(), scratch.path())?
+            .unwrap_or_else(|| scratch.path().join(PRIMARY));
         let mut store = Store::open(&path)?;
         Ok(historical::capture(owner.root(), &mut store)?)
     }
@@ -81,9 +81,9 @@ pub(super) fn inspect_store<T>(
     root: &Path,
     inspect: impl FnOnce(Option<&mut Store>) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+    forgecrade_platform::validate_state_directory(root).map_err(|_| AppError::Locked)?;
     let scratch = scratch_directory()?;
-    match copy_primary(&owner, scratch.path())? {
+    match copy_primary(root, scratch.path())? {
         Some(path) => inspect(Some(&mut Store::open(&path)?)),
         None => inspect(None),
     }
@@ -110,25 +110,21 @@ pub(super) fn regular_present(path: &Path) -> Result<bool, AppError> {
     }
 }
 
-fn copy_primary(owner: &Instance, scratch: &Path) -> Result<Option<PathBuf>, AppError> {
-    let source = receipts::database(owner.root())?;
+fn copy_primary(root: &Path, scratch: &Path) -> Result<Option<PathBuf>, AppError> {
+    let source = receipts::database(root)?;
     let filename = source.file_name().ok_or(AppError::Storage)?;
-    copy_database(owner, Path::new(filename), scratch)
+    copy_database(root, Path::new(filename), scratch)
 }
 
 // SQLite can recover or migrate the private copy, including committed WAL bytes.
-// The lock fences native writers. Recheck all raw components before opening the
+// Recheck all raw components before opening the
 // copy so external changes cannot silently mix histories.
-fn copy_database(
-    owner: &Instance,
-    name: &Path,
-    scratch: &Path,
-) -> Result<Option<PathBuf>, AppError> {
+fn copy_database(root: &Path, name: &Path, scratch: &Path) -> Result<Option<PathBuf>, AppError> {
     let filename = name.to_str().ok_or(AppError::Storage)?;
     let mut components = Vec::new();
     for suffix in ["", "-wal", "-journal"] {
         let filename = format!("{filename}{suffix}");
-        let source = owner.root().join(&filename);
+        let source = root.join(&filename);
         let bytes = snapshot_bytes(&source)?;
         if suffix.is_empty() && bytes.is_none() {
             return Ok(None);

@@ -53,6 +53,16 @@ fn prepare(root: &Path) -> io::Result<()> {
         ));
     }
     private_directory().recursive(true).create(root)?;
+    validate_state_directory(root)
+}
+
+/// Validate an existing application directory without acquiring a writer lease.
+pub fn validate_state_directory(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() {
+        return Err(io::Error::other(
+            "expected an absolute application directory",
+        ));
+    }
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() {
         return Err(io::Error::other("invalid application directory"));

@@ -220,15 +220,22 @@ fn invalid_command_is_rejected_before_opening_the_state() -> TestResult {
 }
 
 #[test]
-fn an_open_desktop_owner_refuses_maintenance_without_mutating_the_bank() -> TestResult {
+fn an_open_desktop_allows_observation_but_retains_exclusive_maintenance() -> TestResult {
     let directory = tempfile::tempdir()?;
     let state = private_state(&directory)?;
     let owner = forgecrade_platform::Instance::acquire(&state)?;
-    let outcome = invoke(&state, &["inspect"], None, 75)?;
+    let outcome = invoke(&state, &["snapshot", "local"], None, 75)?;
     assert_eq!(outcome["reason"], "state_unavailable");
     assert!(!state.join("forgecrade.sqlite").exists());
+    let mut store = Store::open(&state.join("forgecrade.sqlite"))?;
+    store.fixture_request(&request()?, now()?)?;
+    let first = invoke(&state, &["inspect"], None, 0)?;
+    assert_eq!(first["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(invoke(&state, &["plan-audit"], None, 0)?, json!([]));
+    assert_eq!(invoke(&state, &["inspect"], None, 0)?, first);
+    drop(store);
     drop(owner);
-    assert_eq!(invoke(&state, &["inspect"], None, 0)?["runs"], json!([]));
+    assert_eq!(invoke(&state, &["inspect"], None, 0)?, first);
     Ok(())
 }
 

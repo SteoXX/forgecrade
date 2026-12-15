@@ -61,7 +61,7 @@ fn observe(path: &Path, run: &FixtureRun) -> FixtureObservation {
 }
 
 impl Client {
-    /// Reads a verified copy of Atlas history while holding the maintenance lock.
+    /// Reads a verified copy of Atlas history without taking the writer lock.
     ///
     /// An absent primary database represents an empty bank. Inspection does not
     /// start the desktop session, reconcile receipts or initialize a fixture.
