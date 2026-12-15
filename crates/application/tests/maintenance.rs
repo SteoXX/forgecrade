@@ -41,11 +41,36 @@ fn invoke(root: &Path, args: &[&str], input: Option<&Value>, status: i32) -> Tes
         serde_json::to_writer(&mut stdin, input)?;
         drop(stdin);
         let output = child.wait_with_output()?;
-        assert_eq!(
-            output.status.code(),
-            Some(status),
-            "unexpected decision status"
-        );
+        if output.status.code() != Some(status) {
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            let category = match response["reason"].as_str() {
+                Some(
+                    s @ ("invalid_input"
+                    | "stale_decision"
+                    | "storage"
+                    | "uncertain"
+                    | "busy"
+                    | "state_unavailable"
+                    | "evidence_unavailable"
+                    | "outside_fixture"),
+                ) => s,
+                _ => "unknown",
+            };
+            let choice = match input["choice"].as_str() {
+                Some(c @ ("approve" | "reject")) => c,
+                _ => "none",
+            };
+            let phase = if args == ["plan-decision"] {
+                "plan-decision"
+            } else {
+                "maintenance"
+            };
+            return Err(format!(
+                "phase={phase} choice={choice} category={category} exit={:?} expected={status}",
+                output.status.code()
+            )
+            .into());
+        }
         assert!(output.stderr.is_empty());
         Ok(serde_json::from_slice(&output.stdout)?)
     } else {
@@ -429,8 +454,25 @@ fn planner_audit_preserves_choices_and_excludes_gate_payloads() -> TestResult {
         let dir = tempfile::tempdir()?;
         let root = private_state(&dir)?;
         let plan = invoke(&root, &["plan"], None, 0)?;
+        assert_eq!(
+            plan["status"], "awaiting_approval",
+            "phase=plan choice={choice}"
+        );
+        assert!(
+            plan["gate"]["id"].is_string(),
+            "phase=plan choice={choice} category=missing_gate"
+        );
         let decision = json!({"gate":plan["gate"], "choice":choice});
-        invoke(&root, &["plan-decision"], Some(&decision), 0)?;
+        let outcome = invoke(&root, &["plan-decision"], Some(&decision), 0)?;
+        assert_eq!(
+            outcome["status"],
+            if choice == "approve" {
+                "integrated"
+            } else {
+                "rejected"
+            },
+            "phase=terminal choice={choice}"
+        );
         let audit = invoke(&root, &["plan-audit"], None, 0)?;
         let events = audit.as_array().ok_or("missing audit events")?;
         assert_eq!(
