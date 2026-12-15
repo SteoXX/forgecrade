@@ -584,13 +584,14 @@ impl Client {
                 self.check(check).await?;
             }
             Prepared::Workflow(root, action) => {
-                let operation = self.text.apply_with_bundle(
+                // The workflow owns two worker futures plus optional T3 transport
+                // state. Keep them out of every enclosing desktop and Pilot future.
+                let mut operation = Box::pin(self.text.apply_with_bundle(
                     root,
                     *action,
                     bundle,
                     self.cancellation.child_token(),
-                );
-                tokio::pin!(operation);
+                ));
                 let mut refresh = tokio::time::interval(std::time::Duration::from_millis(350));
                 refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
