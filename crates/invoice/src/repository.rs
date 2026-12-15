@@ -551,6 +551,14 @@ impl Repository {
         self.root.join(job.name())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn parent(&self, sha: Oid) -> Result<Oid> {
+        oid(&read(
+            &self.path,
+            &["show", "-s", "--format=%P", &sha.to_string()],
+        )?)
+    }
+
     pub(crate) fn head(&self, job: &Job) -> Result<Oid> {
         let checkout = self.checkout(job);
         directory(&checkout)?;

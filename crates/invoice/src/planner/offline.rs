@@ -12,6 +12,8 @@ type Peer = T3Adapter<OfflineT3Session>;
 
 /// One Invoice scheduler bound to a verified synthetic T3 peer.
 pub struct OfflineInvoice {
+    #[cfg(test)]
+    after_job: Option<Box<dyn Fn(&Plan) + Send + Sync>>,
     _temporary: Option<tempfile::TempDir>,
     invoice: Invoice,
     check: OfflineCheck,
@@ -27,6 +29,36 @@ struct Binding {
     workspace: PathBuf,
     bundle: PathBuf,
     seed: Seed,
+}
+
+/// A synced per-role fence precedes the provider claim. Once present the
+/// only permitted provider operation for that identity is observation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobClaim {
+    version: u8,
+    run: Uuid,
+    role: String,
+    parents: Vec<Oid>,
+    input: Oid,
+}
+
+fn publish<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let dir = path.parent().ok_or(InvoiceError::Repository)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, value).map_err(|_| InvoiceError::Conflict)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > 32768 {
+        return Err(InvoiceError::Conflict);
+    }
+    serde_json::from_slice(&std::fs::read(path)?).map_err(|_| InvoiceError::Conflict)
 }
 
 impl Invoice {
@@ -72,6 +104,12 @@ impl Invoice {
     }
 }
 
+pub(super) fn recoverable(plan: &Plan) -> bool {
+    plan.status == Status::Reserved
+        && plan.hold == Some(crate::Hold::Unconfirmed)
+        && plan.lease.is_none()
+}
+
 impl OfflineInvoice {
     /// Authorize a fresh desktop profile after staging the pinned bundle.
     ///
@@ -97,12 +135,7 @@ impl OfflineInvoice {
             bundle,
             seed: profile.snapshot()?.seed,
         };
-        let mut file = tempfile::NamedTempFile::new_in(&invoice.workspace)?;
-        serde_json::to_writer(&mut file, &binding).map_err(|_| InvoiceError::Conflict)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(invoice.workspace.join("offline-invoice-v1.json"))
-            .map_err(|err| err.error)?;
-        std::fs::File::open(&invoice.workspace)?.sync_all()?;
+        publish(&invoice.workspace.join("offline-invoice-v1.json"), &binding)?;
         invoice.binding()?;
         Ok(profile)
     }
@@ -123,6 +156,8 @@ impl OfflineInvoice {
             invoice,
             run: binding.seed.run,
             check,
+            #[cfg(test)]
+            after_job: None,
             _temporary: None,
         })
     }
@@ -171,6 +206,8 @@ impl OfflineInvoice {
             })])
         })?;
         Ok(Self {
+            #[cfg(test)]
+            after_job: None,
             _temporary: temporary,
             invoice,
             check,
@@ -344,9 +381,28 @@ impl OfflineInvoice {
     /// # Errors
     /// A failed observation leaves its durable reservation fenced.
     pub fn drive(&self, rt: &Handle) -> Result<Plan> {
+        self.execute(rt, false)
+    }
+
+    /// Continue a durable resume after a confirmed stop. Existing role
+    /// claims are observed only, even when a receipt was lost.
+    ///
+    /// # Errors
+    /// Refuses unbound or unverifiable runs.
+    pub fn resume(&self, rt: &Handle) -> Result<Plan> {
+        self.invoice.binding()?;
+        if !self.invoice.pending_resume()? {
+            return self.snapshot();
+        }
+        self.execute(rt, true)
+    }
+
+    fn execute(&self, rt: &Handle, resuming: bool) -> Result<Plan> {
         let invoice = &self.invoice;
         let current = self.snapshot()?;
-        if current.status != Status::Running || current.paused {
+        if (current.status != Status::Running && !(resuming && recoverable(&current)))
+            || current.paused
+        {
             return Ok(current);
         }
         invoice.authority()?;
@@ -400,7 +456,7 @@ impl OfflineInvoice {
         let repo = invoice.repo()?;
         loop {
             let seen = self.snapshot()?;
-            if seen.status != Status::Running || seen.paused {
+            if (seen.status != Status::Running && !recoverable(&seen)) || seen.paused {
                 return Ok(seen);
             }
             for previous in &seen.reviews {
@@ -416,6 +472,18 @@ impl OfflineInvoice {
                     return Err(InvoiceError::Conflict);
                 }
                 let at = invoice.now()?;
+                if recoverable(&seen) {
+                    if seen.limit_reason(at, 0).is_some() {
+                        return Err(InvoiceError::Expired);
+                    }
+                    return Ok(vec![PlanEvent::Reclaimed {
+                        at,
+                        lease: Lease {
+                            token: next(events),
+                            pid: std::process::id(),
+                        },
+                    }]);
+                }
                 let jobs = seen.next_wave()?;
                 let reviewer = seen.needs_reviewer()?;
                 let lease = Lease {
@@ -457,9 +525,36 @@ impl OfflineInvoice {
             let mut reviews = Vec::new();
             for job in &plan.pending {
                 guard()?;
-                repo.prepare(job, &guard)?;
-                let input = repo.head(job)?;
-                let (answer, turn) = self.turn(rt, peer, &plan, &job.name(), input)?;
+                let role = job.name();
+                let file = invoice.workspace.join(format!("{role}.claim"));
+                let prior = file.try_exists()?;
+                let input = if prior {
+                    let claim: JobClaim = read_record(&file)?;
+                    if claim.version != 1
+                        || claim.run != self.run
+                        || claim.role != role
+                        || claim.parents != job.parents
+                    {
+                        return Err(InvoiceError::Conflict);
+                    }
+                    claim.input
+                } else {
+                    repo.prepare(job, &guard)?;
+                    let input = repo.head(job)?;
+                    guard()?;
+                    publish(
+                        &file,
+                        &JobClaim {
+                            version: 1,
+                            run: self.run,
+                            role: role.clone(),
+                            parents: job.parents.clone(),
+                            input,
+                        },
+                    )?;
+                    input
+                };
+                let (answer, turn) = self.turn(rt, peer, &plan, &role, input, prior)?;
                 let value = answer
                     .parse::<u16>()
                     .map_err(|_| InvoiceError::Repository)?;
@@ -475,10 +570,30 @@ impl OfflineInvoice {
                     return Err(InvoiceError::Conflict);
                 }
                 guard()?;
-                repo.commit(&plan, job, value, &guard)?;
+                if repo.head(job)? == input {
+                    repo.commit(&plan, job, value, &guard)?;
+                }
                 let mut review = repo.review(&plan, job)?;
+                if !review.passed()?
+                    || value != job.task.expected()
+                    || repo.parent(review.sha)? != input
+                {
+                    return Err(InvoiceError::Repository);
+                }
                 review.turn = Some(turn);
+                let proof = invoice.workspace.join(format!("{role}.verified"));
+                if proof.try_exists()? {
+                    if read_record::<crate::model::Review>(&proof)? != review {
+                        return Err(InvoiceError::Conflict);
+                    }
+                } else {
+                    publish(&proof, &review)?;
+                }
                 reviews.push(review);
+                #[cfg(test)]
+                if let Some(callback) = &self.after_job {
+                    callback(&plan);
+                }
             }
             let candidate = if plan.pending.is_empty() {
                 let sha = plan
@@ -488,7 +603,32 @@ impl OfflineInvoice {
                     .find(|r| r.task == Module::Total)
                     .ok_or(InvoiceError::Conflict)?
                     .sha;
-                let (answer, turn) = self.turn(rt, peer, &plan, "review", sha)?;
+                let file = invoice.workspace.join("review.claim");
+                let prior = file.try_exists()?;
+                if prior {
+                    let claim: JobClaim = read_record(&file)?;
+                    if claim.version != 1
+                        || claim.run != self.run
+                        || claim.role != "review"
+                        || claim.input != sha
+                        || !claim.parents.is_empty()
+                    {
+                        return Err(InvoiceError::Conflict);
+                    }
+                } else {
+                    guard()?;
+                    publish(
+                        &file,
+                        &JobClaim {
+                            version: 1,
+                            run: self.run,
+                            role: "review".into(),
+                            input: sha,
+                            parents: vec![],
+                        },
+                    )?;
+                }
+                let (answer, turn) = self.turn(rt, peer, &plan, "review", sha, prior)?;
                 if plan.reviews.iter().any(|r| {
                     r.turn.as_ref().is_some_and(|t| {
                         t.thread_id == turn.thread_id || t.worktree == turn.worktree
@@ -532,6 +672,7 @@ impl OfflineInvoice {
         plan: &Plan,
         role: &str,
         input: Oid,
+        prior: bool,
     ) -> Result<(String, Turn)> {
         let invoice = &self.invoice;
         let token = plan.lease.ok_or(InvoiceError::LeaseLost)?.token;
@@ -561,6 +702,12 @@ impl OfflineInvoice {
         let cancel = &invoice.cancel;
         let receipt: TurnReceipt = rt
             .block_on(async {
+                if prior {
+                    return match peer.inspect_snapshot(&intent, cancel).await? {
+                        Observation::Completed(receipt) => Ok(receipt),
+                        _ => Err(ProviderError::Expired),
+                    };
+                }
                 let mut result = peer
                     .start(
                         &intent,
@@ -699,4 +846,68 @@ async fn paused_peer_reaped_before_late_cancel_never_recharges() {
     assert_eq!(done.status, Status::Cancelled);
     assert_eq!(done.turns, 2);
     assert_eq!(profile.invoice.snapshot().unwrap(), Some(done));
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn partial_wave_observes_committed_job_without_recharging() {
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Handle::current();
+        let open = || {
+            Invoice::open(
+                &dir.path().join("journal.sqlite"),
+                &dir.path().join("invoice"),
+            )
+            .unwrap()
+        };
+        let mut profile = OfflineInvoice::authorize(
+            open(),
+            bundle.into(),
+            Limits {
+                turns: 4,
+                ..Default::default()
+            },
+            &rt,
+        )
+        .unwrap();
+        let controller = open();
+        profile.after_job = Some(Box::new(move |plan| {
+            controller
+                .control_offline(Control::new(plan.seed.run, crate::ControlAction::Pause))
+                .unwrap();
+        }));
+        let held = profile.drive(&rt).unwrap();
+        assert!(held.paused && held.lease.is_none());
+        assert_eq!(held.turns, 2);
+        let role = held.pending[0].name();
+        let proof = profile.invoice.workspace.join(format!("{role}.verified"));
+        let first: crate::model::Review = read_record(&proof).unwrap();
+        let receipts = profile.invoice.workspace.join("t3-receipts");
+        let lost = receipts.join(format!("{}-{role}.receipt", held.seed.run));
+        std::fs::remove_file(&lost).unwrap();
+        drop(profile);
+        open()
+            .control_offline(Control::new(held.seed.run, crate::ControlAction::Resume))
+            .unwrap();
+        let profile = OfflineInvoice::reopen(open(), &rt).unwrap();
+        let gate = profile.resume(&rt).unwrap();
+        assert_eq!(gate.status, Status::AwaitingApproval);
+        assert_eq!(gate.turns, 4);
+        assert_eq!(gate.reviews[0], first);
+        assert!(!lost.exists());
+        assert_eq!(
+            std::fs::read_dir(receipts)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "intent"))
+                .count(),
+            4
+        );
+        assert_eq!(profile.resume(&rt).unwrap(), gate);
+    })
+    .await
+    .unwrap();
 }

@@ -93,10 +93,16 @@ impl Client {
                     Invoice::open(&state.invoice, &state.owner.root().join("invoice"))
                         .map_err(|_| AppError::Storage)?
                 };
-                engine
-                    .with_cancellation(cancel)
-                    .resume_pending()
-                    .map_err(|_| AppError::Uncertain)
+                let engine = engine.with_cancellation(cancel);
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if engine.authorized_offline() {
+                    let rt = tokio::runtime::Handle::current();
+                    return invoice::OfflineInvoice::reopen(engine, &rt)
+                        .and_then(|profile| profile.resume(&rt))
+                        .map(Some)
+                        .map_err(|_| AppError::Uncertain);
+                }
+                engine.resume_pending().map_err(|_| AppError::Uncertain)
             })();
             if result.is_err() {
                 tracing::warn!("invoice resume requires reconciliation");
@@ -151,7 +157,11 @@ impl Client {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if invoice.authorized_offline() {
                     let plan = invoice.control_offline(command)?;
-                    return Ok((plan, false));
+                    return Ok((
+                        plan,
+                        command.action == invoice::ControlAction::Resume
+                            && invoice.pending_resume()?,
+                    ));
                 }
                 let plan = invoice.control(command)?;
                 Ok((

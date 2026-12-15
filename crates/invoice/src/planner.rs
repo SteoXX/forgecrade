@@ -387,9 +387,22 @@ impl Invoice {
     /// Refuses inconsistent or unavailable evidence.
     pub fn pending_resume(&self) -> Result<bool> {
         let events = journal::load(&self.database)?;
-        Ok(journal::state(&events)?.is_some_and(|plan| plan.seed.runtime.is_none()
-            && plan.status == Status::Running && !plan.paused
-            && matches!(events.last(), Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)))
+        let Some(plan) = journal::state(&events)? else {
+            return Ok(false);
+        };
+        if plan.paused
+            || !matches!(events.last(), Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
+        {
+            return Ok(false);
+        }
+        if plan.seed.runtime.is_none() {
+            return Ok(plan.status == Status::Running);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return Ok(self.authorized_offline()
+            && (plan.status == Status::Running || offline::recoverable(&plan)));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Ok(false)
     }
 
     /// Continue only a durable resume that has not yet produced a reservation.
