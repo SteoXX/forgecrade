@@ -468,6 +468,8 @@ impl<T: T3Transport> ProviderAdapter for T3Adapter<T> {
 #[cfg(target_os = "linux")]
 mod broker;
 #[cfg(target_os = "linux")]
+mod bundle;
+#[cfg(target_os = "linux")]
 mod fixture;
 #[cfg(target_os = "linux")]
 mod offline;

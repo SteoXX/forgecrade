@@ -72,9 +72,7 @@ impl OfflineFailure {
 /// Validated inputs to a packaged offline T3 smoke check.
 pub struct OfflineCheck {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    bundle: PathBuf,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    sidecar: PathBuf,
+    staged: crate::bundle::PreparedFiles,
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     _unsupported: (),
 }
@@ -93,14 +91,11 @@ impl OfflineCheck {
     ) -> Result<Self, OfflineFailure> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let cancellation = cancellation.clone();
-            tokio::task::spawn_blocking(move || {
-                let bundle = linux::verified_bundle(&bundle, &cancellation)?;
-                let sidecar = linux::sibling_sidecar()?;
-                Ok(Self { bundle, sidecar })
-            })
-            .await
-            .map_err(|_| OfflineFailure::new(OfflineStage::Bundle, "runtime-unavailable"))?
+            let sidecar = linux::sibling_sidecar()?;
+            let staged = crate::bundle::PreparedFiles::stage(bundle, sidecar, cancellation)
+                .await
+                .map_err(linux::bundle_failure)?;
+            Ok(Self { staged })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -130,10 +125,8 @@ impl OfflineCheck {
                 return Err(OfflineFailure::new(OfflineStage::Launch, "cancelled"));
             }
             match profile {
-                OfflineProfile::M2 => linux::m2(&self.bundle, &self.sidecar, cancellation).await,
-                OfflineProfile::Invoice => {
-                    linux::invoice(&self.bundle, &self.sidecar, cancellation).await
-                }
+                OfflineProfile::M2 => linux::m2(&self.staged, cancellation).await,
+                OfflineProfile::Invoice => linux::invoice(&self.staged, cancellation).await,
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -171,8 +164,8 @@ pub async fn check_offline(
 mod linux {
     use std::{
         collections::HashSet,
-        fs::{self, File, OpenOptions},
-        io::{Read, Write},
+        fs::{self, OpenOptions},
+        io::Write,
         path::{Path, PathBuf},
         process::{Command, Stdio},
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -182,54 +175,22 @@ mod linux {
         DispatchLease, DispatchVersion, M2Adapter, M2Input, M2Snapshot, Observation,
         OfflineT3Session, ProviderAdapter, ProviderError, T3Adapter, TurnIntent, TurnReceipt,
         WorktreeProof,
+        bundle::{BundleError, PreparedFiles},
+        offline::FixtureProfile,
     };
-    use sha2::{Digest, Sha256};
     use tokio_util::sync::CancellationToken;
 
     use super::{OfflineFailure as Failure, OfflineStage as Stage};
 
-    // SHA-256 of the Linux x64 executable extracted from the qualified archive.
-    const T3_SHA256: &str = "2b1bf68473172390ea36885fb73cb5ef1c93e1d5f8d6afcfc380ae607a1f3957";
     const OBSERVATION_BUDGET: Duration = Duration::from_secs(30);
 
-    pub(super) fn verified_bundle(
-        path: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<PathBuf, Failure> {
-        let wrong = || Failure::new(Stage::Bundle, "bundle-unavailable");
-        if cancel.is_cancelled() {
-            return Err(Failure::new(Stage::Bundle, "cancelled"));
+    pub(super) fn bundle_failure(error: BundleError) -> Failure {
+        match error {
+            BundleError::Cancelled => Failure::new(Stage::Bundle, "cancelled"),
+            BundleError::Unavailable => Failure::new(Stage::Bundle, "bundle-unavailable"),
+            BundleError::Digest => Failure::new(Stage::Bundle, "unexpected-runtime-digest"),
+            BundleError::Sidecar => Failure::new(Stage::Sidecar, "sibling-sidecar-unavailable"),
         }
-        let bundle = path.canonicalize().map_err(|_| wrong())?;
-        let binary = bundle.join("t3");
-        let metadata = fs::symlink_metadata(&binary).map_err(|_| wrong())?;
-        if !metadata.is_file() || metadata.len() > 200 * 1024 * 1024 {
-            return Err(wrong());
-        }
-        let mut file = File::open(binary)
-            .map_err(|_| wrong())?
-            .take(200 * 1024 * 1024 + 1);
-        let mut digest = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Failure::new(Stage::Bundle, "cancelled"));
-            }
-            let read = file.read(&mut buffer).map_err(|_| wrong())?;
-            if read == 0 {
-                break;
-            }
-            digest.update(&buffer[..read]);
-        }
-        let actual: String = digest
-            .finalize()
-            .into_iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if actual != T3_SHA256 {
-            return Err(Failure::new(Stage::Bundle, "unexpected-runtime-digest"));
-        }
-        Ok(bundle)
     }
 
     pub(super) fn sibling_sidecar() -> Result<PathBuf, Failure> {
@@ -241,9 +202,6 @@ mod linux {
             .parent()
             .ok_or_else(absent)?
             .join("forgecrade-t3-sidecar");
-        if !fs::symlink_metadata(&sidecar).is_ok_and(|metadata| metadata.is_file()) {
-            return Err(absent());
-        }
         Ok(sidecar)
     }
 
@@ -391,8 +349,7 @@ mod linux {
     }
 
     pub(super) async fn m2(
-        bundle: &Path,
-        sidecar: &Path,
+        files: &PreparedFiles,
         cancel: &CancellationToken,
     ) -> Result<usize, Failure> {
         let fixture = tokio::task::spawn_blocking(Fixture::create)
@@ -401,10 +358,14 @@ mod linux {
         let input = M2Input::new(&fixture.seed).map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
-            let session =
-                OfflineT3Session::launch_m2(fixture_ref.state.path(), bundle, sidecar, cancel)
-                    .await
-                    .map_err(adapter_failure(stage))?;
+            let session = OfflineT3Session::launch_prepared(
+                fixture_ref.state.path(),
+                files,
+                cancel,
+                FixtureProfile::M2,
+            )
+            .await
+            .map_err(adapter_failure(stage))?;
             let worktrees = session.worktrees().to_owned();
             M2Adapter::new(
                 session,
@@ -447,8 +408,7 @@ mod linux {
     }
 
     pub(super) async fn invoice(
-        bundle: &Path,
-        sidecar: &Path,
+        files: &PreparedFiles,
         cancel: &CancellationToken,
     ) -> Result<usize, Failure> {
         let fixture = tokio::task::spawn_blocking(Fixture::create)
@@ -472,10 +432,14 @@ mod linux {
         .map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
-            let session =
-                OfflineT3Session::launch(fixture_ref.state.path(), bundle, sidecar, cancel)
-                    .await
-                    .map_err(adapter_failure(stage))?;
+            let session = OfflineT3Session::launch_prepared(
+                fixture_ref.state.path(),
+                files,
+                cancel,
+                FixtureProfile::Invoice,
+            )
+            .await
+            .map_err(adapter_failure(stage))?;
             let worktrees = session.worktrees().to_owned();
             T3Adapter::new(
                 session,
@@ -492,27 +456,34 @@ mod linux {
         shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
 
-        // Remove one app-side receipt to prove that recovery uses the original
-        // persisted runtime state, rather than only testing the receipt cache.
-        let (review, before) = produced
-            .last()
-            .ok_or_else(|| rejected(Stage::Evidence, "missing-evidence"))?;
-        fs::remove_file(
-            fixture
-                .state
-                .path()
-                .join("t3-receipts")
-                .join(format!("{}.receipt", review.key())),
-        )
-        .map_err(|_| rejected(Stage::Recovery, "receipt-unavailable"))?;
-        let reopened = open(Stage::Restart).await?;
-        let recovered = reopened.observe(review, cancel).await;
-        let shutdown = reopened.into_transport().shutdown().await;
-        if recovered.map_err(adapter_failure(Stage::Recovery))?
-            != Observation::Completed(before.clone())
-        {
-            return Err(rejected(Stage::Recovery, "snapshot-changed"));
+        // Remove each app-side receipt before restart so recovery must read
+        // every original turn from T3 and revalidate the corresponding worktree.
+        for (intent, _) in &produced {
+            fs::remove_file(
+                fixture
+                    .state
+                    .path()
+                    .join("t3-receipts")
+                    .join(format!("{}.receipt", intent.key())),
+            )
+            .map_err(|_| rejected(Stage::Recovery, "receipt-unavailable"))?;
         }
+        let reopened = open(Stage::Restart).await?;
+        let recovered = async {
+            for (intent, before) in &produced {
+                let recovered = reopened
+                    .observe(intent, cancel)
+                    .await
+                    .map_err(adapter_failure(Stage::Recovery))?;
+                if recovered != Observation::Completed(before.clone()) {
+                    return Err(rejected(Stage::Recovery, "snapshot-changed"));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let shutdown = reopened.into_transport().shutdown().await;
+        recovered?;
         shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
         Ok(produced.len())

@@ -383,4 +383,31 @@ mod cases {
         );
         adapter.into_transport().shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an externally supplied, verified Linux T3 0.1.16 bundle and Bubblewrap namespaces"]
+    async fn cancellation_during_startup_reaps_the_runtime_before_returning() {
+        let fixture = SessionFixture::boot();
+        let startup = fixture.session();
+        let wait_for_owner = async {
+            let profile = fixture.root.join("t3-runtime/forgecrade.profile");
+            let found = tokio::time::timeout(Duration::from_secs(120), async {
+                while !profile.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            fixture.cancel.cancel();
+            found.unwrap();
+        };
+        let (result, ()) = tokio::join!(startup, wait_for_owner);
+        assert!(matches!(result, Err(ProviderError::Cancelled)));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.root.join("t3-runtime/forgecrade.lock"))
+            .unwrap();
+        file.try_lock()
+            .expect("launch returns only after broker and runtime release ownership");
+    }
 }

@@ -39,12 +39,13 @@ impl Broker {
         state: PathBuf,
         executable: PathBuf,
         owner: Arc<File>,
+        prepared: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProviderError> {
         let listener = UnixListener::bind(path).map_err(|_| ProviderError::Transport)?;
         let stop = CancellationToken::new();
         let run = stop.clone();
         let task = tokio::spawn(async move {
-            let _lifetime = (owner, socket_area);
+            let _lifetime = (owner, socket_area, prepared);
             let budget = Arc::new(Semaphore::new(MAX_PEERS));
             let mut workers = JoinSet::new();
             loop {
@@ -298,8 +299,15 @@ mod tests {
         let lock_path = socket.path().join("lock");
         let lock = Arc::new(File::create(&lock_path).unwrap());
         lock.try_lock().unwrap();
-        let mut broker =
-            Broker::start(&addr, Arc::clone(&socket), state, not_executable, lock).unwrap();
+        let mut broker = Broker::start(
+            &addr,
+            Arc::clone(&socket),
+            state,
+            not_executable,
+            lock,
+            Arc::clone(&socket),
+        )
+        .unwrap();
 
         for request in [
             b"{bad json\n".as_slice(),

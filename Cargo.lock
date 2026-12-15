@@ -1790,6 +1790,7 @@ name = "forgecrade-t3"
 version = "1.0.0-rc.1"
 dependencies = [
  "forgecrade-platform",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",

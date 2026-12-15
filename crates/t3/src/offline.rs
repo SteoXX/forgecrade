@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     DispatchLease, M2Input, ProviderCommand, ProviderError, QUALIFIED_T3_VERSION, T3Transport,
     TurnIntent,
+    bundle::{BundleError, PreparedFiles},
     journal::{Journal, check_directory, create_private_directory},
     types::runtime_id_valid,
     wire::{MAX_REPLY, decode},
@@ -39,7 +40,7 @@ const CLI_DEADLINE: Duration = Duration::from_secs(14);
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FixtureProfile {
+pub(crate) enum FixtureProfile {
     Invoice,
     M2,
 }
@@ -78,7 +79,8 @@ impl OfflineT3Session {
         sidecar: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, ProviderError> {
-        Self::launch_for(state, bundle, sidecar, cancel, FixtureProfile::Invoice).await
+        let files = stage_inputs(bundle, sidecar, cancel).await?;
+        Self::launch_prepared(state, &files, cancel, FixtureProfile::Invoice).await
     }
 
     /// Starts the distinct M2 fixture using explicit project registration.
@@ -94,26 +96,25 @@ impl OfflineT3Session {
         sidecar: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, ProviderError> {
-        Self::launch_for(state, bundle, sidecar, cancel, FixtureProfile::M2).await
+        let files = stage_inputs(bundle, sidecar, cancel).await?;
+        Self::launch_prepared(state, &files, cancel, FixtureProfile::M2).await
     }
 
-    async fn launch_for(
+    pub(crate) async fn launch_prepared(
         state: &Path,
-        bundle: &Path,
-        sidecar: &Path,
+        files: &PreparedFiles,
         cancel: &CancellationToken,
         profile: FixtureProfile,
     ) -> Result<Self, ProviderError> {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
         check_directory(state)?;
-        check_directory(bundle)?;
-        if state.parent().is_none()
-            || !bundle.join("t3").is_file()
-            || !sidecar.is_file()
-            || canonical_file(sidecar)? != sidecar
-            || state.starts_with(bundle)
-        {
+        if state.parent().is_none() {
             return Err(ProviderError::Scope);
         }
+        let bundle = files.bundle_path();
+        let sidecar = files.sidecar_path();
         let repo = state.join("repo");
         check_directory(&repo)?;
         check_directory(&repo.join(".git"))?;
@@ -139,12 +140,13 @@ impl OfflineT3Session {
         let control = socket.path().join("control");
         create_private_directory(&control)?;
         let provider_socket = socket.path().join("codex.sock");
-        let broker = crate::broker::Broker::start(
+        let mut broker = crate::broker::Broker::start(
             &provider_socket,
             Arc::clone(&socket),
             state.to_owned(),
             sidecar.to_owned(),
             Arc::clone(&owner),
+            files.ownership(),
         )?;
 
         let mut command = std::process::Command::new("/usr/bin/bwrap");
@@ -210,10 +212,10 @@ impl OfflineT3Session {
             ])
             .arg(state)
             .arg("--ro-bind")
-            .arg(bundle)
+            .arg(&bundle)
             .arg("/opt/t3")
             .arg("--ro-bind")
-            .arg(sidecar)
+            .arg(&sidecar)
             .arg("/runtime/forgecrade-t3-sidecar")
             .args(["--symlink", "forgecrade-t3-sidecar", "/runtime/codex"])
             .arg("--bind")
@@ -236,24 +238,47 @@ impl OfflineT3Session {
             "serve",
             profile.name(),
         ]);
-        let runtime = RuntimeProcess::spawn(command, owner, Arc::clone(&socket))?;
+        let runtime =
+            match RuntimeProcess::spawn(command, owner, Arc::clone(&socket), files.ownership()) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    broker.shutdown().await?;
+                    return Err(error);
+                }
+            };
         let mut session = Self {
             runtime,
             broker,
             socket,
             worktrees,
         };
-        for _ in 0..120 {
-            session.runtime.check_alive()?;
-            if session.socket.path().join("control/t3.sock").exists() {
-                return Ok(session);
+        let startup = async {
+            for _ in 0..120 {
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                session.runtime.check_alive()?;
+                if session.socket.path().join("control/t3.sock").exists() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            Err(ProviderError::Expired)
+        }
+        .await;
+        match startup {
+            Ok(()) => Ok(session),
+            Err(error) => {
+                let cleanup = session.shutdown().await;
+                if matches!(cleanup, Err(ProviderError::Transport)) {
+                    return cleanup.and(Err(error));
+                }
+                Err(error)
             }
         }
-        Err(ProviderError::Expired)
     }
 
     /// The one worktree directory that the adapter may use for proofs.
@@ -271,6 +296,20 @@ impl OfflineT3Session {
         let runtime = self.runtime.stop_and_reap().await;
         provider.and(runtime)
     }
+}
+
+async fn stage_inputs(
+    bundle: &Path,
+    sidecar: &Path,
+    cancel: &CancellationToken,
+) -> Result<PreparedFiles, ProviderError> {
+    PreparedFiles::stage(bundle.to_owned(), sidecar.to_owned(), cancel)
+        .await
+        .map_err(|error| match error {
+            BundleError::Cancelled => ProviderError::Cancelled,
+            BundleError::Digest => ProviderError::Protocol,
+            BundleError::Unavailable | BundleError::Sidecar => ProviderError::Unavailable,
+        })
 }
 
 fn bind_profile(runtime: &Path, profile: FixtureProfile) -> Result<(), ProviderError> {
@@ -343,6 +382,7 @@ fn runtime_lock(path: &Path) -> Result<File, ProviderError> {
 struct RuntimeProcess {
     stop: Option<std::sync::mpsc::Sender<()>>,
     reaped: oneshot::Receiver<Result<(), ProviderError>>,
+    finished: bool,
 }
 
 impl RuntimeProcess {
@@ -350,12 +390,14 @@ impl RuntimeProcess {
         mut command: std::process::Command,
         lock: Arc<File>,
         socket: Arc<tempfile::TempDir>,
+        prepared: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProviderError> {
         let (stop, requested) = std::sync::mpsc::channel();
         let (done, reaped) = oneshot::channel();
         std::thread::Builder::new()
             .name("forgecrade-t3-supervisor".into())
             .spawn(move || {
+                let _bundle_lifetime = prepared;
                 let result = supervise(
                     &mut command,
                     &socket.path().join("control/t3.sock"),
@@ -368,21 +410,26 @@ impl RuntimeProcess {
         Ok(Self {
             stop: Some(stop),
             reaped,
+            finished: false,
         })
     }
 
     fn check_alive(&mut self) -> Result<(), ProviderError> {
         match self.reaped.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Ok(Ok(())) | Err(oneshot::error::TryRecvError::Closed) => {
-                Err(ProviderError::Unavailable)
+            Ok(result) => {
+                self.finished = true;
+                result.and(Err(ProviderError::Unavailable))
             }
+            Err(oneshot::error::TryRecvError::Closed) => Err(ProviderError::Transport),
         }
     }
 
     async fn stop_and_reap(&mut self) -> Result<(), ProviderError> {
         self.stop.take();
+        if self.finished {
+            return Ok(());
+        }
         (&mut self.reaped)
             .await
             .map_err(|_| ProviderError::Transport)?
@@ -511,10 +558,6 @@ impl T3Transport for OfflineT3Session {
             result = tokio::time::timeout(CLI_DEADLINE, request) => result.map_err(|_| ProviderError::Expired)?
         }
     }
-}
-
-fn canonical_file(path: &Path) -> Result<PathBuf, ProviderError> {
-    path.canonicalize().map_err(|_| ProviderError::Scope)
 }
 
 #[derive(Serialize, Deserialize)]
