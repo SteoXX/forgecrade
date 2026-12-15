@@ -445,3 +445,32 @@ fn rejects_a_different_database_reopened_during_backup() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn concurrent_first_open_converges_on_the_migrated_wal_database() -> TestResult {
+    use std::{sync::Barrier, thread};
+
+    let area = tempfile::tempdir()?;
+    for round in 0..8 {
+        let path = area.path().join(format!("journal-{round}.sqlite"));
+        let start = Barrier::new(4);
+        thread::scope(|scope| -> TestResult {
+            let peers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        Store::open(&path)?.schema_version()
+                    })
+                })
+                .collect::<Vec<_>>();
+            for peer in peers {
+                assert_eq!(peer.join().map_err(|_| "worker failed")??, 5);
+            }
+            Ok(())
+        })?;
+        let db = Connection::open(path)?;
+        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+    }
+    Ok(())
+}

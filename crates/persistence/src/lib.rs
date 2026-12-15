@@ -13,7 +13,7 @@ mod schema;
 mod task;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use sha2::{Digest as _, Sha256};
@@ -119,8 +119,24 @@ impl Store {
     /// or the migration cannot be committed.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let path = std::path::absolute(path)?;
+        // SQLite may reject a conflicting journal-mode change immediately,
+        // bypassing the busy handler to avoid an upgrade deadlock. Retry only
+        // the idempotent open, dropping the connection and any locks first.
+        let started = Instant::now();
+        for delay_ms in [1, 4, 16, 64, 128] {
+            match Self::open_once(&path) {
+                Err(StoreError::Busy) if started.elapsed() < Duration::from_millis(250) => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                result => return result,
+            }
+        }
+        Self::open_once(&path)
+    }
+
+    fn open_once(path: &Path) -> Result<Self, StoreError> {
         let mut connection = connect(
-            &path,
+            path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         schema::version(&connection)?;
@@ -133,7 +149,10 @@ impl Store {
         if actual != "wal" {
             return Err(StoreError::Invalid("WAL mode unavailable"));
         }
-        Ok(Self { connection, path })
+        Ok(Self {
+            connection,
+            path: path.to_owned(),
+        })
     }
 
     /// Returns the shared SQLite schema version.
