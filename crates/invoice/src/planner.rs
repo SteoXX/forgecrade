@@ -321,6 +321,14 @@ impl Invoice {
         let Some(plan) = self.snapshot()? else {
             return Ok(None);
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if plan.seed.runtime.is_some() && self.authorized_offline() {
+            if plan.status == Status::Approved {
+                return self.observe_delivery(&plan).map(Some);
+            }
+            self.recover_authorization()?;
+            return self.snapshot();
+        }
         let repo = self.repo()?;
         self.recover(&repo, plan).map(Some)
     }

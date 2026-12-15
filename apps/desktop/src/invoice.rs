@@ -593,7 +593,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                         "Annulla piano"
                     }
                 }
-                if !pending && plan.seed.runtime.is_none() {
+                if !pending && (plan.seed.runtime.is_none() || bound) {
                     button { r#type: "button", class: "btn outline", disabled: control_pending,
                         onclick: move |_| submit.call(Action::Reconcile),
                         "Riconcilia piano"
@@ -601,7 +601,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                 }
             }
         }
-        if local && plan.status == Status::Approved && !pending {
+        if (local || bound) && plan.status == Status::Approved && !pending {
             button { r#type: "button", class: "btn outline action-start", disabled: control_pending,
                 onclick: move |_| submit.call(Action::Reconcile), "Verifica consegna"
             }

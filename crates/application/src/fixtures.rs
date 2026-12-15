@@ -191,6 +191,14 @@ impl Client {
         self.fixture(move |invoice| {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             if invoice.authorized_offline() {
+                if let Some(plan) = invoice.snapshot()?
+                    && let Some(prior) = &plan.decision
+                {
+                    if *prior != decision {
+                        return Err(invoice::InvoiceError::Conflict);
+                    }
+                    return invoice.reconcile();
+                }
                 let rt = tokio::runtime::Handle::current();
                 return invoice::OfflineInvoice::reopen(invoice.clone(), &rt)?
                     .decide(&rt, decision)

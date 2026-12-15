@@ -159,6 +159,32 @@ impl Invoice {
         Ok(())
     }
 
+    pub(super) fn observe_delivery(&self, seen: &Plan) -> Result<Plan> {
+        if self.binding()?.seed != seen.seed
+            || seen.status != Status::Approved
+            || !seen
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.choice == Choice::Approve && Some(&d.gate) == seen.gate.as_ref())
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        let repo = self.repo()?;
+        let _idle = repo.idle_guard()?;
+        let sha = repo.deliver_offline(seen, false, &|| Err(InvoiceError::Conflict))?;
+        let done = self.update(|current, _| {
+            if current != Some(seen) {
+                return Err(InvoiceError::Conflict);
+            }
+            self.authority()?;
+            Ok(vec![PlanEvent::Integrated {
+                at: self.now()?,
+                sha,
+            }])
+        })?;
+        Self::required(&done.events)
+    }
+
     fn recover_orphan(&self, seen: &Plan) -> Result<()> {
         let Some(lease) = seen.lease else {
             return Ok(());
@@ -1204,5 +1230,21 @@ async fn owner_exit_between_jobs_observes_first_claim_and_preserves_charge() {
         assert_eq!(gate.turns,4);
         assert_eq!(gate.reviews[0],first);
         assert_eq!(profile.resume(&rt).unwrap(),gate);
+        profile.verify_turns(&rt,&gate).unwrap();
+        let decision = Decision {gate:gate.gate.clone().unwrap(), choice:Choice::Approve};
+        let change = profile.invoice.update(|_, _|Ok(vec![PlanEvent::Decided{
+            at:profile.invoice.now()?,decision:decision.clone(),snapshot:None
+        }])).unwrap();
+        let approved = Invoice::required(&change.events).unwrap();
+        assert!(profile.invoice.reconcile().is_err());
+        assert_eq!(profile.snapshot().unwrap(),approved);
+        let sha = profile.invoice.repo().unwrap().deliver_offline(&approved,true,&||Ok(())).unwrap();
+        drop(profile);
+        let reopened = open(dir.path());
+        let done = reopened.reconcile().unwrap().unwrap();
+        assert_eq!(done.decision,Some(decision));
+        assert_eq!(done.integrated_sha,Some(sha));
+        assert_eq!(done.turns,4);
+        assert_eq!(reopened.reconcile().unwrap(),Some(done));
     }).await.unwrap();
 }
