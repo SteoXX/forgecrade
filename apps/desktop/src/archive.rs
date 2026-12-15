@@ -1,4 +1,4 @@
-//! Read-only archive of the original Atlas synthetic runs and durable audit events.
+//! Observational archive with explicit maintenance of the original Atlas synthetic runs and durable audit events.
 
 use dioxus::prelude::*;
 use forgecrade_application::{AuditKind, Client, FixtureProjection, FixtureStatus, FixtureTask};
@@ -7,6 +7,13 @@ use std::time::Duration;
 use crate::projects::{ShaLine, workflow::now};
 use crate::visual::{Badge, Glyph, Icon, IconButton, RestoreDisclosure};
 
+#[derive(Clone, Copy)]
+enum Action {
+    Read,
+    Seed,
+    Reconcile,
+}
+
 #[component]
 pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
     let snapshot = use_signal(|| None::<FixtureProjection>);
@@ -14,18 +21,18 @@ pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
     let problem = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut clock = use_signal(now);
-    let refresh = use_callback(move |seed: bool| {
+    let refresh = use_callback(move |action: Action| {
         let handle = client.peek().clone();
         if let Some(handle) = handle {
             loading.set(true);
-            spawn(refresh_archive(handle, snapshot, problem, loading, seed));
+            spawn(refresh_archive(handle, snapshot, problem, loading, action));
         }
     });
     let _ = use_future(move || async move {
         loop {
             let handle = client.peek().clone();
             if let Some(handle) = handle {
-                refresh_archive(handle, snapshot, problem, loading, false).await;
+                refresh_archive(handle, snapshot, problem, loading, Action::Read).await;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -56,12 +63,12 @@ pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
         section { class: "fixture archive", aria_label: "Archivio fixture",
             div { class: "between",
                 div {
-                    div { class: "eyebrow active", Icon { glyph: Glyph::History } "Fixture sintetica · sola lettura" }
+                    div { class: "eyebrow active", Icon { glyph: Glyph::History } "Fixture sintetica · Registro Atlas" }
                     h1 { "Stato delle run" }
                 }
                 div { class: "actions",
                     span { class: "connection muted", role: "status", "{state_text}" }
-                    IconButton { glyph: Glyph::Refresh, label: "Aggiorna", disabled: loading(), on_click: move |_| refresh.call(false) }
+                    IconButton { glyph: Glyph::Refresh, label: "Aggiorna", disabled: loading(), on_click: move |_| refresh.call(Action::Read) }
                 }
             }
             if let Some(message) = problem.read().as_ref() {
@@ -70,7 +77,11 @@ pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
             if let Some(view) = archive_data.as_ref() {
                 if view.runs.is_empty() {
                     button { class: "btn outline", r#type: "button", disabled: loading(),
-                        onclick: move |_| refresh.call(true), "Inizializza fixture Atlas"
+                        onclick: move |_| refresh.call(Action::Seed), "Inizializza fixture Atlas"
+                    }
+                } else if view.runs.iter().any(|r| matches!(r.status, FixtureStatus::Paused | FixtureStatus::Running)) {
+                    button { class: "btn outline", r#type: "button", disabled: loading(),
+                        onclick: move |_| refresh.call(Action::Reconcile), "Riconcilia ricevute esistenti"
                     }
                 }
                 div { class: "panel fixture-board",
@@ -141,12 +152,12 @@ async fn refresh_archive(
     mut snapshot: Signal<Option<FixtureProjection>>,
     mut problem: Signal<Option<String>>,
     mut loading: Signal<bool>,
-    seed: bool,
+    action: Action,
 ) {
-    let result = if seed {
-        client.atlas().await
-    } else {
-        client.atlas_workspace().await
+    let result = match action {
+        Action::Read => client.atlas_workspace().await,
+        Action::Seed => client.atlas().await,
+        Action::Reconcile => client.atlas_reconcile().await,
     };
     match result {
         Ok(value) => {

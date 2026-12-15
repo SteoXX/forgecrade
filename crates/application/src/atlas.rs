@@ -181,6 +181,12 @@ impl Client {
             .await
     }
 
+    /// Reconcile claimed Atlas runs without seeding, claiming or submitting work.
+    pub async fn atlas_reconcile(&self) -> Result<FixtureProjection, AppError> {
+        self.blocking(|state| reconcile_existing(state.owner.root(), &mut state.store))
+            .await
+    }
+
     /// Initialize or observe the three synthetic tasks. Never resubmit a claimed run.
     pub async fn atlas(&self) -> Result<FixtureProjection, AppError> {
         self.blocking(|state| seed(state.owner.root(), &mut state.store))
@@ -214,12 +220,13 @@ fn seed(root: &Path, store: &mut Store) -> Result<FixtureProjection, AppError> {
             // A missing response does not imply the external write failed.
             let _ = submit_once(&path, &claimed);
         }
-        let mut current = store
-            .fixture_projection(PROJECT)?
-            .runs
-            .into_iter()
-            .find(|r| r.run_id == id)
-            .ok_or(AppError::Storage)?;
+    }
+    reconcile_existing(root, store)
+}
+
+fn reconcile_existing(root: &Path, store: &mut Store) -> Result<FixtureProjection, AppError> {
+    for mut current in store.fixture_projection(PROJECT)?.runs {
+        let path = root.join(format!("atlas-demo-{}.json", current.run_id));
         for _ in 0..2 {
             if !matches!(
                 current.status,
@@ -278,6 +285,12 @@ mod tests {
         ));
         receipt["thread"]["runCount"] = 1.into();
         fs::write(&path, receipt.to_string()).unwrap();
+        let existing = reconcile_existing(root, &mut store).unwrap();
+        assert_eq!(existing.runs.len(), 1);
+        assert_eq!(existing.runs[0].status, FixtureStatus::AwaitingApproval);
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(reconcile_existing(root, &mut store).unwrap(), existing);
+        assert!(!native.exists());
         let result = seed(root, &mut store).unwrap();
         assert_eq!(result.runs[0].status, FixtureStatus::AwaitingApproval);
         assert!(!native.exists());
