@@ -1564,6 +1564,7 @@ dependencies = [
  "forgecrade-persistence",
  "forgecrade-platform",
  "forgecrade-runtime",
+ "forgecrade-t3",
  "forgecrade-task",
  "forgecrade-text",
  "serde",

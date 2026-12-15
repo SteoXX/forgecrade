@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 forgecrade-domain.workspace = true
 forgecrade-task.workspace = true
+forgecrade-t3.workspace = true
 forgecrade-archive.workspace = true
 forgecrade-git.workspace = true
 forgecrade-persistence.workspace = true

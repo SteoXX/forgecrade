@@ -115,7 +115,7 @@ pub(crate) fn render(
     }
 }
 
-async fn choose_directory(title: &str) -> Option<PathBuf> {
+pub(crate) async fn choose_directory(title: &str) -> Option<PathBuf> {
     let parent = dioxus::desktop::window();
     rfd::AsyncFileDialog::new()
         .set_parent(&parent.window)
