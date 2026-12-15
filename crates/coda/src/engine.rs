@@ -158,6 +158,7 @@ struct Authority {
     intent: Intent,
     grant: Grant,
     cancel: CancellationToken,
+    stop_cause: std::sync::OnceLock<Reason>,
     _lease: File,
 }
 
@@ -174,7 +175,7 @@ impl Authority {
         self.grant
             .active(&journal.execution(key, Some(digest))?, true)?;
         if self.cancel.is_cancelled() {
-            return Err(Halt(Reason::Stopped));
+            return Err(Halt(*self.stop_cause.get().unwrap_or(&Reason::Stopped)));
         }
         self.intent.verify_current(
             &self.journal.projects,
@@ -183,7 +184,7 @@ impl Authority {
         self.grant
             .active(&journal.execution(key, Some(digest))?, true)?;
         if self.cancel.is_cancelled() {
-            return Err(Halt(Reason::Stopped));
+            return Err(Halt(*self.stop_cause.get().unwrap_or(&Reason::Stopped)));
         }
         Ok(())
     }
@@ -324,6 +325,7 @@ pub async fn execute(
         intent: record.intent,
         grant,
         cancel: cancel.child_token(),
+        stop_cause: Default::default(),
         _lease: lease,
     });
     let monitor_shutdown = CancellationToken::new();
@@ -332,11 +334,20 @@ pub async fn execute(
     let outcome = run(Arc::clone(&authority), case, plan, tape).await;
     drop(end_monitor);
     monitor.await.map_err(|_| Refusal::ExecutionUnavailable)?;
+    let outcome = match authority.stop_cause.get() {
+        Some(reason) => Err(Halt(*reason)),
+        None => outcome,
+    };
     let (candidate, reason) = match outcome {
         Ok(candidate) => (Some(candidate), Reason::Completed),
         Err(Halt(reason)) => (None, reason),
     };
     finish(&authority.journal, &authority.grant, candidate, reason).await
+}
+
+fn signal_stop(cause: &std::sync::OnceLock<Reason>, cancel: &CancellationToken, reason: Reason) {
+    cause.get_or_init(|| reason);
+    cancel.cancel();
 }
 
 async fn monitor(authority: Arc<Authority>, shutdown: CancellationToken) {
@@ -352,8 +363,8 @@ async fn monitor(authority: Arc<Authority>, shutdown: CancellationToken) {
             .await
             .map_err(Halt::from)
             .and_then(|history| authority.grant.active(&history, true));
-        if result.is_err() {
-            authority.cancel.cancel();
+        if let Err(Halt(reason)) = result {
+            signal_stop(&authority.stop_cause, &authority.cancel, reason);
             return;
         }
     }
@@ -1121,4 +1132,22 @@ async fn finish(
             execution_result(key, events)
         })
         .await
+}
+
+#[cfg(test)]
+#[test]
+fn monitor_preserves_first_failure_before_cancelling_workers() {
+    for reason in [
+        Reason::Stopped,
+        Reason::Deadline,
+        Halt::from(Refusal::ExecutionBusy).0,
+    ] {
+        let cause = std::sync::OnceLock::new();
+        let token = CancellationToken::new();
+        signal_stop(&cause, &token, reason);
+        assert!(token.is_cancelled());
+        signal_stop(&cause, &token, Reason::Stopped);
+        assert_eq!(cause.get(), Some(&reason));
+    }
+    assert_eq!(Halt::from(Refusal::ExecutionBusy).0, Reason::UnknownResult);
 }
