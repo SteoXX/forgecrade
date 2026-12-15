@@ -86,7 +86,7 @@ pub(super) struct Relay {
     pub(super) files: [crate::bridge::FileGrant; 2],
     claim: Claim,
     bridge: Arc<Mutex<CodexBridge>>,
-    lease: DispatchLease,
+    pub(super) lease: DispatchLease,
     verify: Arc<Verifier>,
 }
 

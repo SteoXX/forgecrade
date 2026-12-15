@@ -63,6 +63,23 @@ pub async fn relay_local(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn expiry_closes_idle_peer_without_forwarding() {
+        let (_client, incoming) = UnixStream::pair().unwrap();
+        let (peer, mut server) = UnixStream::pair().unwrap();
+        let lease = crate::DispatchLease::new(1, crate::types::now_ms().unwrap() + 100).unwrap();
+        let result = relay_local(
+            incoming,
+            EgressHost::ChatGpt,
+            peer,
+            lease,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(ProviderError::Expired)));
+        assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn relay_is_bound_to_one_local_peer_and_stops_on_revocation() {
         for target in [EgressHost::Auth, EgressHost::ChatGpt] {
             let (mut client, incoming) = UnixStream::pair().unwrap();

@@ -253,7 +253,72 @@ async fn frames(
     relay: Option<Relay>,
 ) -> Result<(), ProviderError> {
     let mut peer_in = child.stdin.take().ok_or(ProviderError::Transport)?;
-    let mut peer_out = BufReader::new(child.stdout.take().ok_or(ProviderError::Transport)?);
+    let mut peer_out = child.stdout.take().ok_or(ProviderError::Transport)?;
+    let Some(binding) = relay.as_ref() else {
+        return forward(input, output, first, relay, peer_in, peer_out).await;
+    };
+    // The pinned substitute is the only destination. Both ends are private
+    // socket pairs, with neither a network listener nor a hostname resolver.
+    let lease = binding.lease;
+    let (mut client, incoming) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
+    let (peer, server) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
+    let (mut request, mut response) = server.into_split();
+    let tunnel = crate::relay_local(
+        incoming,
+        crate::bridge::EgressHost::ChatGpt,
+        peer,
+        lease,
+        CancellationToken::new(),
+    );
+    let channel = async {
+        write(&mut client, b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n").await?;
+        let mut reply = [0; 39];
+        client
+            .read_exact(&mut reply)
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        if &reply != b"HTTP/1.1 200 Connection Established\r\n\r\n" {
+            return Err(ProviderError::Scope);
+        }
+        let (reader, writer) = client.into_split();
+        forward(input, output, first, relay, writer, reader).await
+    };
+    let to_child = async {
+        tokio::io::copy(&mut request, &mut peer_in)
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        peer_in
+            .shutdown()
+            .await
+            .map_err(|_| ProviderError::Transport)
+    };
+    let from_child = async {
+        tokio::io::copy(&mut peer_out, &mut response)
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        response
+            .shutdown()
+            .await
+            .map_err(|_| ProviderError::Transport)
+    };
+    // A half-close must drain the terminal response before the supervisor reaps.
+    let pipes = async { tokio::try_join!(to_child, from_child).map(|_| ()) };
+    tokio::select! {
+        result=channel=>result,
+        result=tunnel=>result,
+        result=pipes=>result,
+    }
+}
+
+async fn forward(
+    input: &mut (impl AsyncBufRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    first: Vec<u8>,
+    relay: Option<Relay>,
+    mut peer_in: impl AsyncWrite + Unpin,
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<(), ProviderError> {
+    let mut peer_out = BufReader::new(reader);
     send_request(&mut peer_in, first, &relay).await?;
     let output = tokio::sync::Mutex::new(output);
     let request = async {
