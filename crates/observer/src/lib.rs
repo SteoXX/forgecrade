@@ -132,9 +132,14 @@ pub async fn observe_worker_with_bundle(
     let Some(source) = binary.parent() else {
         return ObserverReport::paused(Reason::Unavailable);
     };
+    let path = binary.clone();
+    let canonical = tokio::select! {
+        ()=cancel.cancelled()=>return ObserverReport::paused(Reason::Timeout),
+        result=tokio::task::spawn_blocking(move|| path.canonicalize())=>result.ok().and_then(Result::ok),
+    };
     if binary.file_name() != Some(std::ffi::OsStr::new("t3"))
         || !binary.is_absolute()
-        || binary.canonicalize().as_ref().ok() != Some(binary)
+        || canonical.as_ref() != Some(binary)
     {
         return ObserverReport::paused(Reason::Unavailable);
     }

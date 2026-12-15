@@ -257,7 +257,11 @@ impl Client {
 
     /// Open native private storage without searching the user's project directories.
     pub async fn open() -> Result<Self, AppError> {
-        Self::open_at(forgecrade_platform::data_root().map_err(state_error)?).await
+        let root = tokio::task::spawn_blocking(forgecrade_platform::data_root)
+            .await
+            .map_err(|_| AppError::Storage)?
+            .map_err(state_error)?;
+        Self::open_at(root).await
     }
 
     /// Open one specific application root, also used for isolated end-to-end testing.
