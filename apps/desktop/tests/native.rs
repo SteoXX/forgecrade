@@ -1678,3 +1678,64 @@ fn pinned_minutes_roles_reopen_before_decision() -> TestResult<()> {
     desktop.stop()?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_invoice_atlas_activation_and_decision_focus() -> TestResult<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    for approve in [true, false] {
+        let arena = tempfile::tempdir()?;
+        let root = arena.path();
+        let display = IsolatedDisplay::start(root)?;
+        let state = root.join("data/forgecrade/state");
+        let client = runtime.block_on(Client::open_at(state.clone()))?;
+        let registered = runtime.block_on(client.task_register())?;
+        let TaskTransition::Registered { base_sha, .. } = registered.events[0].transition else {
+            return Err("registration".into());
+        };
+        runtime.block_on(client.task_start(base_sha))?;
+        drop(client);
+        let mut desktop = Desktop::launch(&display, root, Some("inbox"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 403, 34)?;
+        observed(&mut desktop, root, "row")?;
+        display.focus_and_key(window, "Return")?;
+        observed(&mut desktop, root, "atlas-title")?;
+        observed(&mut desktop, root, "atlas-ready")?;
+        display.focus_and_key(window, "Tab")?;
+        observed(&mut desktop, root, "atlas-next")?;
+        // WebKit can include the scrollable diff in addition to the two copy buttons.
+        for _ in 0..5 {
+            display.focus_and_key(window, "Tab")?;
+            std::thread::sleep(std::time::Duration::from_millis(220));
+            if root.join("atlas-approve").exists() {
+                break;
+            }
+        }
+        observed(&mut desktop, root, "atlas-approve")?;
+        if !approve {
+            display.focus_and_key(window, "Tab")?;
+            observed(&mut desktop, root, "atlas-reject")?;
+        }
+        display.focus_and_key(window, "Return")?;
+        let title = if approve {
+            "^Approva risultato$"
+        } else {
+            "^Rifiuta risultato$"
+        };
+        let modal = wait_for("Atlas decision", || {
+            display.visible_window(desktop.child.id(), title)
+        })?;
+        display.focus_and_key(modal, "alt+y")?;
+        observed(&mut desktop, root, "atlas-outcome")?;
+        desktop.stop()?;
+        let client = runtime.block_on(Client::open_at(state))?;
+        let task = runtime.block_on(client.task_snapshot())?;
+        assert_eq!(task.events.len(), 6);
+        assert!(matches!(
+            (approve, &task.events[5].transition),
+            (true, TaskTransition::Approved { .. }) | (false, TaskTransition::Rejected { .. })
+        ));
+    }
+    Ok(())
+}

@@ -133,7 +133,15 @@ setInterval(() => {
     }
     const atlas = button('Approva risultato')
     const refresh = document.querySelector('[aria-label="Rileggi task"]')
-    if (atlas && !atlas.disabled && !seen.has('review')) {
+    const atlasHeading=document.querySelector('[aria-label="Task Atlas"] h1')
+    if (atlasHeading && document.activeElement===atlasHeading) report('atlas-title')
+    if (seen.has('atlas-title') && atlas) report('atlas-ready')
+    if (seen.has('atlas-title') && refresh && document.activeElement===refresh) report('atlas-next')
+    if (seen.has('atlas-title') && atlas && document.activeElement===atlas) report('atlas-approve')
+    if (seen.has('atlas-title') && button('Rifiuta risultato')===document.activeElement) report('atlas-reject')
+    const outcome=contains('status','Risultato approvato') || contains('status','Risultato rifiutato')
+    if (outcome && document.activeElement===outcome) report('atlas-outcome')
+    if (!seen.has('row') && atlas && !atlas.disabled && !seen.has('review')) {
         atlas.focus()
         if (document.activeElement === atlas) report('review')
     }

@@ -675,6 +675,7 @@ fn Fixtures(
 ) -> Element {
     let mut current = use_signal(|| FixturePage::Invoice);
     let mut show_task = use_signal(|| false);
+    let mut focus_task = use_signal(|| false);
     let mut show_archive = use_signal(|| false);
     let mut show_pilot = use_signal(|| false);
     let mut show_minutes = use_signal(|| false);
@@ -712,13 +713,13 @@ fn Fixtures(
                 Icon { glyph: Glyph::Branch } "Pilot"
             }
         }
-        div { hidden: page != FixturePage::Invoice, invoice::Invoice { client, open_atlas: move |_| { show_task.set(true); current.set(FixturePage::Task); }, working: invoice_work, control_pending: invoice_control } }
+        div { hidden: page != FixturePage::Invoice, invoice::Invoice { client, open_atlas: move |_| { focus_task.set(true); show_task.set(true); current.set(FixturePage::Task); }, working: invoice_work, control_pending: invoice_control } }
         div { hidden: page != FixturePage::T3, t3::RuntimeCheck { client, working: t3_work } }
         if show_pilot() {
             div { hidden: page != FixturePage::Pilot, pilot::PilotFixture { activity: pilot_work } }
         }
         if show_task() {
-            div { hidden: page != FixturePage::Task, task::Task { client, working: task_work } }
+            div { hidden: page != FixturePage::Task, task::Task { client, working: task_work,focus_task } }
         }
         if show_archive() {
             div { hidden: page != FixturePage::Archive, archive::Archive { client } }

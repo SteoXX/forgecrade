@@ -19,7 +19,22 @@ enum Action {
 }
 
 #[component]
-pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Element {
+pub(crate) fn Task(
+    client: Signal<Option<Client>>,
+    working: Signal<bool>,
+    mut focus_task: Signal<bool>,
+) -> Element {
+    let mut heading = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    use_effect(move || {
+        if focus_task()
+            && let Some(title) = heading()
+        {
+            focus_task.set(false);
+            spawn(async move {
+                let _ = title.set_focus(true).await;
+            });
+        }
+    });
     let mut snapshot = use_signal(|| None::<TaskState>);
     let mut problem = use_signal(|| None::<String>);
     let mut gate_focus = use_signal(|| false);
@@ -98,7 +113,7 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
             div { class: "between",
                 div {
                     div { class: "eyebrow active", Icon { glyph: Glyph::File } "Atlas Toy · Fixture sintetica" }
-                    h1 { "Genera la prova di esecuzione" }
+                    h1 { tabindex:"-1",onmounted:move |event|heading.set(Some(event.data())), "Genera la prova di esecuzione" }
                 }
                 IconButton { glyph: Glyph::Refresh, label: "Rileggi task", disabled: busy, on_click: move |_| submit.call(Action::Read) }
             }
@@ -159,6 +174,9 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
                                     ShaLine { value: gate.base_sha.to_string(), label: "Revisione di base" }
                                     ShaLine { value: gate.diff_hash.clone(), label: "Impronta del diff" }
                                     pre { class: "diff evidence", "{diff}" }
+                                    if let Some(result @ (TaskTransition::Approved{..}|TaskTransition::Rejected{..})) = latest {
+                                        {crate::visual::gate_notice(gate_focus,label(result).0)}
+                                    }
                                     if exact && !unexpired {
                                         {crate::visual::gate_notice(gate_focus, "Approvazione scaduta")}
                                     }
@@ -169,11 +187,11 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
                                                 onfocusin: move |_| gate_focus.set(true),
                                                 onfocusout: move |_| gate_focus.set(false),
                                                 button {
-                                                    class: "btn accent", r#type: "button", disabled: busy,
+                                                    class: "btn accent", r#type: "button", aria_disabled: busy,
                                                     onclick: move |_| {
                                                         let gate = approve.clone();
                                                         async move {
-                                                            if confirm("Approva risultato", format!("Registrare nell'audit locale il diff {} sulla base {}?", gate.diff_hash, gate.base_sha)).await {
+                                                            if !*working.peek() && confirm("Approva risultato", format!("Registrare nell'audit locale il diff {} sulla base {}?", gate.diff_hash, gate.base_sha)).await {
                                                                 submit.call(Action::Decide(gate, FixtureChoice::Approve));
                                                             }
                                                         }
@@ -181,11 +199,11 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
                                                     "Approva risultato"
                                                 }
                                                 button {
-                                                    class: "btn outline", r#type: "button", disabled: busy,
+                                                    class: "btn outline", r#type: "button", aria_disabled: busy,
                                                     onclick: move |_| {
                                                         let gate = reject.clone();
                                                         async move {
-                                                            if confirm("Rifiuta risultato", format!("Rifiutare il diff {}?", gate.diff_hash)).await {
+                                                            if !*working.peek() && confirm("Rifiuta risultato", format!("Rifiutare il diff {}?", gate.diff_hash)).await {
                                                                 submit.call(Action::Decide(gate, FixtureChoice::Reject));
                                                             }
                                                         }
