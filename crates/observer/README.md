@@ -45,11 +45,25 @@ WAL parziale, l'identità di un vero worktree Git e la mancata
 conferma dopo aver alterato il checkout o rimosso la ricevuta.
 
 
-Per la prova con un peer T3 sintetico Rust, esegui
-`cargo test -p forgecrade-observer --locked -- --ignored` su Linux con
-overlay attivo. La prova verifica ricostruzione senza scritture,
-turno pendente, rifiuto di un socket nello stato e conflitto con una
-ricevuta. La compatibilità del binario esterno è stata controllata con
-`--version` nella sandbox. Nessun provider reale è stato avviato.
+Su Linux con Bubblewrap e supporto overlay, esegui la prova con il peer T3
+sintetico Rust. La prova verifica ricostruzione senza scritture, turno
+pendente, rifiuto di un socket nello stato e conflitto con una ricevuta.
+
+```sh
+cargo test --locked -p forgecrade-observer --test observed \
+  recovers_missing_receipt_through_native_read_only_overlay -- --ignored
+```
+
+Per verificare la ricostruzione con il binario T3 0.1.16, indica la directory
+canonizzata del bundle verificato. Il test prepara un journal sintetico con
+un peer Rust locale e verifica la lettura del journal con T3 in un overlay
+separato. Entrambe le fasi usano un namespace di rete isolato, senza
+credenziali o provider reali.
+
+```sh
+FORGECRADE_OBSERVER_TEST_T3_BUNDLE=/percorso/al/bundle/t3-0.1.16-linux-x64 \
+  cargo test --locked -p forgecrade-observer --test observed \
+  recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored
+```
 
 Il percorso esplicito del binario per l'osservazione è una scelta dell'operatore. Verificane prima la provenienza e l'impronta. L'observer controlla il percorso canonico, la versione dichiarata e le capacità della CLI. La diagnostica desktop applica separatamente il pin SHA-256 del proprio bundle.

@@ -37,16 +37,20 @@ Eseguile su un account di test con Git, Bubblewrap, namespace utente, `prlimit` 
 
 ```sh
 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -p forgecrade-git -p forgecrade-text -p forgecrade-coda --locked
-cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot -p forgecrade-observer --tests --locked -- --ignored
+cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --locked -- --ignored
+cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
 cargo test -p forgecrade-desktop --test native --locked -- --ignored
 ```
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
 
-Per i due confronti sotto, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Il primo confronto usa T3 confinato senza accesso esterno. Il secondo legge e scrive lo stesso formato con entrambe le versioni della preview su dati temporanei.
+Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Le prove T3 usano il runtime confinato senza accesso esterno. La prova Preview legge e scrive lo stesso formato con entrambe le versioni della CLI su dati temporanei.
 
 ```sh
+cargo build --locked -p forgecrade-t3 --bins
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact
+FORGECRADE_OBSERVER_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-observer --test observed recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored --exact
 target/release/forgecrade-t3-check --bundle "$T3_BUNDLE"
 FORGECRADE_LEGACY_CLI="$LEGACY_CLI" cargo test -p forgecrade-preview --locked --test preview compares_with_legacy_cli_in_both_directions -- --ignored --exact
 ```

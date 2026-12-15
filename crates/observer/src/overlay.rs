@@ -38,14 +38,47 @@ enum Entry {
     File(PathBuf, Stamp, bool),
 }
 
+#[derive(Clone, Copy)]
+enum CopyContents {
+    Archive,
+    Bundle,
+}
+
+impl CopyContents {
+    const fn max_bytes(self) -> u64 {
+        match self {
+            Self::Archive => MAX_DATA,
+            Self::Bundle => MAX_BUNDLE,
+        }
+    }
+
+    fn includes(self, relative: &Path) -> bool {
+        matches!(self, Self::Archive) || bundle_path(relative)
+    }
+}
+
+// Keep only the files needed by the server, as the T3 offline stage does.
+fn bundle_path(relative: &Path) -> bool {
+    [
+        "t3",
+        "lib/libatomic.so.1",
+        "client/index.html",
+        "resource-monitor/linux-x64/t3-resource-monitor",
+    ]
+    .iter()
+    .map(Path::new)
+    .any(|fixed| fixed.starts_with(relative))
+        || relative.starts_with("node_modules")
+}
+
 fn tree(
     root: &Path,
-    max_bytes: u64,
+    contents: CopyContents,
     until: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<Vec<Entry>> {
     fn walk(
-        root: &Path,
+        source: (&Path, CopyContents),
         relative: &Path,
         remaining: &mut u64,
         entries: &mut Vec<Entry>,
@@ -59,6 +92,7 @@ fn tree(
         {
             return Err(io::Error::other("observer input exceeds its limits"));
         }
+        let (root, contents) = source;
         let path = root.join(relative);
         let info = fs::symlink_metadata(&path)?;
         if info.is_dir() {
@@ -76,14 +110,11 @@ fn tree(
             }
             names.sort();
             for name in names {
-                walk(
-                    root,
-                    &relative.join(name),
-                    remaining,
-                    entries,
-                    until,
-                    cancel,
-                )?;
+                let child = relative.join(name);
+                if !contents.includes(&child) {
+                    continue;
+                }
+                walk(source, &child, remaining, entries, until, cancel)?;
             }
         } else if info.is_file() && info.nlink() == 1 {
             *remaining = remaining
@@ -102,9 +133,9 @@ fn tree(
         Ok(())
     }
     let mut entries = Vec::new();
-    let mut remaining = max_bytes;
+    let mut remaining = contents.max_bytes();
     walk(
-        root,
+        (root, contents),
         Path::new(""),
         &mut remaining,
         &mut entries,
@@ -118,20 +149,20 @@ struct CopyProof {
     source: PathBuf,
     copy: PathBuf,
     entries: Vec<Entry>,
-    limit: u64,
+    contents: CopyContents,
 }
 
 impl CopyProof {
     fn new(
         source: &Path,
         copy: PathBuf,
-        max_bytes: u64,
+        contents: CopyContents,
         until: Instant,
         cancel: &CancellationToken,
     ) -> Result<Self, Reason> {
         let copy_all = || -> io::Result<Self> {
             canonical(source)?;
-            let entries = tree(source, max_bytes, until, cancel)?;
+            let entries = tree(source, contents, until, cancel)?;
             for item in &entries {
                 if cancel.is_cancelled() || Instant::now() >= until {
                     return Err(io::Error::other("observation expired"));
@@ -157,7 +188,7 @@ impl CopyProof {
                 source: source.to_owned(),
                 copy,
                 entries,
-                limit: max_bytes,
+                contents,
             })
         };
         let proof = copy_all().map_err(|_| reason_now(until, cancel, Reason::TurnUnconfirmed))?;
@@ -166,7 +197,8 @@ impl CopyProof {
     }
 
     fn verify(&self, until: Instant, cancel: &CancellationToken) -> Result<(), Reason> {
-        if tree(&self.source, self.limit, until, cancel).is_ok_and(|after| after == self.entries) {
+        if tree(&self.source, self.contents, until, cancel).is_ok_and(|after| after == self.entries)
+        {
             Ok(())
         } else {
             Err(reason_now(until, cancel, Reason::TurnUnconfirmed))
@@ -281,11 +313,41 @@ pub(crate) fn recover(
         .map_err(|_| Reason::Unavailable)?;
     let dir = scratch.path();
     let proof = OverlayProof {
-        runtime: CopyProof::new(&runtime, dir.join("runtime"), MAX_DATA, until, cancel)?,
-        metadata: CopyProof::new(&metadata, dir.join("git"), MAX_DATA, until, cancel)?,
-        intervals: CopyProof::new(&intervals, dir.join("intervals"), MAX_DATA, until, cancel)?,
-        receipts: CopyProof::new(&receipts, dir.join("receipts"), MAX_DATA, until, cancel)?,
-        bundle: CopyProof::new(bundle, dir.join("bundle"), MAX_BUNDLE, until, cancel)?,
+        runtime: CopyProof::new(
+            &runtime,
+            dir.join("runtime"),
+            CopyContents::Archive,
+            until,
+            cancel,
+        )?,
+        metadata: CopyProof::new(
+            &metadata,
+            dir.join("git"),
+            CopyContents::Archive,
+            until,
+            cancel,
+        )?,
+        intervals: CopyProof::new(
+            &intervals,
+            dir.join("intervals"),
+            CopyContents::Archive,
+            until,
+            cancel,
+        )?,
+        receipts: CopyProof::new(
+            &receipts,
+            dir.join("receipts"),
+            CopyContents::Archive,
+            until,
+            cancel,
+        )?,
+        bundle: CopyProof::new(
+            bundle,
+            dir.join("bundle"),
+            CopyContents::Bundle,
+            until,
+            cancel,
+        )?,
         _scratch: scratch,
         _runtime_lock: runtime_lock,
     };
@@ -302,6 +364,9 @@ pub(crate) fn recover(
         "--setenv",
         "HOME",
         HOME,
+        "--setenv",
+        "NODE_OPTIONS",
+        "--max-old-space-size=384",
         "--setenv",
         "LANG",
         "C.UTF-8",
@@ -387,7 +452,8 @@ pub(crate) fn recover(
             "--",
             "/usr/bin/prlimit",
             "--cpu=25",
-            "--as=4294967296",
+            // T3 reserves separate V8 virtual address cages for worker isolates.
+            "--as=17179869184",
             "--nproc=512",
             "--",
             HELPER,

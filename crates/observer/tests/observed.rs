@@ -7,7 +7,7 @@ use forgecrade_persistence::Store;
 use serde_json::{Value, json};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn git(path: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
@@ -43,17 +43,32 @@ fn write_json(path: &Path, value: &Value) -> Result<(), Box<dyn std::error::Erro
 #[tokio::test]
 async fn verifies_legacy_author_commit_and_detects_worktree_and_receipt_drift()
 -> Result<(), Box<dyn std::error::Error>> {
-    verify(false).await
+    verify(false, None).await
 }
 
 #[tokio::test]
 #[ignore = "requires Linux Bubblewrap user namespaces and temporary overlay support"]
 async fn recovers_missing_receipt_through_native_read_only_overlay()
 -> Result<(), Box<dyn std::error::Error>> {
-    verify(true).await
+    verify(true, None).await
 }
 
-async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::test]
+#[ignore = "requires FORGECRADE_OBSERVER_TEST_T3_BUNDLE and Linux temporary overlay support"]
+async fn recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bundle = PathBuf::from(
+        std::env::var_os("FORGECRADE_OBSERVER_TEST_T3_BUNDLE")
+            .ok_or_else(|| io::Error::other("supply the qualified T3 0.1.16 directory"))?,
+    )
+    .canonicalize()?;
+    verify(false, Some(bundle)).await
+}
+
+async fn verify(
+    reconstruct: bool,
+    native: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
@@ -140,24 +155,37 @@ async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
     let area = workflow.join(attempt.as_str());
     let worktrees = area.join("t3-runtime/worktrees/repo");
     std::fs::create_dir_all(&worktrees)?;
-    let tree = worktrees.join("candidate");
     let branch = format!("factory/{attempt}/module");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-qb",
-            &branch,
-            tree.to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 fixture"))?,
-            &base,
-        ],
-    )?;
-    std::fs::write(
-        tree.join("index.mjs"),
-        b"export function format(value) { return value.trim() }\n",
-    )?;
+    let key = format!("{attempt}-module");
+    let tree = if let Some(bundle) = &native {
+        native_seed(
+            &root,
+            &workflow,
+            &area,
+            &repo,
+            bundle,
+            [&base, &branch, &format!("forgecrade {key} {base}")],
+        )?
+    } else {
+        let tree = worktrees.join("candidate");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                &branch,
+                tree.to_str()
+                    .ok_or_else(|| io::Error::other("non-UTF8 fixture"))?,
+                &base,
+            ],
+        )?;
+        std::fs::write(
+            tree.join("index.mjs"),
+            b"export function format(value) { return value.trim() }\n",
+        )?;
+        tree
+    };
     git(&tree, &["add", "--", "index.mjs"])?;
     let object_tree = git(&tree, &["write-tree"])?;
     let subject = format!("trim 1 {attempt}");
@@ -178,18 +206,19 @@ async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
     let receipts = workflow.join("t3-receipts");
     let intervals = area.join("intervals");
     std::fs::create_dir(&receipts)?;
-    std::fs::create_dir(&intervals)?;
-    let key = format!("{attempt}-module");
+    std::fs::create_dir_all(&intervals)?;
     let intent = json!({"version":1,"key":key,"sha":base,"model":"gpt-6-luna","dispatchVersion":2});
     let mut preflight = intent.clone();
     preflight["branch"] = json!(branch);
     write_json(&receipts.join(format!("{key}.intent")), &intent)?;
     write_json(&receipts.join(format!("{key}.preflight")), &preflight)?;
-    write_json(
-        &intervals.join("candidate.json"),
-        &json!({"startedAt":200,"completedAt":201}),
-    )?;
-    std::fs::write(intervals.join("candidate.started"), "200")?;
+    if native.is_none() {
+        write_json(
+            &intervals.join("candidate.json"),
+            &json!({"startedAt":200,"completedAt":201}),
+        )?;
+        std::fs::write(intervals.join("candidate.started"), "200")?;
+    }
     let receipt_path = receipts.join(format!("{key}.receipt"));
     let receipt = json!({
         "output":"DONE","turn":{"projectId":"project","threadId":"thread","runId":"turn",
@@ -207,6 +236,27 @@ async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
         observe_worker(&request, Default::default()).await.reason,
         Reason::TurnUnconfirmed
     );
+    if let Some(bundle) = native {
+        use forgecrade_observer::{OverlayRuntime, observe_worker_with_overlay};
+        let config = OverlayRuntime {
+            t3_binary: bundle.join("t3"),
+            helper: Path::new(env!("CARGO_BIN_EXE_forgecrade-observer")).canonicalize()?,
+        };
+        let report = observe_worker_with_overlay(&request, &config, Default::default()).await;
+        assert_eq!(report.reason, Reason::EvidenceVerified, "{report:?}");
+        assert_eq!(
+            report.commit.map(|sha| sha.to_string()).as_deref(),
+            Some(candidate.as_str())
+        );
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"])?, base);
+        assert_eq!(
+            std::fs::read(tree.join("index.mjs"))?,
+            b"export function format(value) { return value.trim() }\n"
+        );
+        assert!(!receipt_path.exists());
+        assert_eq!(std::fs::read(state.join("state.sqlite"))?, before);
+        return Ok(());
+    }
     if reconstruct {
         use forgecrade_observer::{OverlayRuntime, observe_worker_with_overlay};
 
@@ -319,4 +369,115 @@ async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(std::fs::read(state.join("state.sqlite"))?, before);
     assert_eq!(std::fs::read(receipt_path)?, serde_json::to_vec(&receipt)?);
     Ok(())
+}
+
+fn native_seed(
+    root: &Path,
+    workflow: &Path,
+    area: &Path,
+    repo: &Path,
+    bundle: &Path,
+    turn: [&str; 3],
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let helper = root.join("native-seed");
+    let compiled = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&helper)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/native_seed.rs"))
+        .status()?;
+    assert!(compiled.success());
+    std::fs::create_dir_all(area.join("intervals"))?;
+    let status = Command::new("/usr/bin/timeout")
+        .env_clear()
+        .args([
+            "45",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--assert-userns-disabled",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "PATH",
+            "/fixture-tools:/usr/bin",
+            "--setenv",
+            "FORGE_TEST_AREA",
+        ])
+        .arg(area)
+        .args([
+            "--setenv",
+            "GIT_CONFIG_NOSYSTEM",
+            "1",
+            "--setenv",
+            "GIT_CONFIG_GLOBAL",
+            "/dev/null",
+            "--setenv",
+            "GIT_TERMINAL_PROMPT",
+            "0",
+            "--ro-bind",
+            "/usr/bin/bash",
+            "/usr/bin/bash",
+            "--ro-bind",
+            "/usr/bin/sh",
+            "/usr/bin/sh",
+            "--ro-bind",
+            "/usr/bin/git",
+            "/usr/bin/git",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+        ])
+        .arg(bundle)
+        .arg("/opt/t3")
+        .arg("--ro-bind")
+        .arg(&helper)
+        .arg("/fixture-tools/codex")
+        .arg("--ro-bind")
+        .arg(&helper)
+        .arg("/fixture-tools/seed")
+        .arg("--bind")
+        .arg(workflow)
+        .arg(workflow)
+        .args(["--remount-ro", "/", "--chdir"])
+        .arg(repo)
+        .args(["--", "/fixture-tools/seed"])
+        .args(turn)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "isolated T3 synthetic bootstrap failed with {status}"
+        ))
+        .into());
+    }
+    let tree = PathBuf::from(std::fs::read_to_string(area.join("worktree-path"))?);
+    if tree.parent() != Some(&area.join("t3-runtime/worktrees/repo"))
+        || tree.canonicalize()? != tree
+    {
+        return Err(io::Error::other("synthetic worktree scope changed").into());
+    }
+    Ok(tree)
 }
