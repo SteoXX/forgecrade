@@ -313,7 +313,11 @@ impl Client {
                 let supported = invoice::Invoice::execution_supported();
                 let resume = supported
                     && invoice::Invoice::open(&invoice, &root.join("invoice"))
-                        .and_then(|engine| engine.pending_resume())
+                        .and_then(|engine| {
+                            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                            engine.recover_authorization()?;
+                            engine.pending_resume()
+                        })
                         .map_err(|_| AppError::Uncertain)?;
                 let text = TextWorkflow::new(database.clone(), root);
                 Ok::<_, AppError>((

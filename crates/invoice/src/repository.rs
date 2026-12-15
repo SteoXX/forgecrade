@@ -491,7 +491,7 @@ impl Repository {
         Ok(())
     }
 
-    fn base(&self) -> Result<Oid> {
+    pub(crate) fn base(&self) -> Result<Oid> {
         self.validate_metadata()?;
         let head = oid(&read(&self.path, &["rev-parse", "--verify", "HEAD"])?)?;
         verified(

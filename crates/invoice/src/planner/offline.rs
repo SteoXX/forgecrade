@@ -31,6 +31,37 @@ struct Binding {
     workspace: PathBuf,
     bundle: PathBuf,
     seed: Seed,
+    #[serde(default)]
+    identity: Option<Identity>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    database: (u64, u64),
+    workspace: (u64, u64),
+    git: (u64, u64),
+    namespace: (u64, u64),
+}
+
+impl Identity {
+    fn read(invoice: &Invoice) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| -> Result<_> {
+            if path.canonicalize()? != path {
+                return Err(InvoiceError::Conflict);
+            }
+            let meta = path.metadata()?;
+            Ok((meta.dev(), meta.ino()))
+        };
+        let namespace = std::fs::metadata("/proc/self/ns/pid")?;
+        Ok(Self {
+            database: inode(&invoice.database)?,
+            workspace: inode(&invoice.workspace)?,
+            git: inode(&invoice.workspace.join("repo/.git"))?,
+            namespace: (namespace.dev(), namespace.ino()),
+        })
+    }
 }
 
 /// A synced per-role fence precedes the provider claim. Once present the
@@ -64,7 +95,101 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 impl Invoice {
+    fn prepare_seed(&self, limits: Limits) -> Result<Seed> {
+        limits.validate()?;
+        if self.snapshot()?.is_some()
+            || self
+                .workspace
+                .join("offline-invoice-v1.json")
+                .try_exists()?
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        let base_sha = self.repo()?.seed(&|| self.authority())?;
+        let run = Uuid::new_v4();
+        Ok(Seed {
+            at: self.now()?,
+            run,
+            base_sha,
+            graph: Graph::invoice(Some(Runtime::T3)),
+            scenario: Scenario::Standard,
+            limits: Some(limits),
+            runtime: Some(Runtime::T3),
+            dispatch_version: Some(2),
+            reviewer_lease: Some(true),
+        })
+    }
+
+    fn bind_initial(&self, seed: &Seed, bundle: PathBuf) -> Result<()> {
+        self.authority()?;
+        publish(
+            &self.workspace.join("offline-invoice-v1.json"),
+            &Binding {
+                version: 2,
+                release: "0.1.16".into(),
+                database: self.database.clone(),
+                workspace: self.workspace.clone(),
+                bundle,
+                seed: seed.clone(),
+                identity: Some(Identity::read(self)?),
+            },
+        )
+    }
+
+    fn install_seed(&self, seed: &Seed, recovery: bool) -> Result<()> {
+        if self.repo()?.base()? != seed.base_sha {
+            return Err(InvoiceError::Conflict);
+        }
+        self.update(|current, events| {
+            self.authority()?;
+            let mut append = Vec::new();
+            if current.is_none() {
+                append.push(PlanEvent::Planned(seed.clone()));
+            } else if !recovery || !matches!(events,[PlanEvent::Planned(prior)] if prior == seed) {
+                return Err(InvoiceError::Conflict);
+            }
+            if recovery {
+                append.push(PlanEvent::Controlled {
+                    at: self.now()?,
+                    command: Control::new(seed.run, crate::ControlAction::Pause),
+                });
+            }
+            Ok(append)
+        })?;
+        Ok(())
+    }
+
+    /// Complete a previously synced consent without starting any provider.
+    ///
+    /// # Errors
+    /// Returns an error if the original authorized seed cannot be restored.
+    pub fn recover_authorization(&self) -> Result<()> {
+        let events = journal::load(&self.database)?;
+        if !matches!(events.as_slice(), [] | [PlanEvent::Planned(_)]) {
+            return Ok(());
+        }
+        let Ok(binding) = self.consent() else {
+            return Ok(());
+        };
+        if binding.version == 2
+            && events
+                .first()
+                .is_none_or(|e| matches!(e,PlanEvent::Planned(s) if *s==binding.seed))
+        {
+            self.install_seed(&binding.seed, true)?;
+        }
+        Ok(())
+    }
+
     fn binding(&self) -> Result<Binding> {
+        let binding = self.consent()?;
+        if self.snapshot()?.as_ref().map(|plan| &plan.seed) != Some(&binding.seed) {
+            return Err(InvoiceError::Conflict);
+        }
+        Ok(binding)
+    }
+
+    fn consent(&self) -> Result<Binding> {
         let file = self.workspace.join("offline-invoice-v1.json");
         let meta = std::fs::symlink_metadata(&file)?;
         if !meta.is_file() || meta.len() > 32768 || self.workspace.canonicalize()? != self.workspace
@@ -73,12 +198,14 @@ impl Invoice {
         }
         let binding: Binding =
             serde_json::from_slice(&std::fs::read(file)?).map_err(|_| InvoiceError::Conflict)?;
-        if binding.version != 1
+        if !matches!(
+            (binding.version, &binding.identity),
+            (1, None) | (2, Some(_))
+        ) || (binding.version == 2 && binding.identity != Some(Identity::read(self)?))
             || binding.release != "0.1.16"
             || binding.database != self.database
             || binding.workspace != self.workspace
             || binding.seed.runtime != Some(Runtime::T3)
-            || self.snapshot()?.as_ref().map(|plan| &plan.seed) != Some(&binding.seed)
         {
             return Err(InvoiceError::Conflict);
         }
@@ -127,19 +254,7 @@ impl OfflineInvoice {
         let check = rt
             .block_on(OfflineCheck::prepare(bundle.clone(), &invoice.cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
-        let profile = Self::initialize(invoice, check, limits, None)?;
-        let invoice = &profile.invoice;
-        let binding = Binding {
-            version: 1,
-            release: "0.1.16".into(),
-            database: invoice.database.clone(),
-            workspace: invoice.workspace.clone(),
-            bundle,
-            seed: profile.snapshot()?.seed,
-        };
-        publish(&invoice.workspace.join("offline-invoice-v1.json"), &binding)?;
-        invoice.binding()?;
-        Ok(profile)
+        Self::initialize(invoice, check, limits, None, Some(bundle))
     }
 
     /// Revalidate the original consent and bundle without issuing a new turn.
@@ -175,7 +290,7 @@ impl OfflineInvoice {
             .tempdir_in("/tmp")?;
         let invoice = Invoice::open(&state.path().join("plan.sqlite"), state.path())?
             .with_cancellation(cancel);
-        Self::initialize(invoice, check, limits, Some(state))
+        Self::initialize(invoice, check, limits, Some(state), None)
     }
 
     fn initialize(
@@ -183,30 +298,14 @@ impl OfflineInvoice {
         check: OfflineCheck,
         limits: Limits,
         temporary: Option<tempfile::TempDir>,
+        bundle: Option<PathBuf>,
     ) -> Result<Self> {
-        limits.validate()?;
-        if invoice.snapshot()?.is_some() {
-            return Err(InvoiceError::Conflict);
+        let seed = invoice.prepare_seed(limits)?;
+        let run = seed.run;
+        if let Some(bundle) = bundle {
+            invoice.bind_initial(&seed, bundle)?;
         }
-        let base_sha = invoice.repo()?.seed(&|| invoice.authority())?;
-        let run = Uuid::new_v4();
-        invoice.update(|current, _| {
-            if current.is_some() {
-                return Err(InvoiceError::Conflict);
-            }
-            invoice.authority()?;
-            Ok(vec![PlanEvent::Planned(Seed {
-                at: invoice.now()?,
-                run,
-                base_sha,
-                graph: Graph::invoice(Some(Runtime::T3)),
-                scenario: Scenario::Standard,
-                limits: Some(limits),
-                runtime: Some(Runtime::T3),
-                dispatch_version: Some(2),
-                reviewer_lease: Some(true),
-            })])
-        })?;
+        invoice.install_seed(&seed, false)?;
         Ok(Self {
             #[cfg(test)]
             after_job: None,
@@ -755,6 +854,31 @@ impl OfflineInvoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synced_consent_recovers_only_its_original_seed_without_dispatch() {
+        for planned in [false, true] {
+            let state = tempfile::tempdir().unwrap();
+            let open = || Invoice::open(&state.path().join("plan.sqlite"), state.path()).unwrap();
+            let invoice = open();
+            let seed = invoice.prepare_seed(Limits::default()).unwrap();
+            invoice
+                .bind_initial(&seed, state.path().join("absent"))
+                .unwrap();
+            if planned {
+                invoice.install_seed(&seed, false).unwrap();
+            }
+            let reopened = open();
+            reopened.recover_authorization().unwrap();
+            let plan = reopened.snapshot().unwrap().unwrap();
+            assert!(plan.paused && reopened.authorized_offline());
+            assert_eq!(plan.seed, seed);
+            assert_eq!(plan.turns, 0);
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), Some(plan));
+            assert!(!open().pending_resume().unwrap());
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
