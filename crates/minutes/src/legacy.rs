@@ -240,6 +240,12 @@ pub(crate) fn view(root: &Path) -> Result<MinutesView, MinutesError> {
         return Ok(view);
     };
     if exit != 0
+        || !implementation.valid()
+        || !review.turn.valid()
+        || implementation.started_at > implementation.completed_at
+        || implementation.completed_at > review.turn.started_at
+        || review.turn.started_at > review.turn.completed_at
+        || review.turn.completed_at > crate::service::now()?
         || implementation.input_sha != registry.base
         || candidate == registry.base
         || review.turn.input_sha != candidate
@@ -357,7 +363,9 @@ mod tests {
             &format!("t3-receipts/{key}.intent"),
             json!({"version":1,"dispatchVersion":2,"key":key,"sha":candidate,"model":"gpt-6-luna"}),
         );
-        let reviewer = turn("reviewer", &candidate);
+        let mut reviewer = turn("reviewer", &candidate);
+        reviewer["startedAt"] = json!(105);
+        reviewer["completedAt"] = json!(110);
         for reason in [Some(Reason::Tests), None] {
             write(
                 "review.json",
@@ -372,6 +380,25 @@ mod tests {
             let veto = view(&root).unwrap().veto.unwrap();
             assert_eq!(veto.sha.as_str(), candidate);
             assert_eq!(veto.reason, reason);
+            for (field, invalid) in [
+                ("threadId", json!("")),
+                ("runId", json!("bad id")),
+                ("worktree", json!("bad dir")),
+                ("completedAt", json!(104)),
+                ("startedAt", json!(99)),
+            ] {
+                let mut invalid_turn = reviewer.clone();
+                invalid_turn[field] = invalid;
+                write(
+                    "review.json",
+                    json!({"turn":invalid_turn,"pass":false,"reason":reason}),
+                );
+                write(
+                    &format!("t3-receipts/{key}.receipt"),
+                    json!({"turn":invalid_turn,"output":format!("REJECT {candidate}{suffix}")}),
+                );
+                assert!(view(&root).unwrap().veto.is_none(), "{field}");
+            }
         }
         assert_eq!(
             Reason::Tests.description(),
