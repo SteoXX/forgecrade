@@ -15,7 +15,7 @@ cargo run --release --locked -p forgecrade-desktop
 
 Per eseguire le prove dei profili che usano JavaScript nel repository sintetico servono anche `bubblewrap`, `util-linux` per `prlimit` e un `/usr/bin/node` che supporti i controlli previsti. Installa `nodejs` per tali prove. Node serve come esecutore opzionale del progetto analizzato. Il binario ForgeCrade e la sua interfaccia funzionano con lo stack Rust e WebKitGTK.
 
-Per costruire il pacchetto installa anche `dpkg-dev` e `desktop-file-utils`. Passa la versione dichiarata dal workspace. Lo script include `forgecrade`, `forgecrade-preview`, `forgecrade-maintenance`, `forgecrade-t3-sidecar`, `forgecrade-coda`, `forgecrade-pilot` e `forgecrade-observer` dalla stessa directory di build. Il build dell'intero workspace produce tutti gli eseguibili richiesti.
+Per costruire il pacchetto installa anche `dpkg-dev` e `desktop-file-utils`. Passa la versione dichiarata dal workspace. Lo script include `forgecrade`, `forgecrade-preview`, `forgecrade-maintenance`, `forgecrade-t3-sidecar`, `forgecrade-t3-check`, `forgecrade-coda`, `forgecrade-pilot` e `forgecrade-observer` dalla stessa directory di build. Il build dell'intero workspace produce tutti gli eseguibili richiesti.
 
 ```sh
 bash packaging/linux/package.sh target/release/forgecrade 1.0.0-rc.1 target/packages

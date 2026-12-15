@@ -27,3 +27,15 @@ FORGECRADE_TEST_T3_BUNDLE=/absolute/path/to/verified/t3-bundle \
 ```
 
 The optional integrations covered native T3 process startup, public CLI discovery, Invoice dispatch and recovery after receipt loss, terminal cancellation, one owner through concurrent startup and runtime reaping, and M2 artifact recovery after restart. The default suite also covers lease loss, duplicate run ownership, scope mismatch, partially written receipts, read-only snapshot inspection and Labs checkpoint consistency. The shared [scope corpus](tests/data/bridge-scope.json) compared 12 synthetic requests with the legacy `request_scope` contract. Both implementations accepted 2 and refused 10. Separate Rust tests cover stronger refusal rules, including lease expiry and attempts to send a second turn. No provider credentials or real inference were used.
+
+## Operator smoke test
+
+Run this command on Linux x86-64 with Git, Bubblewrap and the official T3 Code 0.1.16 Linux x64 bundle extracted into a directory. The command checks the pinned executable digest and locates `forgecrade-t3-sidecar` alongside itself. The application does not supply or download T3. For an unpackaged build, use `cargo build --locked -p forgecrade-t3 --bins` and invoke the binary from Cargo's output directory.
+
+```sh
+forgecrade-t3-check --bundle /absolute/path/to/verified/t3-bundle
+```
+
+Add `--profile m2` or `--profile invoice` to select one fixture. The command builds separate repositories and state directories under system temporary storage. The M2 path verifies one exact synthetic artifact and reattaches to the same turn after restart. The Invoice path verifies four correlated turns, binds its review to the candidate commit and reconstructs the original review after removing its app-side receipt and restarting T3. All writes remain in the temporary fixtures. This smoke command attests the offline T3 adapter and peer for these profiles. It does not publish refs or exercise the production approval delivery path.
+
+The JSON report includes schema version, aggregate status, test mode, target bundle release and profile results. Failures contain a stable stage and reason. Reports omit paths, identifiers, prompts and runtime diagnostics. Exit code 0 means every requested profile passed, 1 means a prerequisite or smoke check failed and 2 means invalid arguments. Normal termination removes the temporary fixtures.

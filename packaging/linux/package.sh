@@ -10,7 +10,7 @@ fi
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 binary=$(realpath -- "$1")
 binary_directory=$(dirname -- "$binary")
-tool_names=(forgecrade-preview forgecrade-maintenance forgecrade-t3-sidecar forgecrade-coda forgecrade-pilot forgecrade-observer)
+tool_names=(forgecrade-preview forgecrade-maintenance forgecrade-t3-sidecar forgecrade-t3-check forgecrade-coda forgecrade-pilot forgecrade-observer)
 version=$2
 output=$(realpath -m -- "$3")
 # Debian sorts a tilde before the corresponding final release.
