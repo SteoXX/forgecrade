@@ -10,8 +10,8 @@ mod cases {
     };
 
     use forgecrade_t3::{
-        DispatchLease, DispatchVersion, Observation, OfflineT3Session, ProviderAdapter,
-        ProviderError, T3Adapter, TurnIntent, WorktreeProof,
+        DispatchLease, DispatchVersion, M2Adapter, M2Input, M2Snapshot, Observation,
+        OfflineT3Session, ProviderAdapter, ProviderError, T3Adapter, TurnIntent, WorktreeProof,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -212,6 +212,174 @@ mod cases {
         assert_eq!(
             git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
             "main"
+        );
+        adapter.into_transport().shutdown().await.unwrap();
+    }
+
+    struct SessionFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        bundle: PathBuf,
+        sidecar: PathBuf,
+        repo: PathBuf,
+        sha: String,
+        cancel: CancellationToken,
+    }
+
+    impl SessionFixture {
+        fn boot() -> Self {
+            let bundle = PathBuf::from(
+                std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("path to verified T3 bundle"),
+            )
+            .canonicalize()
+            .unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let repo = root.join("repo");
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "--template=", "-q", "-b", "main"]).unwrap();
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "seed",
+                    "--allow-empty",
+                ],
+            )
+            .unwrap();
+            let sha = git(&repo, &["rev-parse", "--verify", "HEAD"]).unwrap();
+            let sidecar = Path::new(env!("CARGO_BIN_EXE_forgecrade-t3-sidecar"))
+                .canonicalize()
+                .unwrap();
+            Self {
+                _temp: temp,
+                root,
+                bundle,
+                sidecar,
+                repo,
+                sha,
+                cancel: CancellationToken::new(),
+            }
+        }
+
+        async fn session(&self) -> Result<OfflineT3Session, ProviderError> {
+            OfflineT3Session::launch(&self.root, &self.bundle, &self.sidecar, &self.cancel).await
+        }
+
+        async fn m2(&self) -> M2Adapter<OfflineT3Session> {
+            let session =
+                OfflineT3Session::launch_m2(&self.root, &self.bundle, &self.sidecar, &self.cancel)
+                    .await
+                    .unwrap();
+            let worktrees = session.worktrees().to_owned();
+            M2Adapter::new(session, &self.root, worktrees, verify).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an externally supplied, verified Linux T3 0.1.16 bundle and Bubblewrap namespaces"]
+    async fn concurrent_launch_has_one_owner_through_reap() {
+        let fixture = SessionFixture::boot();
+        let (left, right) = tokio::join!(fixture.session(), fixture.session());
+        let session = match (left, right) {
+            (Ok(owner), Err(ProviderError::Conflict))
+            | (Err(ProviderError::Conflict), Ok(owner)) => owner,
+            _ => panic!("a second server acquired the same state"),
+        };
+        assert!(matches!(
+            fixture.session().await,
+            Err(ProviderError::Conflict)
+        ));
+        forgecrade_t3::labs::discover(&session, &fixture.cancel)
+            .await
+            .unwrap();
+        session.shutdown().await.unwrap();
+        let reopened = fixture.session().await.unwrap();
+        drop(reopened);
+        let mut reattached = None;
+        for _ in 0..50 {
+            match fixture.session().await {
+                Err(ProviderError::Conflict) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Ok(session) => {
+                    reattached = Some(session);
+                    break;
+                }
+                Err(error) => panic!("unexpected launch failure: {error}"),
+            }
+        }
+        reattached
+            .expect("dropped session eventually reaped")
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an externally supplied, verified Linux T3 0.1.16 bundle and Bubblewrap namespaces"]
+    async fn m2_uses_the_same_thread_and_artifact_after_restart() {
+        let fixture = SessionFixture::boot();
+        let input = M2Input::new(&fixture.sha).unwrap();
+        let mut lease = || DispatchLease::new(1, expires_at());
+        let adapter = fixture.m2().await;
+        assert_eq!(
+            adapter.inspect(&input, &fixture.cancel).await.unwrap(),
+            M2Snapshot::Unknown
+        );
+        let mut state = adapter
+            .submit(&input, &mut lease, &fixture.cancel)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if matches!(state, M2Snapshot::Completed(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            state = adapter.inspect(&input, &fixture.cancel).await.unwrap();
+        }
+        let M2Snapshot::Completed(original) = state else {
+            panic!("no verified task: {state:?}");
+        };
+        let worktree = fixture
+            .root
+            .join("t3-runtime/worktrees/repo")
+            .join(original.worktree());
+        assert_eq!(
+            fs::read_to_string(worktree.join("evidence.txt")).unwrap(),
+            "forgecrade · synthetic M2 fixture\n"
+        );
+        assert_eq!(git(&fixture.repo, &["status", "--porcelain"]).unwrap(), "");
+        adapter.into_transport().shutdown().await.unwrap();
+        assert!(matches!(
+            fixture.session().await,
+            Err(ProviderError::Conflict)
+        ));
+        let adapter = fixture.m2().await;
+        let mut no_dispatch = || panic!("existing intent must never request a new lease");
+        assert_eq!(
+            adapter
+                .submit(&input, &mut no_dispatch, &fixture.cancel)
+                .await
+                .unwrap(),
+            M2Snapshot::Completed(original),
+        );
+        let other = M2Input::new(&"a".repeat(40)).unwrap();
+        assert!(matches!(
+            adapter
+                .submit(&other, &mut no_dispatch, &fixture.cancel)
+                .await,
+            Err(ProviderError::Conflict)
+        ));
+        fs::write(worktree.join("evidence.txt"), "changed").unwrap();
+        assert_eq!(
+            adapter.inspect(&input, &fixture.cancel).await.unwrap(),
+            M2Snapshot::Unknown
         );
         adapter.into_transport().shutdown().await.unwrap();
     }

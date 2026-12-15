@@ -3,6 +3,9 @@
 
 pub mod bridge;
 mod journal;
+pub mod labs;
+mod m2;
+pub use m2::{M2Adapter, M2Binding, M2Input, M2Snapshot};
 mod types;
 mod wire;
 
@@ -62,6 +65,12 @@ pub trait T3Transport: Send + Sync {
         command: ProviderCommand<'a>,
         cancel: &'a CancellationToken,
     ) -> impl Future<Output = Result<Vec<u8>, ProviderError>> + Send + 'a;
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptPolicy {
+    Record,
+    ReadOnly,
 }
 
 type Verifier = dyn Fn(&WorktreeProof<'_>) -> Result<(), ProviderError> + Send + Sync;
@@ -229,10 +238,38 @@ impl<T: T3Transport> T3Adapter<T> {
         Ok(detail)
     }
 
+    /// Revalidates the original preflight and intent around one public
+    /// list/show snapshot. A matching existing receipt is checked but does
+    /// not replace the live observation. This path does not mutate the journal.
+    ///
+    /// Callers observing archived T3 state must also supply a read-only
+    /// transport. The offline fixture launcher owns and may update its runtime.
+    ///
+    /// # Errors
+    ///
+    /// Conflicting intent, snapshot, Git evidence or existing receipts fail closed.
+    pub async fn inspect_snapshot(
+        &self,
+        intent: &TurnIntent,
+        cancel: &CancellationToken,
+    ) -> Result<Observation, ProviderError> {
+        let expected = intent.clone();
+        self.disk(move |journal| journal.verify_preflight(&expected))
+            .await?;
+        let observed = self
+            .observed(intent, cancel, ReceiptPolicy::ReadOnly)
+            .await?;
+        let expected = intent.clone();
+        self.disk(move |journal| journal.verify_preflight(&expected))
+            .await?;
+        Ok(observed)
+    }
+
     async fn observed(
         &self,
         intent: &TurnIntent,
         cancel: &CancellationToken,
+        receipts: ReceiptPolicy,
     ) -> Result<Observation, ProviderError> {
         self.check_capabilities(cancel).await?;
         let listing = self.list(cancel).await?;
@@ -269,8 +306,11 @@ impl<T: T3Transport> T3Adapter<T> {
                 let receipt = TurnReceipt::new(output, turn, intent)?;
                 let expected = intent.clone();
                 let recorded = receipt.clone();
-                self.disk(move |journal| journal.record_receipt(&expected, &recorded))
-                    .await?;
+                self.disk(move |journal| match receipts {
+                    ReceiptPolicy::Record => journal.record_receipt(&expected, &recorded),
+                    ReceiptPolicy::ReadOnly => journal.compare_receipt(&expected, &recorded),
+                })
+                .await?;
                 Ok(Observation::Completed(receipt))
             }
             Status::Queued | Status::Starting | Status::Idle | Status::Running => {
@@ -386,7 +426,7 @@ impl<T: T3Transport> ProviderAdapter for T3Adapter<T> {
         if !self.disk(move |journal| journal.intent(&expected)).await? {
             return Ok(Observation::Uncertain);
         }
-        self.observed(intent, cancel).await
+        self.observed(intent, cancel, ReceiptPolicy::Record).await
     }
 
     async fn interrupt(

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{ProviderError, TurnIntent, TurnReceipt, types::TurnInterval};
+use crate::{M2Input, ProviderError, TurnIntent, TurnReceipt, types::TurnInterval};
 
 const FILE_LIMIT: usize = 4096;
 
@@ -52,6 +52,43 @@ impl Journal {
 
     fn path(&self, intent: &TurnIntent, suffix: &str) -> PathBuf {
         self.directory.join(format!("{}.{suffix}", intent.key()))
+    }
+
+    pub(crate) fn m2_intent(&self, input: &M2Input) -> Result<bool, ProviderError> {
+        check_directory(&self.directory)?;
+        self.equal_file(&self.directory.join("m2.intent"), input)
+    }
+
+    pub(crate) fn claim_m2(&self, input: &M2Input) -> Result<bool, ProviderError> {
+        let _lock = self.lock()?;
+        if self.m2_intent(input)? {
+            return Ok(false);
+        }
+        publish(&self.directory.join("m2.intent"), input, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_m2_project(&self) -> Result<bool, ProviderError> {
+        check_directory(&self.intervals)?;
+        publish(&self.intervals.join("m2.project"), &1u8, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_m2(&self, input: &M2Input) -> Result<(), ProviderError> {
+        check_directory(&self.intervals)?;
+        if !self.m2_intent(input)? || !publish(&self.intervals.join("m2.sent"), input, false)? {
+            return Err(ProviderError::Conflict);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_m2(&self, input: &M2Input) -> Result<(), ProviderError> {
+        check_directory(&self.intervals)?;
+        if !self.m2_intent(input)? || !self.equal_file(&self.intervals.join("m2.sent"), input)? {
+            return Err(ProviderError::Conflict);
+        }
+        Ok(())
     }
 
     pub(crate) fn intent(&self, expected: &TurnIntent) -> Result<bool, ProviderError> {
@@ -198,7 +235,7 @@ impl Journal {
         serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)
     }
 
-    pub(crate) fn verify_dispatch(&self, intent: &TurnIntent) -> Result<(), ProviderError> {
+    pub(crate) fn verify_preflight(&self, intent: &TurnIntent) -> Result<(), ProviderError> {
         check_directory(&self.directory)?;
         let expected = Preflight {
             intent: intent.clone(),
@@ -207,6 +244,20 @@ impl Journal {
         if !self.intent(intent)? || !self.equal_file(&self.path(intent, "preflight"), &expected)? {
             return Err(ProviderError::Conflict);
         }
+        Ok(())
+    }
+
+    pub(crate) fn compare_receipt(
+        &self,
+        intent: &TurnIntent,
+        receipt: &TurnReceipt,
+    ) -> Result<(), ProviderError> {
+        self.equal_file(&self.path(intent, "receipt"), receipt)?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_dispatch(&self, intent: &TurnIntent) -> Result<(), ProviderError> {
+        self.verify_preflight(intent)?;
         if self.cancelled(intent)? {
             return Err(ProviderError::Cancelled);
         }

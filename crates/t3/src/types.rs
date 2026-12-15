@@ -417,6 +417,8 @@ pub enum ProviderCommand<'a> {
     Version,
     /// Probe a documented command's declared flags.
     Help(ThreadCommand),
+    /// Help is the only supported Labs invocation.
+    LabsHelp(crate::labs::LabsCli),
     /// Observe the runtime's project-scoped thread listing.
     List,
     /// Read one thread already found in the listing.
@@ -428,6 +430,13 @@ pub enum ProviderCommand<'a> {
         /// Authorized task message.
         message: &'a str,
         /// Fence checked immediately before the transport sends the request.
+        lease: DispatchLease,
+    },
+    /// Start the single synthetic M2 task in its dedicated namespace.
+    StartM2 {
+        /// Exact base commit authorized for the fixed fixture.
+        input: &'a crate::M2Input,
+        /// Fence checked before the transport sends the request.
         lease: DispatchLease,
     },
     /// Interrupt the exact active thread and run when the transport supports it.

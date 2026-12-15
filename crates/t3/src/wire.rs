@@ -34,7 +34,7 @@ impl ThreadRow {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub(crate) enum NullableId {
     Present(String),

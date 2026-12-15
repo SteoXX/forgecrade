@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::{
-    DispatchVersion, ProviderError, TurnIntent, TurnInterval,
+    DispatchVersion, M2Input, ProviderError, TurnIntent, TurnInterval,
     journal::{Journal, check_directory},
     offline::git,
     types::{now_ms, worktree_valid},
@@ -25,7 +25,30 @@ const MAX_FRAME: u64 = 256_000;
 struct KnownThread {
     path: PathBuf,
     worktree: String,
-    intent: TurnIntent,
+    intent: FixtureScope,
+    dispatched: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FixtureScope {
+    Invoice(TurnIntent),
+    M2(M2Input),
+}
+
+impl FixtureScope {
+    fn model(&self) -> &'static str {
+        match self {
+            Self::Invoice(intent) => intent.model(),
+            Self::M2(_) => crate::m2::MODEL,
+        }
+    }
+
+    fn cancelled(&self, journal: &Journal) -> Result<bool, ProviderError> {
+        match self {
+            Self::Invoice(intent) => journal.cancelled(intent),
+            Self::M2(_) => Ok(false),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -71,7 +94,7 @@ struct Interrupt {
 struct ActiveTurn {
     id: Uuid,
     thread_id: String,
-    intent: TurnIntent,
+    intent: FixtureScope,
     started_at: u64,
     deferred: bool,
 }
@@ -189,7 +212,7 @@ impl Peer {
                 let request: ThreadStart = parse(params)?;
                 let known = self.checkout(&request.cwd).await?;
                 let id = Uuid::new_v4().to_string();
-                let result = thread_result(&id, &request.cwd);
+                let result = thread_result(&id, &request.cwd, known.intent.model());
                 self.threads.insert(id, known);
                 Ok(result)
             }
@@ -199,7 +222,8 @@ impl Peer {
                     .threads
                     .get(&request.thread_id)
                     .ok_or(ProviderError::Scope)?;
-                if self.active.is_some()
+                if known.dispatched
+                    || self.active.is_some()
                     || request.input.is_empty()
                     || request.cwd.is_some_and(|cwd| cwd != known.path)
                     || request
@@ -215,7 +239,13 @@ impl Peer {
                 if current.intent != known.intent {
                     return Err(ProviderError::Conflict);
                 }
-                fixture_output(&current.intent, &current.path).await?;
+                if let FixtureScope::Invoice(intent) = &current.intent {
+                    fixture_output(intent, &current.path).await?;
+                }
+                self.threads
+                    .get_mut(&request.thread_id)
+                    .ok_or(ProviderError::Scope)?
+                    .dispatched = true;
                 let id = Uuid::new_v4();
                 let started_at = now_ms()?;
                 let turn = turn_shape(id, "inProgress", started_at, None);
@@ -231,7 +261,7 @@ impl Peer {
                 let current = self.active.as_ref().ok_or(ProviderError::Conflict)?;
                 if current.thread_id != request.thread_id
                     || current.id.to_string() != request.turn_id
-                    || !self.journal.cancelled(&current.intent)?
+                    || !current.intent.cancelled(&self.journal)?
                 {
                     return Err(ProviderError::Conflict);
                 }
@@ -244,7 +274,7 @@ impl Peer {
 
     async fn tick(&mut self, output: &mut Vec<Value>) -> Result<(), ProviderError> {
         if let Some(turn) = &self.active {
-            let cancelled = self.journal.cancelled(&turn.intent)?;
+            let cancelled = turn.intent.cancelled(&self.journal)?;
             if cancelled || !turn.deferred {
                 self.finish(output, cancelled).await?;
             }
@@ -268,7 +298,32 @@ impl Peer {
             if verified.intent != active.intent {
                 return Err(ProviderError::Conflict);
             }
-            let answer = fixture_output(&active.intent, &thread.path).await?;
+            let answer = match &active.intent {
+                FixtureScope::Invoice(intent) => fixture_output(intent, &thread.path).await?,
+                FixtureScope::M2(_) => {
+                    let mut evidence = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(thread.path.join("evidence.txt"))
+                        .await
+                        .map_err(|_| ProviderError::Conflict)?;
+                    evidence
+                        .write_all(crate::m2::EVIDENCE)
+                        .await
+                        .map_err(|_| ProviderError::Storage)?;
+                    evidence
+                        .sync_all()
+                        .await
+                        .map_err(|_| ProviderError::Storage)?;
+                    tokio::fs::File::open(&thread.path)
+                        .await
+                        .map_err(|_| ProviderError::Storage)?
+                        .sync_all()
+                        .await
+                        .map_err(|_| ProviderError::Storage)?;
+                    "DONE".to_owned()
+                }
+            };
             let item = json!({
                 "type": "agentMessage", "id": Uuid::new_v4(), "text": answer, "phase": "final_answer",
                 "moderation": null, "memoryCitation": null, "delivery": null, "questions": null,
@@ -317,6 +372,19 @@ impl Peer {
         let branch = std::str::from_utf8(&branch)
             .map_err(|_| ProviderError::Protocol)?
             .trim();
+        if branch == crate::m2::BRANCH {
+            if !crate::m2::valid_worktree(worktree) {
+                return Err(ProviderError::Scope);
+            }
+            let intent = M2Input::new(sha)?;
+            self.journal.verify_m2(&intent)?;
+            return Ok(KnownThread {
+                path: cwd.to_owned(),
+                worktree: worktree.to_owned(),
+                intent: FixtureScope::M2(intent),
+                dispatched: false,
+            });
+        }
         let suffix = branch
             .strip_prefix("factory/")
             .ok_or(ProviderError::Scope)?;
@@ -332,7 +400,8 @@ impl Peer {
         Ok(KnownThread {
             path: cwd.to_owned(),
             worktree: worktree.to_owned(),
-            intent,
+            intent: FixtureScope::Invoice(intent),
+            dispatched: false,
         })
     }
 }
@@ -390,7 +459,7 @@ async fn fixture_output(intent: &TurnIntent, worktree: &Path) -> Result<String, 
     }
 }
 
-fn thread_result(id: &str, cwd: &Path) -> Value {
+fn thread_result(id: &str, cwd: &Path, model: &str) -> Value {
     json!({
         "thread": {
             "id": id, "sessionId": id, "extra": null, "forkedFromId": null,
@@ -401,7 +470,7 @@ fn thread_result(id: &str, cwd: &Path) -> Value {
             "canAcceptDirectInput": true, "threadSource": null, "agentNickname": null,
             "agentRole": null, "gitInfo": null, "name": null, "turns": [],
         },
-        "model": "gpt-6-luna", "modelProvider": "fixture", "serviceTier": null, "cwd": cwd,
+        "model": model, "modelProvider": "fixture", "serviceTier": null, "cwd": cwd,
         "runtimeWorkspaceRoots": [cwd], "instructionSources": [], "approvalPolicy": "never",
         "approvalsReviewer": "user", "sandbox": {"type": "readOnly", "networkAccess": false},
         "activePermissionProfile": null, "reasoningEffort": null, "multiAgentMode": "explicitRequestOnly",

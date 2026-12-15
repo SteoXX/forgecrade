@@ -81,6 +81,7 @@ mod cases {
                 // Emulate an external effect with a reply that never reached the caller.
                 return Err(ProviderError::Transport);
             }
+            ProviderCommand::LabsHelp(_) | ProviderCommand::StartM2 { .. } => return Err(ProviderError::Unavailable),
             ProviderCommand::Interrupt { thread_id, run_id } => {
                 assert_eq!((thread_id, run_id), (THREAD, RUN));
                 state.interrupted += 1;
@@ -317,5 +318,33 @@ mod cases {
         let state = fixture.peer.state.lock().unwrap();
         assert_eq!((state.starts, state.interrupted), (1, 1));
         assert!(!fixture.receipt_path().exists());
+    }
+
+    #[tokio::test]
+    async fn archive_snapshot_does_not_create_or_repair_receipts() {
+        let fixture = Fixture::new();
+        let adapter = fixture.adapter();
+        let expected = adapter
+            .start(&fixture.intent, "same request", &mut lease, &fixture.cancel)
+            .await
+            .unwrap();
+        let path = fixture.receipt_path();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            adapter
+                .inspect_snapshot(&fixture.intent, &fixture.cancel)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(!path.exists());
+        fs::write(&path, br#"{"output":"999""#).unwrap();
+        assert!(matches!(
+            adapter
+                .inspect_snapshot(&fixture.intent, &fixture.cancel)
+                .await,
+            Err(ProviderError::Conflict)
+        ));
+        assert_eq!(fs::read(path).unwrap(), br#"{"output":"999""#);
     }
 }

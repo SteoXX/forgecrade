@@ -2,9 +2,15 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
     io,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        net::UnixStream as BlockingUnixStream,
+    },
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,14 +18,15 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    process::{Child, Command},
-    sync::Semaphore,
+    process::Command,
+    sync::{Semaphore, oneshot},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DispatchLease, ProviderCommand, ProviderError, QUALIFIED_T3_VERSION, T3Transport, TurnIntent,
+    DispatchLease, M2Input, ProviderCommand, ProviderError, QUALIFIED_T3_VERSION, T3Transport,
+    TurnIntent,
     journal::{Journal, check_directory, create_private_directory},
     types::runtime_id_valid,
     wire::{MAX_REPLY, decode},
@@ -31,11 +38,26 @@ const CONTROL_LIMIT: usize = 36_000;
 const CLI_DEADLINE: Duration = Duration::from_secs(14);
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureProfile {
+    Invoice,
+    M2,
+}
+
+impl FixtureProfile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Invoice => "invoice",
+            Self::M2 => "m2",
+        }
+    }
+}
+
 /// A Linux process and its private Unix control socket. The process owns the T3
 /// runtime and its synthetic peer in a networkless PID and mount namespace.
 pub struct OfflineT3Session {
-    runtime: Child,
-    socket: tempfile::TempDir,
+    runtime: RuntimeProcess,
+    socket: Arc<tempfile::TempDir>,
     worktrees: PathBuf,
 }
 
@@ -54,6 +76,32 @@ impl OfflineT3Session {
         bundle: &Path,
         sidecar: &Path,
         cancel: &CancellationToken,
+    ) -> Result<Self, ProviderError> {
+        Self::launch_for(state, bundle, sidecar, cancel, FixtureProfile::Invoice).await
+    }
+
+    /// Starts the distinct M2 fixture using explicit project registration.
+    /// No default thread is bootstrapped and the runtime cannot host Invoice turns.
+    ///
+    /// # Errors
+    ///
+    /// Refuses another profile or an already-owned runtime, and fails closed
+    /// if the isolated server or public project registration cannot be confirmed.
+    pub async fn launch_m2(
+        state: &Path,
+        bundle: &Path,
+        sidecar: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Self, ProviderError> {
+        Self::launch_for(state, bundle, sidecar, cancel, FixtureProfile::M2).await
+    }
+
+    async fn launch_for(
+        state: &Path,
+        bundle: &Path,
+        sidecar: &Path,
+        cancel: &CancellationToken,
+        profile: FixtureProfile,
     ) -> Result<Self, ProviderError> {
         check_directory(state)?;
         check_directory(bundle)?;
@@ -74,19 +122,22 @@ impl OfflineT3Session {
         for directory in ["t3-runtime", "intervals", "t3-receipts"] {
             create_private_directory(&state.join(directory))?;
         }
+        let owner = runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?;
+        bind_profile(&state.join("t3-runtime"), profile)?;
         let worktrees_root = state.join("t3-runtime/worktrees");
         create_private_directory(&worktrees_root)?;
         let worktrees = worktrees_root.join("repo");
         create_private_directory(&worktrees)?;
-        let socket = tempfile::Builder::new()
-            .prefix("forgecrade-t3-")
-            .tempdir_in("/tmp")
-            .map_err(|_| ProviderError::Storage)?;
+        let socket = Arc::new(
+            tempfile::Builder::new()
+                .prefix("forgecrade-t3-")
+                .tempdir_in("/tmp")
+                .map_err(|_| ProviderError::Storage)?,
+        );
 
-        let mut command = Command::new("/usr/bin/bwrap");
+        let mut command = std::process::Command::new("/usr/bin/bwrap");
         command
             .env_clear()
-            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -164,25 +215,20 @@ impl OfflineT3Session {
         ] {
             command.arg(mode).arg(source).arg(source);
         }
-        command
-            .arg("--chdir")
-            .arg(&repo)
-            .args(["--", "/runtime/forgecrade-t3-sidecar", "serve"]);
-        let runtime = command.spawn().map_err(|_| ProviderError::Unavailable)?;
+        command.arg("--chdir").arg(&repo).args([
+            "--",
+            "/runtime/forgecrade-t3-sidecar",
+            "serve",
+            profile.name(),
+        ]);
+        let runtime = RuntimeProcess::spawn(command, owner, Arc::clone(&socket))?;
         let mut session = Self {
             runtime,
             socket,
             worktrees,
         };
         for _ in 0..120 {
-            if session
-                .runtime
-                .try_wait()
-                .map_err(|_| ProviderError::Transport)?
-                .is_some()
-            {
-                return Err(ProviderError::Unavailable);
-            }
+            session.runtime.check_alive()?;
             if session.socket.path().join("t3.sock").exists() {
                 return Ok(session);
             }
@@ -205,19 +251,163 @@ impl OfflineT3Session {
     ///
     /// Reports an unconfirmed stop as a transport failure.
     pub async fn shutdown(mut self) -> Result<(), ProviderError> {
-        if self
-            .runtime
-            .try_wait()
-            .map_err(|_| ProviderError::Transport)?
-            .is_none()
-        {
-            self.runtime
-                .kill()
-                .await
-                .map_err(|_| ProviderError::Transport)?;
-        }
-        Ok(())
+        self.runtime.stop_and_reap().await
     }
+}
+
+fn bind_profile(runtime: &Path, profile: FixtureProfile) -> Result<(), ProviderError> {
+    use std::io::{Read, Write};
+    let path = runtime.join("forgecrade.profile");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+            let mut observed = Vec::new();
+            File::open(path)
+                .and_then(|file| file.take(16).read_to_end(&mut observed))
+                .map_err(|_| ProviderError::Storage)?;
+            if observed != profile.name().as_bytes() {
+                return Err(ProviderError::Conflict);
+            }
+        }
+        Ok(_) => return Err(ProviderError::Scope),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if profile == FixtureProfile::M2 && runtime.join("userdata").exists() {
+                return Err(ProviderError::Conflict);
+            }
+            let mut file =
+                tempfile::NamedTempFile::new_in(runtime).map_err(|_| ProviderError::Storage)?;
+            file.write_all(profile.name().as_bytes())
+                .map_err(|_| ProviderError::Storage)?;
+            file.as_file()
+                .sync_all()
+                .map_err(|_| ProviderError::Storage)?;
+            file.persist_noclobber(path)
+                .map_err(|_| ProviderError::Storage)?;
+            File::open(runtime)
+                .and_then(|parent| parent.sync_all())
+                .map_err(|_| ProviderError::Storage)?;
+        }
+        Err(_) => return Err(ProviderError::Storage),
+    }
+    Ok(())
+}
+
+fn runtime_lock(path: &Path) -> Result<File, ProviderError> {
+    let mut existing = OpenOptions::new();
+    existing.read(true).write(true);
+    let lock = match OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path).map_err(|_| ProviderError::Storage)?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(ProviderError::Scope);
+            }
+            let file = existing.open(path).map_err(|_| ProviderError::Storage)?;
+            let opened = file.metadata().map_err(|_| ProviderError::Storage)?;
+            if opened.ino() != metadata.ino() || opened.dev() != metadata.dev() {
+                return Err(ProviderError::Scope);
+            }
+            file
+        }
+        Err(_) => return Err(ProviderError::Storage),
+    };
+    lock.try_lock().map_err(|_| ProviderError::Conflict)?;
+    Ok(lock)
+}
+
+// The supervisor keeps the state lock through reaping even if its async
+// caller drops the session or is cancelled during startup or shutdown.
+struct RuntimeProcess {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    reaped: oneshot::Receiver<Result<(), ProviderError>>,
+}
+
+impl RuntimeProcess {
+    fn spawn(
+        mut command: std::process::Command,
+        lock: File,
+        socket: Arc<tempfile::TempDir>,
+    ) -> Result<Self, ProviderError> {
+        let (stop, requested) = std::sync::mpsc::channel();
+        let (done, reaped) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("forgecrade-t3-supervisor".into())
+            .spawn(move || {
+                let result = supervise(&mut command, &socket.path().join("t3.sock"), requested);
+                drop(lock);
+                let _ = done.send(result);
+            })
+            .map_err(|_| ProviderError::Unavailable)?;
+        Ok(Self {
+            stop: Some(stop),
+            reaped,
+        })
+    }
+
+    fn check_alive(&mut self) -> Result<(), ProviderError> {
+        match self.reaped.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(())) | Err(oneshot::error::TryRecvError::Closed) => {
+                Err(ProviderError::Unavailable)
+            }
+        }
+    }
+
+    async fn stop_and_reap(&mut self) -> Result<(), ProviderError> {
+        self.stop.take();
+        (&mut self.reaped)
+            .await
+            .map_err(|_| ProviderError::Transport)?
+    }
+}
+
+fn supervise(
+    command: &mut std::process::Command,
+    socket: &Path,
+    requested: std::sync::mpsc::Receiver<()>,
+) -> Result<(), ProviderError> {
+    use std::{io::Write, sync::mpsc::RecvTimeoutError};
+    let mut child = command.spawn().map_err(|_| ProviderError::Unavailable)?;
+    let pause = Duration::from_millis(50);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(ProviderError::Unavailable)
+                };
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        match requested.recv_timeout(pause) {
+            Err(RecvTimeoutError::Timeout) => continue,
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Ok(mut connection) = BlockingUnixStream::connect(socket) {
+                    let _ = connection.set_write_timeout(Some(pause));
+                    let _ = connection.write_all(br#"{"op":"shutdown"}"#);
+                    let _ = connection.shutdown(std::net::Shutdown::Write);
+                    for _ in 0..30 {
+                        if child.try_wait().is_ok_and(|status| status.is_some()) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(pause);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    child.wait().map_err(|_| ProviderError::Transport)?;
+    Ok(())
 }
 
 impl T3Transport for OfflineT3Session {
@@ -231,6 +421,9 @@ impl T3Transport for OfflineT3Session {
             ProviderCommand::Help(command) => Control::Help {
                 name: command.name().to_owned(),
             },
+            ProviderCommand::LabsHelp(command) => Control::LabsHelp {
+                name: command.name().to_owned(),
+            },
             ProviderCommand::List => Control::List,
             ProviderCommand::Show(id) => Control::Show { id: id.to_owned() },
             ProviderCommand::Start {
@@ -242,6 +435,13 @@ impl T3Transport for OfflineT3Session {
                 Control::Start {
                     intent: intent.clone(),
                     message: message.to_owned(),
+                    lease,
+                }
+            }
+            ProviderCommand::StartM2 { input, lease } => {
+                lease.check()?;
+                Control::StartM2 {
+                    input: input.clone(),
                     lease,
                 }
             }
@@ -299,12 +499,20 @@ fn canonical_file(path: &Path) -> Result<PathBuf, ProviderError> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
     Version,
+    Shutdown,
+    LabsHelp {
+        name: String,
+    },
     Help {
         name: String,
     },
     List,
     Show {
         id: String,
+    },
+    StartM2 {
+        input: M2Input,
+        lease: DispatchLease,
     },
     Start {
         intent: TurnIntent,
@@ -330,6 +538,9 @@ impl Control {
             Self::Help { name } if matches!(name.as_str(), "list" | "show" | "start") => {
                 args.extend(["thread", name.as_str(), "--help"].map(OsString::from));
             }
+            Self::LabsHelp { name } if crate::labs::LabsCli::from_name(name).is_some() => {
+                args.extend(["workflow", name.as_str(), "--help"].map(OsString::from));
+            }
             Self::List => {
                 args = common("list");
                 args.extend([OsString::from("--project"), project.into_os_string()]);
@@ -338,6 +549,27 @@ impl Control {
                 args = common("show");
                 args.extend(["--messages", "8"].map(OsString::from));
                 args.push(id.into());
+            }
+            Self::StartM2 { input, lease } => {
+                lease.check()?;
+                journal.send_m2(input)?;
+                lease.check()?;
+                args = common("start");
+                args.extend([
+                    OsString::from("--title"),
+                    input.title().into(),
+                    "--provider".into(),
+                    "codex".into(),
+                    "--model".into(),
+                    crate::m2::MODEL.into(),
+                    "--worktree".into(),
+                    input.sha().into(),
+                    "--branch".into(),
+                    crate::m2::BRANCH.into(),
+                    "--".into(),
+                    project.into_os_string(),
+                    crate::m2::MESSAGE.into(),
+                ]);
             }
             Self::Start {
                 intent,
@@ -445,6 +677,8 @@ async fn client(
     mut stream: UnixStream,
     root: PathBuf,
     journal: Journal,
+    shutdown: CancellationToken,
+    profile: FixtureProfile,
 ) -> Result<(), ProviderError> {
     let request = tokio::time::timeout(
         Duration::from_secs(2),
@@ -453,6 +687,17 @@ async fn client(
     .await
     .map_err(|_| ProviderError::Expired)??;
     let request: Control = decode(&request)?;
+    if matches!(request, Control::Shutdown) {
+        shutdown.cancel();
+        return Ok(());
+    }
+    if matches!(
+        (&request, profile),
+        (Control::StartM2 { .. }, FixtureProfile::Invoice)
+            | (Control::Start { .. }, FixtureProfile::M2)
+    ) {
+        return Err(ProviderError::Scope);
+    }
     let args = request.args(&root, &journal)?;
     let output = collect(Command::new(T3).args(args), CLI_DEADLINE).await?;
     stream
@@ -461,7 +706,21 @@ async fn client(
         .map_err(|_| ProviderError::Transport)
 }
 
-async fn serve(root: PathBuf) -> Result<(), ProviderError> {
+async fn server_ready() -> bool {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut connection = tokio::net::TcpStream::connect("127.0.0.1:38241").await?;
+        connection
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:38241\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut status = [0; 12];
+        connection.read_exact(&mut status).await?;
+        Ok::<_, io::Error>(status == *b"HTTP/1.1 200")
+    })
+    .await
+    .is_ok_and(|ready| ready.unwrap_or(false))
+}
+
+async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderError> {
     let journal = Journal::open(&root)?;
     let repo = root.join("repo");
     if !git(&repo, &["remote"]).await?.is_empty() {
@@ -475,7 +734,11 @@ async fn serve(root: PathBuf) -> Result<(), ProviderError> {
     {
         return Err(ProviderError::Unavailable);
     }
-    let mut server = Command::new(T3)
+    let mut server = Command::new(T3);
+    if profile == FixtureProfile::M2 {
+        server.arg("serve");
+    }
+    server
         .args([
             "--mode=desktop",
             "--host=127.0.0.1",
@@ -484,14 +747,15 @@ async fn serve(root: PathBuf) -> Result<(), ProviderError> {
             "--base-dir",
         ])
         .arg(root.join("t3-runtime"))
-        .arg("--auto-bootstrap-project-from-cwd")
         .current_dir(root.join("repo"))
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ProviderError::Unavailable)?;
+        .stderr(Stdio::null());
+    if profile == FixtureProfile::Invoice {
+        server.arg("--auto-bootstrap-project-from-cwd");
+    }
+    let mut server = server.spawn().map_err(|_| ProviderError::Unavailable)?;
 
     let mut ready = false;
     for _ in 0..100 {
@@ -502,7 +766,21 @@ async fn serve(root: PathBuf) -> Result<(), ProviderError> {
         {
             return Err(ProviderError::Unavailable);
         }
-        if io::Result::is_ok(&tokio::net::TcpStream::connect("127.0.0.1:38241").await) {
+        if server_ready().await {
+            if profile == FixtureProfile::M2 {
+                let base = root.join("t3-runtime");
+                if journal.reserve_m2_project()? {
+                    collect(
+                        Command::new(T3)
+                            .args(["project", "add", "--base-dir"])
+                            .arg(&base)
+                            .args(["--title", "forgecrade synthetic M2"])
+                            .arg(&repo),
+                        Duration::from_secs(5),
+                    )
+                    .await?;
+                }
+            }
             let args = Control::List.args(&root, &journal)?;
             if collect(Command::new(T3).args(args), Duration::from_secs(2))
                 .await
@@ -520,8 +798,14 @@ async fn serve(root: PathBuf) -> Result<(), ProviderError> {
     let listener = UnixListener::bind(SOCKET).map_err(|_| ProviderError::Transport)?;
     let permits = std::sync::Arc::new(Semaphore::new(8));
     let mut clients = JoinSet::new();
+    let shutdown = CancellationToken::new();
     loop {
         tokio::select! {
+            () = shutdown.cancelled() => {
+                clients.shutdown().await;
+                server.kill().await.map_err(|_| ProviderError::Transport)?;
+                return Ok(());
+            }
             _ = server.wait() => {
                 clients.shutdown().await;
                 return Err(ProviderError::Transport);
@@ -532,9 +816,10 @@ async fn serve(root: PathBuf) -> Result<(), ProviderError> {
                 if let Ok(permit) = std::sync::Arc::clone(&permits).try_acquire_owned() {
                     let root = root.clone();
                     let journal = journal.clone();
+                    let shutdown = shutdown.clone();
                     clients.spawn(async move {
                         let _permit = permit;
-                        let _ = client(stream, root, journal).await;
+                        let _ = client(stream, root, journal, shutdown, profile).await;
                     });
                 }
             }
@@ -549,10 +834,12 @@ pub async fn offline_sidecar(args: Vec<OsString>, executable: &Path) -> Result<(
     if executable.file_name() == Some(OsStr::new("codex")) {
         return super::fixture::entry(root, &args).await;
     }
-    if args == [OsString::from("serve")] {
-        serve(root).await
-    } else {
-        Err(ProviderError::Scope)
+    match args.as_slice() {
+        [one, two] if one == "serve" && two == "invoice" => {
+            serve(root, FixtureProfile::Invoice).await
+        }
+        [one, two] if one == "serve" && two == "m2" => serve(root, FixtureProfile::M2).await,
+        _ => Err(ProviderError::Scope),
     }
 }
 
