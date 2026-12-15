@@ -5,6 +5,7 @@
 mod journal;
 mod legacy;
 mod service;
+pub use journal::MinutesCheckpoint;
 
 pub use legacy::Reason as VetoReason;
 pub use service::Minutes;
@@ -111,6 +112,9 @@ pub struct MinutesView {
     pub gate: Option<MinutesGate>,
     /// A historical gate requires explicit verification of its original project.
     pub reassociation_available: bool,
+    /// An existing authorization can resume without repeating an uncertain role.
+    #[serde(default)]
+    pub offline_recovery: bool,
     /// The original working files no longer match their initial local draft.
     pub draft_changed: bool,
 }
@@ -124,6 +128,7 @@ impl MinutesView {
             veto: None,
             gate: None,
             reassociation_available: false,
+            offline_recovery: false,
             draft_changed: false,
         }
     }

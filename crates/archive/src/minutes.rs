@@ -324,6 +324,8 @@ struct NativeJournal {
     identity: forgecrade_domain::Digest,
     index_hash: forgecrade_domain::Digest,
     events: Vec<NativeEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Box<forgecrade_minutes::MinutesCheckpoint>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -394,7 +396,7 @@ impl NativeJournal {
             rest @ ..,
         ] = self.events.as_slice()
         else {
-            return if self.events.is_empty() {
+            return if self.events.is_empty() && self.checkpoint.is_none() {
                 Ok(NativePhase {
                     candidate: None,
                     approved: false,
@@ -406,6 +408,27 @@ impl NativeJournal {
         };
         if *at == 0 || implementer.is_nil() || reviewer.is_nil() || implementer == reviewer {
             return Err(ArchiveError::Invalid("native Minutes reservation"));
+        }
+        if let Some(checkpoint) = &self.checkpoint {
+            if !offline || !rest.is_empty() {
+                return Err(ArchiveError::Invalid("native Minutes stage"));
+            }
+            let candidate = checkpoint
+                .verify(
+                    forgecrade_minutes::MinutesProject {
+                        run,
+                        base: self.project.base,
+                    },
+                    *implementer,
+                    *reviewer,
+                    *at,
+                )
+                .map_err(|_| ArchiveError::Invalid("native Minutes stage"))?;
+            return Ok(NativePhase {
+                candidate,
+                approved: false,
+                unresolved: true,
+            });
         }
         let [
             NativeEvent::Evaluated {

@@ -1584,6 +1584,7 @@ dependencies = [
  "forgecrade-domain",
  "forgecrade-git",
  "forgecrade-invoice",
+ "forgecrade-minutes",
  "forgecrade-persistence",
  "forgecrade-platform",
  "forgecrade-t3",

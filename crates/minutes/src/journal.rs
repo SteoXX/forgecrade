@@ -22,6 +22,82 @@ pub(crate) struct Journal {
     pub(crate) identity: String,
     pub(crate) index_hash: String,
     pub(crate) events: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint: Option<Box<MinutesCheckpoint>>,
+}
+
+/// Durable stage evidence for a single authorized Minutes run. The two
+/// digests are ordered by the fixed module and test path grants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinutesCheckpoint {
+    pub(crate) run: Uuid,
+    pub(crate) author: forgecrade_t3::RoleProof,
+    pub(crate) changes: [forgecrade_domain::Digest; 2],
+    pub(crate) candidate: Option<forgecrade_domain::Sha>,
+    pub(crate) qa: Option<MinutesEvidence>,
+    pub(crate) qualified: bool,
+    pub(crate) claimed: bool,
+    pub(crate) review: Option<forgecrade_t3::RoleProof>,
+    pub(crate) at: u64,
+}
+
+impl MinutesCheckpoint {
+    /// Check a partial history without granting dispatch or publication authority.
+    ///
+    /// # Errors
+    /// Refuses a different run, role, time window or candidate.
+    pub fn verify(
+        &self,
+        project: MinutesProject,
+        implementer: Uuid,
+        reviewer: Uuid,
+        start: u64,
+    ) -> Result<Option<forgecrade_domain::Sha>, MinutesError> {
+        if self.run != project.run
+            || self.at < start
+            || self.at >= start.saturating_add(300_000)
+            || self.candidate == Some(project.base)
+            || (self.qa.is_none() && (self.qualified || self.claimed))
+            || self.qa.as_ref().is_some_and(|qa| {
+                Some(qa.candidate) != self.candidate
+                    || !valid_evidence(qa)
+                    || (self.qualified && qa.exit != 0)
+            })
+        {
+            return Err(MinutesError::State);
+        }
+        self.author
+            .verify(
+                implementer,
+                "minutes",
+                project.base.as_str(),
+                start,
+                self.at,
+            )
+            .map_err(|_| MinutesError::State)?;
+        if let Some(review) = &self.review {
+            if !self.claimed {
+                return Err(MinutesError::State);
+            }
+            let candidate = self.candidate.ok_or(MinutesError::State)?;
+            let roles = forgecrade_t3::MinutesProof {
+                author: self.author.clone(),
+                review: review.clone(),
+            };
+            roles
+                .approved(
+                    implementer,
+                    reviewer,
+                    project.base.as_str(),
+                    candidate.as_str(),
+                    start,
+                    self.at,
+                )
+                .map_err(|_| MinutesError::State)?;
+        }
+        Ok(self.candidate)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +157,7 @@ impl Journal {
             rest @ ..,
         ] = self.events.as_slice()
         else {
-            return if self.events.is_empty() {
+            return if self.events.is_empty() && self.checkpoint.is_none() {
                 Ok(Phase::Registered)
             } else {
                 Err(MinutesError::State)
@@ -89,6 +165,12 @@ impl Journal {
         };
         if *at == 0 || implementer.is_nil() || reviewer.is_nil() || implementer == reviewer {
             return Err(MinutesError::State);
+        }
+        if let Some(checkpoint) = &self.checkpoint {
+            if !offline || !rest.is_empty() {
+                return Err(MinutesError::State);
+            }
+            checkpoint.verify(self.project, *implementer, *reviewer, *at)?;
         }
         let [
             Event::Evaluated {

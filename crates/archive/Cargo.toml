@@ -13,6 +13,7 @@ forgecrade-platform.workspace = true
 forgecrade-domain.workspace = true
 forgecrade-git.workspace = true
 forgecrade-invoice.workspace = true
+forgecrade-minutes.workspace = true
 forgecrade-persistence.workspace = true
 forgecrade-t3.workspace = true
 serde.workspace = true

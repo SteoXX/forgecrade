@@ -166,6 +166,8 @@ pub(crate) fn Minutes(
                             MinutesStart { busy, checks_available,
                                 start: move |_| submit.call(Action::Start(project))
                             }
+                        }
+                        if data.status==MinutesStatus::Registered || data.offline_recovery {
                             if checks_available && forgecrade_application::T3Diagnostic::SUPPORTED {
                                 button {r#type:"button",class:"btn",disabled:busy,onclick:move |_|{
                                     spawn(async move{
@@ -174,7 +176,7 @@ pub(crate) fn Minutes(
                                             submit.call(Action::Offline(project,bundle));
                                         }
                                     });
-                                },"Avvia Minutes T3 offline"}
+                                },if data.offline_recovery {"Riconcilia Minutes T3 offline"} else {"Avvia Minutes T3 offline"}}
                             }
                         }
                     }

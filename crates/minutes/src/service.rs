@@ -99,6 +99,7 @@ impl Minutes {
             identity: repo.repository().identity().to_owned(),
             index_hash: hash(&index_bytes(path)?),
             events: Vec::new(),
+            checkpoint: None,
         };
         verify_draft(&repo, &record)?;
         journal::save(&self.root, &record)?;
@@ -143,6 +144,23 @@ impl Minutes {
             Phase::Started => {
                 if journal::active(&self.root) {
                     view.status = MinutesStatus::Running;
+                } else if let Some(stage) = &record.checkpoint {
+                    view.evidence = stage.qa.clone();
+                    if let Some(review) = &stage.review
+                        && let Some(candidate) = stage.candidate
+                        && let Some((false, reason)) =
+                            forgecrade_domain::review_verdict(review.receipt.output(), candidate)
+                    {
+                        view.status = MinutesStatus::Failed;
+                        view.veto = Some(crate::ReviewVeto {
+                            sha: candidate,
+                            reason: reason.and_then(|r| {
+                                serde_json::from_value(serde_json::to_value(r).ok()?).ok()
+                            }),
+                        });
+                    } else {
+                        view.offline_recovery = !stage.claimed || stage.review.is_some();
+                    }
                 }
             }
             Phase::Evaluated(evaluation) => {
@@ -294,7 +312,8 @@ impl Minutes {
         if project != history.project {
             return Err(MinutesError::Stale);
         }
-        if !matches!(history.phase()?, Phase::Registered) {
+        let recovering = peer.is_some() && history.checkpoint.is_some();
+        if !matches!(history.phase()?, Phase::Registered) && !recovering {
             drop(_owner);
             return Ok(self.view());
         }
@@ -306,25 +325,53 @@ impl Minutes {
         if cancel.is_cancelled() {
             return Err(MinutesError::Interrupted);
         }
-        let implementer = Uuid::new_v4();
-        let reviewer = Uuid::new_v4();
-        let at = now()?;
-        history.events.push(Event::Started {
-            offline: peer.is_some(),
-            at,
-            implementer,
-            reviewer,
-        });
-        journal::save(&self.root, &history)?;
-
-        let author = repo
-            .checkout_guarded(implementer, project.base.as_str(), &guard)
-            .map_err(checked)?;
+        let (implementer, reviewer, at) = if recovering {
+            let [
+                Event::Started {
+                    implementer,
+                    reviewer,
+                    at,
+                    offline: true,
+                },
+            ] = history.events.as_slice()
+            else {
+                return Err(MinutesError::State);
+            };
+            (*implementer, *reviewer, *at)
+        } else {
+            let ids = (Uuid::new_v4(), Uuid::new_v4(), now()?);
+            history.events.push(Event::Started {
+                offline: peer.is_some(),
+                at: ids.2,
+                implementer: ids.0,
+                reviewer: ids.1,
+            });
+            journal::save(&self.root, &history)?;
+            ids
+        };
+        let checkpoint = |history: &mut Journal,
+                          change: &dyn Fn(&mut crate::MinutesCheckpoint)|
+         -> Result<(), MinutesError> {
+            journal::still_current(&self.root, history)?;
+            let stage = history.checkpoint.as_mut().ok_or(MinutesError::State)?;
+            change(stage);
+            stage.at = now()?;
+            journal::save(&self.root, history)
+        };
+        let author = if recovering {
+            None
+        } else {
+            Some(
+                repo.checkout_guarded(implementer, project.base.as_str(), &guard)
+                    .map_err(checked)?,
+            )
+        };
         let files = repo.repository().read_flat(project.base.as_str(), NAMES)?;
         let [seed, seed_test] = files.as_slice() else {
             return Err(MinutesError::State);
         };
-        let dispatch = |peer: &forgecrade_t3::OfflineCheck,
+        let dispatch = |history: &Journal,
+                        peer: &forgecrade_t3::OfflineCheck,
                         id: Uuid,
                         role: &str,
                         sha: Sha,
@@ -377,40 +424,91 @@ impl Minutes {
                 Ok((RoleProof { intent, receipt }, edits))
             }
         };
-        let author_result = peer
-            .map(|peer| dispatch(peer, implementer, "minutes", project.base, 1))
-            .transpose()?;
-        let (implementation, regression) = match &author_result {
-            Some((_, edits)) => match edits.as_slice() {
-                [code, tests] if code == IMPLEMENTATION && tests == REGRESSION => {
-                    (code.as_str(), tests.as_str())
+        let changes_path = self.root.join("author-changes-v1.json");
+        if let Some(peer) = peer
+            && !recovering
+        {
+            let (author, edits) =
+                dispatch(&history, peer, implementer, "minutes", project.base, 1)?;
+            let [code, tests] = edits.as_slice() else {
+                return Err(MinutesError::State);
+            };
+            let changes = change_digests(code.as_bytes(), tests.as_bytes())?;
+            let mut stage = tempfile::NamedTempFile::new_in(&self.root)?;
+            serde_json::to_writer(&mut stage, &edits).map_err(|_| MinutesError::State)?;
+            stage.as_file().sync_all()?;
+            stage
+                .persist_noclobber(&changes_path)
+                .map_err(|_| MinutesError::State)?;
+            journal::still_current(&self.root, &history)?;
+            history.checkpoint = Some(Box::new(crate::MinutesCheckpoint {
+                run: project.run,
+                author,
+                changes,
+                candidate: None,
+                qa: None,
+                qualified: false,
+                claimed: false,
+                review: None,
+                at: now()?,
+            }));
+            journal::save(&self.root, &history)?;
+        }
+        let candidate = if let Some(candidate) =
+            history.checkpoint.as_ref().and_then(|s| s.candidate)
+        {
+            repo.verify_evidence(&GitEvidence {
+                sha: candidate.to_string(),
+                attempt_id: implementer,
+            })?;
+            repo.verify_worktree(implementer, project.base.as_str(), candidate.as_str())?;
+            candidate
+        } else {
+            let author = match author {
+                Some(work) => work,
+                None => {
+                    repo.verify_worktree(implementer, project.base.as_str(), project.base.as_str())?
                 }
-                _ => return Err(MinutesError::State),
-            },
-            None => (IMPLEMENTATION, REGRESSION),
+            };
+            let restored: [String; 2];
+            let (implementation, regression) = if let Some(stage) = &history.checkpoint {
+                restored = serde_json::from_slice(&read_bytes(&changes_path, 131072)?)
+                    .map_err(|_| MinutesError::State)?;
+                if stage.changes != change_digests(restored[0].as_bytes(), restored[1].as_bytes())?
+                {
+                    return Err(MinutesError::State);
+                }
+                (restored[0].as_str(), restored[1].as_str())
+            } else {
+                (IMPLEMENTATION, REGRESSION)
+            };
+            let hashes = [hash(seed), hash(seed_test)];
+            let edits = [
+                Edit {
+                    path: NAMES[0],
+                    before: &hashes[0],
+                    text: implementation,
+                },
+                Edit {
+                    path: NAMES[1],
+                    before: &hashes[1],
+                    text: regression,
+                },
+            ];
+            let result = repo
+                .record_guarded(
+                    &author,
+                    "Implement minute formatting and tests",
+                    &edits,
+                    &guard,
+                )
+                .map_err(checked)?;
+            let candidate = result.sha.parse::<Sha>().map_err(|_| MinutesError::State)?;
+            if peer.is_some() {
+                checkpoint(&mut history, &|stage| stage.candidate = Some(candidate))?;
+            }
+            candidate
         };
-        let hashes = [hash(seed), hash(seed_test)];
-        let edits = [
-            Edit {
-                path: NAMES[0],
-                before: &hashes[0],
-                text: implementation,
-            },
-            Edit {
-                path: NAMES[1],
-                before: &hashes[1],
-                text: regression,
-            },
-        ];
-        let result = repo
-            .record_guarded(
-                &author,
-                "Implement minute formatting and tests",
-                &edits,
-                &guard,
-            )
-            .map_err(checked)?;
-        let candidate = result.sha.parse::<Sha>().map_err(|_| MinutesError::State)?;
         let diff = repo
             .repository()
             .diff(project.base.as_str(), candidate.as_str())?;
@@ -418,52 +516,97 @@ impl Minutes {
         let [module, tests] = verified_files.as_slice() else {
             return Err(MinutesError::State);
         };
-        repo.checkout_guarded(reviewer, candidate.as_str(), &guard)
-            .map_err(checked)?;
-        guard().map_err(checked)?;
-        let report = runtime.block_on(run_minutes(
-            module,
-            tests,
-            CHECK_DEADLINE,
-            cancel.child_token(),
-        ));
-        if cancel.is_cancelled() {
-            return Err(MinutesError::Interrupted);
+        if let Some(stage) = &history.checkpoint
+            && stage.changes != change_digests(module, tests)?
+        {
+            return Err(MinutesError::State);
         }
-        let red = if report.accepted {
-            // A distinct read-only checkout confirms exact bytes and checks that
-            // the candidate suite exposes the defect on the base.
-            repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
-            guard().map_err(checked)?;
-            runtime
-                .block_on(run_minutes(
-                    seed,
-                    tests,
-                    CHECK_DEADLINE,
-                    cancel.child_token(),
-                ))
-                .exit
-                == 1
-        } else {
-            false
-        };
-        if cancel.is_cancelled() {
-            return Err(MinutesError::Interrupted);
-        }
-        let roles = if let (Some(peer), Some((author, _))) = (peer, author_result) {
-            let (review, edits) = dispatch(peer, reviewer, "inspect", candidate, 2)?;
-            if !edits.is_empty() {
-                return Err(MinutesError::State);
+        let (evidence, qualified) = if let Some(stage) = &history.checkpoint
+            && let Some(evidence) = &stage.qa
+        {
+            if evidence.diff != diff {
+                return Err(MinutesError::Stale);
             }
-            Some(Box::new(forgecrade_t3::MinutesProof { author, review }))
+            repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
+            (evidence.clone(), stage.qualified)
+        } else {
+            repo.checkout_guarded(reviewer, candidate.as_str(), &guard)
+                .map_err(checked)?;
+            guard().map_err(checked)?;
+            let report = runtime.block_on(run_minutes(
+                module,
+                tests,
+                CHECK_DEADLINE,
+                cancel.child_token(),
+            ));
+            if cancel.is_cancelled() {
+                return Err(MinutesError::Interrupted);
+            }
+            let red = if report.accepted {
+                // A distinct read-only checkout confirms exact bytes and checks that
+                // the candidate suite exposes the defect on the base.
+                repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
+                guard().map_err(checked)?;
+                runtime
+                    .block_on(run_minutes(
+                        seed,
+                        tests,
+                        CHECK_DEADLINE,
+                        cancel.child_token(),
+                    ))
+                    .exit
+                    == 1
+            } else {
+                false
+            };
+            if cancel.is_cancelled() {
+                return Err(MinutesError::Interrupted);
+            }
+            let evidence = MinutesEvidence {
+                candidate,
+                diff,
+                exit: report.exit,
+                output: report.summary,
+            };
+            let qualified = report.accepted && red;
+            if peer.is_some() {
+                checkpoint(&mut history, &|s| {
+                    s.qa = Some(evidence.clone());
+                    s.qualified = qualified;
+                })?;
+            }
+            (evidence, qualified)
+        };
+        let roles = if let Some(peer) = peer {
+            let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
+            if !stage.claimed {
+                verify_candidate(
+                    &repo,
+                    &history,
+                    &Evaluation {
+                        implementer,
+                        reviewer,
+                        evidence: &evidence,
+                        gate: None,
+                        decision: None,
+                    },
+                )?;
+                guard().map_err(checked)?;
+                checkpoint(&mut history, &|s| s.claimed = true)?;
+                let (review, edits) = dispatch(&history, peer, reviewer, "inspect", candidate, 2)?;
+                if !edits.is_empty() {
+                    return Err(MinutesError::State);
+                }
+                checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
+            }
+            let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
+            let review = stage.review.clone().ok_or(MinutesError::Interrupted)?;
+            Some(Box::new(forgecrade_t3::MinutesProof {
+                author: stage.author.clone(),
+                review,
+            }))
         } else {
             None
-        };
-        let evidence = MinutesEvidence {
-            candidate,
-            diff,
-            exit: report.exit,
-            output: report.summary,
         };
         let evaluation = Evaluation {
             implementer,
@@ -476,11 +619,11 @@ impl Minutes {
         journal::still_current(&self.root, &history)?;
         verify_candidate(&repo, &history, &evaluation)?;
         guard().map_err(checked)?;
+        let evaluated_at = history.checkpoint.take().map_or_else(now, |s| Ok(s.at))?;
         history.events.push(Event::Evaluated {
-            at: now()?,
+            at: evaluated_at,
             evidence,
-            passed: report.accepted
-                && red
+            passed: qualified
                 && roles
                     .as_ref()
                     .is_none_or(|r| r.review.receipt.output() == format!("APPROVE {candidate}")),
@@ -633,6 +776,23 @@ pub(crate) fn now() -> Result<u64, MinutesError> {
     u64::try_from(duration.as_millis()).map_err(|_| MinutesError::State)
 }
 
+fn change_digests(code: &[u8], tests: &[u8]) -> Result<[Digest; 2], MinutesError> {
+    for data in [code, tests] {
+        if data.is_empty()
+            || data.len() > 6000
+            || !data
+                .iter()
+                .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\t'))
+        {
+            return Err(MinutesError::State);
+        }
+    }
+    Ok([
+        Digest::from_bytes(Sha256::digest(code).into()),
+        Digest::from_bytes(Sha256::digest(tests).into()),
+    ])
+}
+
 fn hash(bytes: &[u8]) -> String {
     Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
 }
@@ -755,6 +915,29 @@ mod tests {
             at: 1,
             offline: true,
         });
+        let mut interrupted = history.clone();
+        interrupted.checkpoint = Some(Box::new(crate::MinutesCheckpoint {
+            run: project.run,
+            author: roles.author.clone(),
+            changes: change_digests(b"module", b"tests")?,
+            candidate: Some(candidate),
+            qa: Some(MinutesEvidence {
+                candidate,
+                diff: "fixture".into(),
+                exit: 0,
+                output: String::new(),
+            }),
+            qualified: true,
+            claimed: true,
+            review: Some(roles.review.clone()),
+            at: 6,
+        }));
+        journal::save(&root, &interrupted)?;
+        let veto = Minutes::open(&root)?.view();
+        assert_eq!(veto.status, MinutesStatus::Failed);
+        assert!(veto.gate.is_none() && !veto.offline_recovery);
+        assert_eq!(veto.veto.unwrap().reason, Some(crate::VetoReason::Tests));
+        assert_eq!(journal::load(&root)?, Some(interrupted));
         history.events.push(Event::Evaluated {
             roles: Some(Box::new(roles)),
             at: 6,
@@ -793,6 +976,62 @@ mod tests {
             *passed = true;
         }
         assert!(history.phase().is_err());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires confined T3 0.1.16 and adjacent sidecar"]
+    async fn checkpointed_roles_resume_without_repeating_dispatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+        let peer = forgecrade_t3::OfflineCheck::prepare(bundle.into(), &CancellationToken::new())
+            .await
+            .map_err(|_| "prepare")?;
+        tokio::task::spawn_blocking(move || -> Result<(), MinutesError> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("minutes");
+            let project = Minutes::open(&root)?.register()?.project.unwrap();
+            let rt = Handle::current();
+            let mut original = None;
+            for step in 0..3 {
+                let cancel = CancellationToken::new();
+                let result =
+                    Minutes::open(&root)?.execute(project, &cancel, &rt, Some(&peer), || {
+                        if let Some(record) = journal::load(&root).unwrap()
+                            && let Some(s) = record.checkpoint
+                            && match step {
+                                0 => s.candidate.is_none(),
+                                1 => s.qa.is_some() && !s.claimed,
+                                _ => s.review.is_some(),
+                            }
+                        {
+                            cancel.cancel();
+                        }
+                    });
+                assert!(matches!(result, Err(MinutesError::Interrupted)));
+                let record = journal::load(&root)?.unwrap();
+                let stage = record.checkpoint.unwrap();
+                assert_eq!(
+                    stage.author,
+                    *original.get_or_insert_with(|| stage.author.clone())
+                );
+                assert_eq!(stage.review.is_some(), step == 2);
+                let view = Minutes::open(&root)?.view();
+                assert!(view.offline_recovery && view.gate.is_none());
+            }
+            let view = Minutes::open(&root)?.execute(
+                project,
+                &CancellationToken::new(),
+                &rt,
+                Some(&peer),
+                || {},
+            )?;
+            assert_eq!(view.status, MinutesStatus::Review);
+            assert_eq!(view, Minutes::open(&root)?.view());
+            Ok(())
+        })
+        .await??;
         Ok(())
     }
 
