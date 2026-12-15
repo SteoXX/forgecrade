@@ -70,3 +70,13 @@ Le 95 catture all'avvio della migrazione comprendono le immagini di `CAPTURE=1`,
 Le catture native WebKitGTK sotto Xvfb mostrano Progetti Git e Console con gli stessi colori, marchio e struttura del riferimento. La Console conserva il grafo con rami paralleli e la tabella delle run. Nella finestra stretta passa a due colonne di nodi e impila la navigazione. Invoice mantiene lista, inspector, prove e gate. I riferimenti in chiaro e scuro sono stati esaminati anche a 520 × 650 pixel.
 
 La WebView ha reso la finestra Progetti a 1280 × 820 pixel con scala 1 e a 1040 × 920 pixel con scala GTK 2, corrispondenti a 520 × 460 pixel logici in quest'ultimo caso. Il cambio di tema ha prodotto i valori del fondo previsti. Ctrl+K apre la ricerca con il campo a fuoco ed Escape la chiude. Durante la prova il processo desktop non risultava in ascolto su TCP. Il controllo non qualifica Windows, macOS, lettori di schermo o l'intero insieme di interazioni e formati.
+
+### Test nativo ripetibile
+
+Su Linux, con WebKitGTK, GTK3, Git, `xvfb-run`, `xauth` e `xdotool` disponibili, eseguire dalla root del workspace.
+
+```sh
+cargo test --locked -p forgecrade-desktop --test native -- --ignored
+```
+
+La prova crea un display Xvfb dedicato con autorizzazione privata. I controlli di input sono vincolati al PID e alle dimensioni della finestra ForgeCrade. La prova registra e avvia Atlas Toy dalla WebView, verifica che l'apertura del dialog GTK non abbia già consumato il gate e conferma l'approvazione da tastiera. Conclusa l'operazione, termina il solo processo di prova e riapre il registro per verificare sei eventi e il riferimento alla decisione esatta. La sessione usa dati sintetici e non conserva schermate. Il test copre l'approvazione e la riapertura dello stato su Linux. La chiusura dalla barra del window manager richiede una prova separata.

@@ -38,13 +38,16 @@ fn native_atlas_approval() -> TestResult<()> {
 
     // These clicks address the native window at its fixed 1280 × 820 logical size.
     // The title and process predicates above and the geometry check fence the coordinates.
-    display.click(window, 403, 34)?; // Fixture
-    display.click(window, 230, 99)?; // Atlas Toy
-    display.click(window, 503, 405)?; // Registra Atlas Toy
-    wait_for_stage(&mut desktop, &journal, "registered")?;
+    wait_for_stage_after(&mut desktop, &journal, "registered", || {
+        // X11 can map the window before WebKit has attached the click handlers.
+        display.click(window, 403, 34)?; // Fixture
+        display.click(window, 230, 99)?; // Atlas Toy
+        display.click(window, 503, 405) // Registra Atlas Toy
+    })?;
 
-    display.click(window, 470, 409)?; // Avvia il task
-    wait_for_stage(&mut desktop, &journal, "awaiting_approval")?;
+    wait_for_stage_after(&mut desktop, &journal, "awaiting_approval", || {
+        display.click(window, 470, 409) // Avvia il task
+    })?;
 
     display.click(window, 510, 701)?; // Approva risultato
     let modal = wait_for("GTK confirmation for the Atlas approval", || {
@@ -171,11 +174,21 @@ impl IsolatedDisplay {
     }
 
     fn xdotool(&self, args: &[&str]) -> TestResult<Output> {
-        Ok(self
+        let mut child = self
             .on_display("xdotool")
             .args(args)
-            .output()
-            .map_err(|error| io::Error::new(error.kind(), "cannot run xdotool"))?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| io::Error::new(error.kind(), "cannot run xdotool"))?;
+        if let Err(error) = wait_for("xdotool operation on the isolated display", || {
+            Ok(child.try_wait()?)
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(child.wait_with_output()?)
     }
 
     fn visible_window(&self, pid: u32, title: &str) -> TestResult<Option<u32>> {
@@ -220,7 +233,6 @@ impl IsolatedDisplay {
     fn click(&self, window: u32, x: u16, y: u16) -> TestResult<()> {
         let output = self.xdotool(&[
             "mousemove",
-            "--sync",
             "--window",
             &window.to_string(),
             &x.to_string(),
@@ -366,5 +378,25 @@ fn wait_for_stage(desktop: &mut Desktop, journal: &Path, expected: &str) -> Test
     wait_for(expected, || {
         desktop.running()?;
         Ok((stage(journal)?.as_deref() == Some(expected)).then_some(()))
+    })
+}
+
+fn wait_for_stage_after(
+    desktop: &mut Desktop,
+    journal: &Path,
+    expected: &str,
+    mut action: impl FnMut() -> TestResult<()>,
+) -> TestResult<()> {
+    let mut next_retry = Instant::now();
+    wait_for(expected, || {
+        desktop.running()?;
+        if stage(journal)?.as_deref() == Some(expected) {
+            return Ok(Some(()));
+        }
+        if Instant::now() >= next_retry {
+            action()?;
+            next_retry = Instant::now() + Duration::from_secs(1);
+        }
+        Ok(None)
     })
 }
