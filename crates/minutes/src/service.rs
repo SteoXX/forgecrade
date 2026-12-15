@@ -650,6 +650,32 @@ impl Minutes {
             }
             Ok::<_, MinutesError>((owner, proof, edits))
         };
+        // The workflow save and directory removal are distinct durable
+        // boundaries. A restart in between must re-fence the original owner
+        // and compare the saved result before deleting anything or advancing.
+        if let Some(stage) = &history.checkpoint {
+            let retire = |id, role: &str, sha, saved: &forgecrade_t3::RoleProof| {
+                let pending = self.root.join(format!("pending-{id}"));
+                if pending.try_exists()? {
+                    let (_owner, proof, _) = consume(&history, id, role, sha)?;
+                    if proof != *saved {
+                        return Err(MinutesError::State);
+                    }
+                    guard().map_err(checked)?;
+                    fs::remove_dir_all(pending)?;
+                }
+                Ok::<_, MinutesError>(())
+            };
+            retire(implementer, "minutes", project.base, &stage.author)?;
+            if let Some(review) = &stage.review {
+                retire(
+                    reviewer,
+                    "inspect",
+                    stage.candidate.ok_or(MinutesError::State)?,
+                    review,
+                )?;
+            }
+        }
         let changes_path = self.root.join("author-changes-v1.json");
         if let Some(peer) = peer
             && history.checkpoint.is_none()
@@ -697,6 +723,7 @@ impl Minutes {
                 at: now()?,
             }));
             journal::save(&self.root, &history)?;
+            guard().map_err(checked)?;
             fs::remove_dir_all(self.root.join(format!("pending-{implementer}")))?;
         }
         let candidate = if let Some(candidate) =
@@ -827,6 +854,7 @@ impl Minutes {
             if stage.claimed && stage.review.is_none() {
                 let (_owner, review, _) = consume(&history, reviewer, "inspect", candidate)?;
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
+                guard().map_err(checked)?;
                 fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
             } else if !stage.claimed {
                 verify_candidate(
@@ -891,6 +919,7 @@ impl Minutes {
                     return Err(MinutesError::State);
                 }
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
+                guard().map_err(checked)?;
                 fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
             }
             let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
@@ -1430,6 +1459,9 @@ mod tests {
                     });
                 assert!(matches!(result, Err(MinutesError::Interrupted)));
                 let record = journal::load(&root)?.unwrap();
+                if step == 0 || step == 9 {
+                    assert_blocked(if step == 0 { implementer } else { reviewer })?;
+                }
                 if matches!(step, 0 | 2 | 6) {
                     let mut expired = Minutes::open(&root)?;
                     expired.clock = Some(u64::MAX);
@@ -1478,6 +1510,8 @@ mod tests {
                 || {},
             )?;
             assert_eq!(view.status, MinutesStatus::Review);
+            assert!(!root.join(format!("pending-{implementer}")).exists());
+            assert!(!root.join(format!("pending-{reviewer}")).exists());
             assert_eq!(view, Minutes::open(&root)?.view());
 
             // Fail the actual attestation write on both turns. A receipt alone
