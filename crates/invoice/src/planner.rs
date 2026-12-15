@@ -138,6 +138,10 @@ impl Invoice {
         let Some(gate) = &plan.gate else {
             return Ok(None);
         };
+        if plan.seed.runtime.is_some() || plan.status == Status::Integrated {
+            let diff = self.repo()?.diff(&plan)?;
+            return Ok((self.snapshot()?.as_ref() == Some(&plan)).then_some(diff));
+        }
         if plan.status != Status::AwaitingApproval || plan.paused || self.now()? >= gate.expires_at
         {
             return Ok(None);

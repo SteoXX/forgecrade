@@ -209,7 +209,13 @@ pub(crate) fn Invoice(
         let key = plan
             .read()
             .as_ref()
-            .filter(|current| current.status == Status::AwaitingApproval)
+            .filter(|current| {
+                current.seed.runtime.is_some()
+                    || matches!(
+                        current.status,
+                        Status::Integrated | Status::AwaitingApproval
+                    )
+            })
             .and_then(|current| current.gate.as_ref().map(|gate| gate.id.to_string()));
         let _ = revision();
         let show = tab() == Tab::Review;

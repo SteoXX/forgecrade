@@ -44,6 +44,12 @@ fn approved_wave_publishes_exactly_one_private_ref_and_replays() {
     let other = fixture(root.path()).unwrap();
     let completed = other.decide(response.clone()).unwrap();
     assert_eq!(completed.status, Status::Integrated);
+    let audit = invoice.audit().unwrap();
+    assert_eq!(
+        fixture(root.path()).unwrap().diff().unwrap().as_ref(),
+        Some(&diff)
+    );
+    assert_eq!(invoice.audit().unwrap(), audit);
     let repo = root.path().join("invoice/repo");
     assert_eq!(
         git(&repo, &["show", &format!("{}:total.txt", Destination::REF)]).unwrap(),

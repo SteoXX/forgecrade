@@ -750,9 +750,54 @@ impl Repository {
         })
     }
 
+    fn verify_history(&self, plan: &Plan) -> Result<()> {
+        self.validate_metadata()?;
+        let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;
+        let check = |sha: Oid| -> Result<()> {
+            verified(object(&self.path, &sha.to_string(), "commit")?.0 == sha)?;
+            object(&self.path, &format!("{sha}^{{tree}}"), "tree")?;
+            Ok(())
+        };
+        check(gate.base_sha)?;
+        if let Some(sha) = plan.integrated_sha {
+            check(sha)?;
+        }
+        if let Some(sha) = gate.candidate_sha {
+            check(sha)?;
+        }
+        for source in &gate.sources {
+            check(source.sha)?;
+            let label = file(plan, source.task);
+            let (_, bytes) = object(&self.path, &format!("{}:{label}", source.sha), "blob")?;
+            verified(numeric(&bytes)? == source.task.expected())?;
+            let review = plan
+                .reviews
+                .iter()
+                .find(|r| {
+                    r.task == source.task && r.attempt == source.attempt && r.sha == source.sha
+                })
+                .ok_or(InvoiceError::Repository)?;
+            verified(review.passed()? && review.parents == source.parents)?;
+            if let Some(turn) = &review.turn {
+                verified(
+                    turn.input_sha
+                        == oid(&read(
+                            &self.path,
+                            &["show", "-s", "--format=%P", &source.sha.to_string()],
+                        )?)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn diff(&self, plan: &Plan) -> Result<String> {
         use std::fmt::Write as _;
-        self.verify(plan, true)?;
+        if plan.seed.runtime.is_some() || plan.status == crate::Status::Integrated {
+            self.verify_history(plan)?;
+        } else {
+            self.verify(plan, true)?;
+        }
         let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;
         let mut diff = String::new();
         for source in &gate.sources {
@@ -775,6 +820,12 @@ impl Repository {
                 &["show", "-s", "--format=%P", &previous.sha.to_string()],
             )?)?;
             let label = file(plan, source.task);
+            if plan.seed.runtime.is_some() || plan.status == crate::Status::Integrated {
+                let prior = files(&self.path, parent)?;
+                if let Some((_, blob)) = prior.iter().find(|(name, _)| name == label) {
+                    numeric(&object(&self.path, &blob.to_string(), "blob")?.1)?;
+                }
+            }
             let section = read(
                 &self.path,
                 &[
@@ -796,7 +847,11 @@ impl Repository {
             diff.push('\n');
             verified(diff.len() <= MAX_OUTPUT)?;
         }
-        self.verify(plan, true)?;
+        if plan.seed.runtime.is_some() || plan.status == crate::Status::Integrated {
+            self.verify_history(plan)?;
+        } else {
+            self.verify(plan, true)?;
+        }
         Ok(diff)
     }
 
