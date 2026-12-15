@@ -341,6 +341,7 @@ const fn hold_label(reason: WorkHold) -> &'static str {
         WorkHold::Auth => "Autenticazione non disponibile.",
         WorkHold::Provider => "Provider non disponibile.",
         WorkHold::Conflict => "Conflitto. Le evidenze restano disponibili.",
+        WorkHold::Stopping => "Arresto richiesto. In attesa della terminazione.",
         WorkHold::Stopped => "Sospensione registrata.",
         WorkHold::Exhausted => "Budget delle correzioni esaurito.",
         WorkHold::Expired => "Approvazione scaduta.",

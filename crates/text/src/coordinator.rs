@@ -587,11 +587,23 @@ impl TextWorkflow {
                 .blocking(move |this| {
                     let _owner = owner;
                     let view = this.read(scope)?;
-                    if matches!(
-                        phase(scope, &view)?,
-                        ApprovalPhase::Running | ApprovalPhase::Approved(_)
-                    ) {
-                        this.append_step(scope, WorkStep::Hold { reason })?;
+                    match phase(scope, &view)? {
+                        ApprovalPhase::Paused {
+                            reason: WorkHold::Stopping,
+                            ..
+                        } => {
+                            // Only the owner can acknowledge after execute has joined its checks.
+                            this.append_step(
+                                scope,
+                                WorkStep::Hold {
+                                    reason: WorkHold::Stopped,
+                                },
+                            )?;
+                        }
+                        ApprovalPhase::Running | ApprovalPhase::Approved(_) => {
+                            this.append_step(scope, WorkStep::Hold { reason })?;
+                        }
+                        _ => {}
                     }
                     Ok(())
                 })

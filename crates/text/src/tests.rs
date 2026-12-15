@@ -329,8 +329,19 @@ async fn durable_pause_is_scoped_to_the_launched_run() -> Result<()> {
         run: scope.run,
     };
     let paused = worker.apply(scope.root, pause, token).await?;
-    assert_eq!(workflow(scope, &paused)?.reason(), Some(WorkHold::Stopped));
+    assert_eq!(workflow(scope, &paused)?.reason(), Some(WorkHold::Stopping));
     assert!(matches!(worker.running(scope), Err(TextError::Stopped)));
+    let control = crate::coordinator::Control {
+        scope,
+        owner: std::sync::Arc::new(_owner),
+        cancel: CancellationToken::new(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+    };
+    worker.hold(&control, WorkHold::Stopped).await?;
+    assert_eq!(
+        workflow(scope, &worker.read(scope)?)?.reason(),
+        Some(WorkHold::Stopped)
+    );
     Ok(())
 }
 

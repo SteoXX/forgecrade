@@ -321,7 +321,7 @@ impl Replay {
                 advance_work(
                     run,
                     &WorkStep::Hold {
-                        reason: WorkHold::Stopped,
+                        reason: WorkHold::Stopping,
                     },
                     at,
                 )

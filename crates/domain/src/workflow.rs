@@ -237,6 +237,8 @@ pub enum WorkHold {
     Provider,
     /// Git inputs conflicted.
     Conflict,
+    /// Dispatch is fenced while the worker is terminating.
+    Stopping,
     /// Explicit operator stop.
     Stopped,
     /// Corrections exhausted.
@@ -699,6 +701,13 @@ pub(crate) fn advance_work(run: &mut IntakeRun, step: &WorkStep, at: u64) -> Res
     match step {
         WorkStep::Hold { reason } => {
             flow.phase = match flow.phase {
+                ApprovalPhase::Paused {
+                    reason: WorkHold::Stopping,
+                    gate: None,
+                } if *reason == WorkHold::Stopped => ApprovalPhase::Paused {
+                    reason: WorkHold::Stopped,
+                    gate: None,
+                },
                 ApprovalPhase::Approved(gate) if *reason == WorkHold::Ambiguous => {
                     ApprovalPhase::DeliveryUncertain(gate)
                 }
