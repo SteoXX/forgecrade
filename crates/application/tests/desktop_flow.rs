@@ -1234,10 +1234,7 @@ async fn window_reopens_its_own_intent_and_retries_without_a_second_start() {
         .execute(Command::Register(repo.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        client.execute(Command::Register(repo)).await.unwrap(),
-        initial
-    );
+    assert_eq!(client.register_or_select(repo).await.unwrap(), initial);
     let id = initial.selected.as_ref().unwrap().id;
     let version = initial.selected.as_ref().unwrap().version;
     {

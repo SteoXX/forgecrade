@@ -94,7 +94,11 @@ impl Session {
         Ok(repo)
     }
 
-    pub(super) fn navigate(&mut self, command: Command) -> Result<Snapshot, AppError> {
+    pub(super) fn navigate(
+        &mut self,
+        command: Command,
+        reopen: bool,
+    ) -> Result<Snapshot, AppError> {
         let mut selected = self.selected;
         match command {
             Command::Refresh => (),
@@ -124,7 +128,11 @@ impl Session {
                         return Err(AppError::Git);
                     }
                     match self.store.project_directory(record.id)? {
-                        Some(path) if path == repo.path() => {}
+                        Some(path) if path == repo.path() => {
+                            if !reopen {
+                                return Err(AppError::Stale);
+                            }
+                        }
                         Some(_) => return Err(AppError::Git),
                         None => self.store.attach_project_directory(
                             record.id,

@@ -309,8 +309,20 @@ impl Client {
 
     /// Read, register, select, or inspect a backup. Mutations need a visible revision.
     pub async fn execute(&self, command: Command) -> Result<Snapshot, AppError> {
+        self.navigate(command, false).await
+    }
+
+    /// Reopen an identical desktop registration after a lost response. The repository
+    /// identity, canonical directory and project scope must still match.
+    pub async fn register_or_select(&self, directory: PathBuf) -> Result<Snapshot, AppError> {
+        self.navigate(Command::Register(directory), true).await
+    }
+
+    async fn navigate(&self, command: Command, reopen: bool) -> Result<Snapshot, AppError> {
         let changed = !matches!(command, Command::Refresh);
-        let mut snapshot = self.blocking(move |state| state.navigate(command)).await?;
+        let mut snapshot = self
+            .blocking(move |state| state.navigate(command, reopen))
+            .await?;
         if let Some(selected) = snapshot
             .selected
             .as_ref()

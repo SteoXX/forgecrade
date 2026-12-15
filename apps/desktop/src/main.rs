@@ -527,6 +527,8 @@ async fn execute(
     };
     let result = if let Some(scope) = request.scope {
         send_window(&client, scope, request).await
+    } else if let Command::Register(directory) = request.command {
+        client.register_or_select(directory).await
     } else {
         client.execute(request.command).await
     };
