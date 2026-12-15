@@ -958,3 +958,63 @@ fn native_inert_restore() -> TestResult<()> {
     assert_eq!(runtime.block_on(client.atlas_workspace())?, before);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_atlas_expiry_preserves_keyboard_position() -> TestResult<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    for outside in [false, true] {
+        let arena = tempfile::tempdir()?;
+        let root = arena.path();
+        let display = IsolatedDisplay::start(root)?;
+        let state = root.join("data/forgecrade/state");
+        let client = runtime.block_on(Client::open_at(state.clone()))?;
+        let registered = runtime.block_on(client.task_register())?;
+        let TaskTransition::Registered { base_sha, .. } = registered.events[0].transition else {
+            return Err("registration".into());
+        };
+        let ready = runtime.block_on(client.task_start(base_sha))?;
+        let TaskTransition::AwaitingApproval { gate, .. } = &ready.events[4].transition else {
+            return Err("review".into());
+        };
+        drop(client);
+        // Replay the historical timeline into a fresh append-only store.
+        let shift = gate.expires_at - ready.events[4].at - 8000;
+        let db = state.join("forgecrade.sqlite");
+        let original = root.join("original.sqlite");
+        fs::rename(&db, &original)?;
+        drop(forgecrade_persistence::Store::open(&db)?);
+        {
+            let conn = Connection::open(&db)?;
+            conn.execute(
+                "ATTACH DATABASE ?1 AS original",
+                [original.to_str().ok_or("path")?],
+            )?;
+            let count=conn.execute("INSERT INTO main.task_events(sequence,body,key,hash)
+                SELECT sequence,CASE WHEN json_extract(body,'$.status')='awaiting_approval'
+                THEN json_set(body,'$.at',json_extract(body,'$.at')-?1,'$.gate.expiresAt',json_extract(body,'$.gate.expiresAt')-?1)
+                ELSE json_set(body,'$.at',json_extract(body,'$.at')-?1) END,key,hash
+                FROM original.task_events ORDER BY sequence",[i64::try_from(shift)?])?;
+            assert_eq!(count, 5);
+        }
+        let mut desktop = Desktop::launch(&display, root, Some("atlas"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 403, 34)?;
+        display.click(window, 230, 99)?;
+        observed(&mut desktop, root, "review")?;
+        if outside {
+            for _ in 0..3 {
+                display.focus_and_key(window, "shift+Tab")?;
+            }
+            observed(&mut desktop, root, "outside")?;
+        } else {
+            observed(&mut desktop, root, "expired")?;
+            display.focus_and_key(window, "Tab")?;
+            observed(&mut desktop, root, "advanced")?;
+        }
+        desktop.stop()?;
+        let client = runtime.block_on(Client::open_at(state))?;
+        assert_eq!(runtime.block_on(client.task_snapshot())?.events.len(), 5);
+    }
+    Ok(())
+}

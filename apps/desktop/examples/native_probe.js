@@ -39,6 +39,18 @@ setInterval(() => {
         }
         if (contains('status','Nessuna sessione riavviata')) report('restored')
     }
+    const atlas = button('Approva risultato')
+    const refresh = document.querySelector('[aria-label="Rileggi task"]')
+    if (atlas && !atlas.disabled && !seen.has('review')) {
+        atlas.focus()
+        if (document.activeElement === atlas) report('review')
+    }
+    const notice = contains('status','Approvazione scaduta')
+    if (visible(document.querySelector('pre.diff.evidence')) && notice && !atlas) {
+        if (document.activeElement === notice) report('expired')
+        if (refresh && document.activeElement === refresh) report('outside')
+        if (seen.has('expired') && document.activeElement !== notice && document.activeElement !== document.body) report('advanced')
+    }
     const diff = button('Diff del candidato')
     if (diff && !seen.has('diff')) {
         seen.add('diff')

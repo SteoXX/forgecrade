@@ -61,11 +61,12 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: Exercise Atlas approval in a private native Xvfb session
         run: cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_approval -- --ignored --exact
-      - name: Verify native planner recovery without a provider
+      - name: Verify planner recovery, history and gate expiry without a provider
         run: |
           cargo build -p forgecrade-desktop --example native_probe --all-features --locked
           cargo test -p forgecrade-desktop --test native --all-features --locked native_planner_recovery -- --ignored --exact
           cargo test -p forgecrade-desktop --test native --all-features --locked native_inert_restore -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_expiry_preserves_keyboard_position -- --ignored --exact
       - name: Test documentation examples
         run: cargo test --workspace --doc --all-features --locked
       - name: Test workspace with Nextest

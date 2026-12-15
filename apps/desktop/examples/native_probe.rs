@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Some(client)
         }
-        "minutes" | "history" | "planning" | "restore" => None,
+        "minutes" | "history" | "planning" | "restore" | "atlas" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
