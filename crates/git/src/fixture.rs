@@ -350,6 +350,86 @@ impl IsolatedRepository {
         Ok(worktree)
     }
 
+    /// Reconcile an interrupted checkout of the exact authorized input.
+    pub fn checkout_or_verify(
+        &self,
+        id: Uuid,
+        input: &str,
+        guard: &impl Fn() -> Result<(), GitError>,
+    ) -> Result<Worktree, GitError> {
+        if self.run_root.join(id.to_string()).try_exists()? {
+            let _owner = self.lock()?;
+            self.verify_worktree(id, input, input)
+        } else {
+            self.checkout_guarded(id, input, guard)
+        }
+    }
+
+    /// Complete only the missing edits from a retained, full-file authorization.
+    /// No other workspace bytes or alternate parents are accepted.
+    pub fn reconcile_edits(
+        &self,
+        id: Uuid,
+        input: &str,
+        node: &str,
+        edits: &[Edit<'_>],
+        guard: &impl Fn() -> Result<(), GitError>,
+    ) -> Result<GitEvidence, GitError> {
+        let reference = attempt_ref(id);
+        if !self.run_root.join(id.to_string()).try_exists()? {
+            if crate::read_archive_ref(&self.repository, &reference)?.is_some() {
+                return Err(GitError::Unverified);
+            }
+            self.checkout_guarded(id, input, guard)?;
+        }
+        let _owner = self.lock()?;
+        let tree = self.read_worktree(id, input)?;
+        let paths = edits.iter().map(|edit| edit.path).collect::<BTreeSet<_>>();
+        let names = workspace_paths(tree.path(), tree.path())?;
+        if edits.is_empty()
+            || edits.len() > 16
+            || paths.len() != edits.len()
+            || names.len() != paths.len()
+            || names.iter().any(|name| !paths.contains(name.as_str()))
+        {
+            return Err(GitError::Unverified);
+        }
+        let originals = self.repository.read_flat(
+            input,
+            &edits.iter().map(|edit| edit.path).collect::<Vec<_>>(),
+        )?;
+        let mut pending = Vec::new();
+        for (edit, original) in edits.iter().zip(originals) {
+            validate_relative_path(edit.path)?;
+            if edit.text.len() as u64 > CHANGE_LIMIT
+                || edit.text.contains('\0')
+                || digest(&original) != edit.before
+            {
+                return Err(GitError::Unverified);
+            }
+            let bytes = working_file(tree.path(), edit.path, CHANGE_LIMIT)?;
+            if bytes == original {
+                pending.push(edit);
+            } else if bytes != edit.text.as_bytes() {
+                return Err(GitError::Unverified);
+            }
+        }
+        if let Some(sha) = crate::read_archive_ref(&self.repository, &reference)? {
+            if !pending.is_empty() || self.repository.parents(&sha)? != [input] {
+                return Err(GitError::Unverified);
+            }
+            self.verify_worktree(id, input, &sha)?;
+            return Ok(GitEvidence {
+                attempt_id: id,
+                sha,
+            });
+        }
+        for edit in pending {
+            Self::replace_edit(&tree, edit, guard)?;
+        }
+        self.record_checked(&tree, node, &paths.into_iter().collect::<Vec<_>>(), guard)
+    }
+
     /// Verify a recorded checkout and the bytes of its full candidate commit.
     pub fn verify_worktree(
         &self,
@@ -411,20 +491,29 @@ impl IsolatedRepository {
             }
         }
         for edit in edits {
-            let path = tree.path.join(edit.path);
-            let parent = canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
-            let mut staging = NamedTempFile::new_in(parent)?;
-            let previous = regular(&path, CHANGE_LIMIT)?;
-            staging.as_file().set_permissions(previous.permissions())?;
-            staging.write_all(edit.text.as_bytes())?;
-            staging.as_file().sync_all()?;
-            if digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before {
-                return Err(GitError::Unverified);
-            }
-            guard()?;
-            staging.persist(path).map_err(|error| error.error)?;
+            Self::replace_edit(&tree, edit, guard)?;
         }
         self.record_checked(&tree, node, &names.into_iter().collect::<Vec<_>>(), guard)
+    }
+
+    fn replace_edit(
+        tree: &Worktree,
+        edit: &Edit<'_>,
+        guard: &impl Fn() -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
+        let path = tree.path.join(edit.path);
+        let parent = canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
+        let mut staging = NamedTempFile::new_in(parent)?;
+        let previous = regular(&path, CHANGE_LIMIT)?;
+        staging.as_file().set_permissions(previous.permissions())?;
+        staging.write_all(edit.text.as_bytes())?;
+        staging.as_file().sync_all()?;
+        if digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before {
+            return Err(GitError::Unverified);
+        }
+        guard()?;
+        staging.persist(path).map_err(|error| error.error)?;
+        Ok(())
     }
 
     /// Commit already-written confined fixture outputs using a separate index.

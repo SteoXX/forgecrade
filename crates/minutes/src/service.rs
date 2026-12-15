@@ -358,7 +358,7 @@ impl Minutes {
             stage.at = now()?;
             journal::save(&self.root, history)
         };
-        let author = if recovering {
+        let author = if peer.is_some() {
             None
         } else {
             Some(
@@ -479,12 +479,6 @@ impl Minutes {
             repo.verify_worktree(implementer, project.base.as_str(), candidate.as_str())?;
             candidate
         } else {
-            let author = match author {
-                Some(work) => work,
-                None => {
-                    repo.verify_worktree(implementer, project.base.as_str(), project.base.as_str())?
-                }
-            };
             let restored: [String; 2];
             let (implementation, regression) = if let Some(stage) = &history.checkpoint {
                 restored = serde_json::from_slice(&read_bytes(&changes_path, 131072)?)
@@ -510,14 +504,21 @@ impl Minutes {
                     text: regression,
                 },
             ];
-            let result = repo
-                .record_guarded(
-                    &author,
-                    "Implement minute formatting and tests",
+            let message = "Implement minute formatting and tests";
+            let result = match author {
+                Some(work) => repo.record_guarded(&work, message, &edits, &guard),
+                None => repo.reconcile_edits(
+                    implementer,
+                    project.base.as_str(),
+                    message,
                     &edits,
                     &guard,
-                )
-                .map_err(checked)?;
+                ),
+            }
+            .map_err(checked)?;
+            if peer.is_some() {
+                guard().map_err(checked)?;
+            }
             let candidate = result.sha.parse::<Sha>().map_err(|_| MinutesError::State)?;
             if peer.is_some() {
                 checkpoint(&mut history, &|stage| stage.candidate = Some(candidate))?;
@@ -545,8 +546,12 @@ impl Minutes {
             repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
             (evidence.clone(), stage.qualified)
         } else {
-            repo.checkout_guarded(reviewer, candidate.as_str(), &guard)
-                .map_err(checked)?;
+            if recovering {
+                repo.checkout_or_verify(reviewer, candidate.as_str(), &guard)
+            } else {
+                repo.checkout_guarded(reviewer, candidate.as_str(), &guard)
+            }
+            .map_err(checked)?;
             guard().map_err(checked)?;
             let report = runtime.block_on(run_minutes(
                 module,
@@ -1023,15 +1028,36 @@ mod tests {
             let project = Minutes::open(&root)?.register()?.project.unwrap();
             let rt = Handle::current();
             let mut original = None;
-            for step in 0..3 {
+            for step in 0..10 {
+                let qa_calls = std::cell::Cell::new(0);
                 let cancel = CancellationToken::new();
                 let result =
                     Minutes::open(&root)?.execute(project, &cancel, &rt, Some(&peer), || {
                         if let Some(record) = journal::load(&root).unwrap()
                             && let Some(s) = record.checkpoint
+                            && let Event::Started {
+                                implementer,
+                                reviewer,
+                                ..
+                            } = &record.events[0]
                             && match step {
                                 0 => s.candidate.is_none(),
-                                1 => s.qa.is_some() && !s.claimed,
+                                1 => root.join(implementer.to_string()).is_dir(),
+                                2 => fs::read(root.join(implementer.to_string()).join(NAMES[0]))
+                                    .is_ok_and(|bytes| bytes != SEED),
+                                3 => fs::read(root.join(implementer.to_string()).join(NAMES[1]))
+                                    .is_ok_and(|bytes| bytes != SEED_TEST),
+                                4 => root
+                                    .join("repo/.git/refs/forgecrade/attempts")
+                                    .join(implementer.to_string())
+                                    .is_file(),
+                                5 => s.candidate.is_some(),
+                                6 => root.join(reviewer.to_string()).is_dir(),
+                                7 => {
+                                    qa_calls.set(qa_calls.get() + 1);
+                                    qa_calls.get() == 2
+                                }
+                                8 => s.qa.is_some() && !s.claimed,
                                 _ => s.review.is_some(),
                             }
                         {
@@ -1045,7 +1071,9 @@ mod tests {
                     stage.author,
                     *original.get_or_insert_with(|| stage.author.clone())
                 );
-                assert_eq!(stage.review.is_some(), step == 2);
+                assert_eq!(stage.review.is_some(), step == 9);
+                assert_eq!(stage.candidate.is_some(), step >= 5);
+                assert_eq!(stage.qa.is_some(), step >= 8);
                 let view = Minutes::open(&root)?.view();
                 assert!(view.offline_recovery && view.gate.is_none());
             }
