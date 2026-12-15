@@ -306,6 +306,16 @@ impl Client {
                 }
             }
         }
+        if !changed {
+            let observed = snapshot.selected.as_ref().map(|view| view.id);
+            self.blocking(move |state| {
+                if state.selected != observed {
+                    return Err(AppError::Stale);
+                }
+                Ok(())
+            })
+            .await?;
+        }
         if changed {
             self.changed();
         }

@@ -496,6 +496,10 @@ async fn observe(
             let revision = *epoch.peek();
             if let Ok(updated) = client.execute(Command::Refresh).await
                 && revision == *epoch.peek()
+                && snapshot.peek().as_ref().is_some_and(|current| {
+                    current.selected.as_ref().map(|view| view.id)
+                        == updated.selected.as_ref().map(|view| view.id)
+                })
                 && !matches!(*status.peek(), LocalStatus::Error(_))
             {
                 reconcile_snapshot(snapshot, updated);
