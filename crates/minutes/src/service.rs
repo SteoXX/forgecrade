@@ -36,6 +36,8 @@ pub struct Minutes {
     writer: forgecrade_t3::MinutesWriter,
     #[cfg(test)]
     fail_review_save: bool,
+    #[cfg(test)]
+    clock: Option<u64>,
 }
 
 impl Minutes {
@@ -59,6 +61,8 @@ impl Minutes {
             writer: forgecrade_t3::MinutesWriter::default(),
             #[cfg(test)]
             fail_review_save: false,
+            #[cfg(test)]
+            clock: None,
         })
     }
 
@@ -171,6 +175,13 @@ impl Minutes {
                     }
                 } else {
                     view.offline_recovery = self.pending_answer(&record);
+                }
+                if let Some(Event::Started {
+                    at, offline: true, ..
+                }) = record.events.first()
+                    && self.role_time()? >= at.saturating_add(300_000)
+                {
+                    view.offline_recovery = false;
                 }
             }
             Phase::Evaluated(evaluation) => {
@@ -301,6 +312,14 @@ impl Minutes {
         .map_err(|_| MinutesError::Interrupted)?
     }
 
+    fn role_time(&self) -> Result<u64, MinutesError> {
+        #[cfg(test)]
+        if let Some(at) = self.clock {
+            return Ok(at);
+        }
+        now()
+    }
+
     fn pending_answer(&self, history: &Journal) -> bool {
         let [
             Event::Started {
@@ -375,21 +394,6 @@ impl Minutes {
         peer: Option<&forgecrade_t3::OfflineCheck>,
         boundary: impl Fn(),
     ) -> Result<MinutesView, MinutesError> {
-        let guard = || {
-            boundary();
-            if cancel.is_cancelled() {
-                Err(forgecrade_git::GitError::StaleApproval)
-            } else {
-                Ok(())
-            }
-        };
-        let checked = |e| {
-            if cancel.is_cancelled() {
-                MinutesError::Interrupted
-            } else {
-                MinutesError::Git(e)
-            }
-        };
         verify_root(&self.root)?;
         let _owner = journal::lease(&self.root)?;
         let mut history = journal::load(&self.root)?.ok_or(MinutesError::Stale)?;
@@ -433,6 +437,33 @@ impl Minutes {
             });
             journal::save(&self.root, &history)?;
             ids
+        };
+        let remaining = || {
+            if cancel.is_cancelled() {
+                return Err(MinutesError::Interrupted);
+            }
+            if peer.is_none() {
+                return Ok(CHECK_DEADLINE);
+            }
+            let ms = at.saturating_add(300_000).saturating_sub(self.role_time()?);
+            if ms == 0 {
+                return Err(MinutesError::Interrupted);
+            }
+            Ok(CHECK_DEADLINE.min(Duration::from_millis(ms)))
+        };
+        remaining()?;
+        let guard = || {
+            boundary();
+            remaining()
+                .map(|_| ())
+                .map_err(|_| forgecrade_git::GitError::StaleApproval)
+        };
+        let checked = |e| {
+            if remaining().is_err() {
+                MinutesError::Interrupted
+            } else {
+                MinutesError::Git(e)
+            }
         };
         let checkpoint = |history: &mut Journal,
                           change: &dyn Fn(&mut crate::MinutesCheckpoint)|
@@ -492,11 +523,10 @@ impl Minutes {
                 state.disable_cleanup(true);
                 File::open(&parent)?.sync_all()?;
                 File::open(&self.root)?.sync_all()?;
-                IsolatedRepository::create(&state.path().join("repo"))?.reproduce_flat(
-                    repo.repository(),
-                    sha.as_str(),
-                    NAMES,
-                )?;
+                remaining()?;
+                let isolated = IsolatedRepository::create(&state.path().join("repo"))?;
+                remaining()?;
+                isolated.reproduce_flat(repo.repository(), sha.as_str(), NAMES)?;
                 let (root, snapshot, stop) = (self.root.clone(), history.clone(), cancel.clone());
                 let writer = history.checkpoint.as_ref().map_or(Some(self.writer), |s| {
                     s.author
@@ -518,7 +548,9 @@ impl Minutes {
                         peer.role(state, request.clone(), cancel.child_token(), move || {
                             journal::still_current(&root, &snapshot)
                                 .map_err(|_| ProviderError::Conflict)?;
-                            if stop.is_cancelled() {
+                            if stop.is_cancelled()
+                                || now().map_or(true, |t| t >= at.saturating_add(300_000))
+                            {
                                 return Err(ProviderError::Cancelled);
                             }
                             Ok(())
@@ -677,7 +709,7 @@ impl Minutes {
             let report = runtime.block_on(run_minutes(
                 module,
                 tests,
-                CHECK_DEADLINE,
+                remaining()?,
                 cancel.child_token(),
             ));
             if cancel.is_cancelled() {
@@ -689,12 +721,7 @@ impl Minutes {
                 repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
                 guard().map_err(checked)?;
                 runtime
-                    .block_on(run_minutes(
-                        seed,
-                        tests,
-                        CHECK_DEADLINE,
-                        cancel.child_token(),
-                    ))
+                    .block_on(run_minutes(seed, tests, remaining()?, cancel.child_token()))
                     .exit
                     == 1
             } else {
@@ -750,7 +777,7 @@ impl Minutes {
                     let outcome = runtime.block_on(run_minutes(
                         probe.as_bytes(),
                         tests,
-                        CHECK_DEADLINE,
+                        remaining()?,
                         cancel.child_token(),
                     ));
                     *observed = match outcome.exit {
@@ -767,6 +794,7 @@ impl Minutes {
                 if cancel.is_cancelled() {
                     return Err(MinutesError::Interrupted);
                 }
+                remaining()?;
                 checkpoint(&mut history, &|s| s.claimed = true)?;
                 let (review, edits) = dispatch(
                     &history,
@@ -1275,6 +1303,35 @@ mod tests {
                     });
                 assert!(matches!(result, Err(MinutesError::Interrupted)));
                 let record = journal::load(&root)?.unwrap();
+                if matches!(step, 0 | 2 | 6) {
+                    let mut expired = Minutes::open(&root)?;
+                    expired.clock = Some(u64::MAX);
+                    let checkout = root.join(implementer.to_string());
+                    let before = NAMES
+                        .iter()
+                        .map(|n| fs::read(checkout.join(n)).ok())
+                        .collect::<Vec<_>>();
+                    assert!(matches!(
+                        expired.execute(
+                            project,
+                            &CancellationToken::new(),
+                            &rt,
+                            Some(&peer),
+                            || {}
+                        ),
+                        Err(MinutesError::Interrupted)
+                    ));
+                    assert!(!expired.view().offline_recovery && expired.view().gate.is_none());
+                    assert_eq!(record, journal::load(&root)?.unwrap());
+                    assert_eq!(checkout.exists(), step != 0);
+                    assert_eq!(
+                        before,
+                        NAMES
+                            .iter()
+                            .map(|n| fs::read(checkout.join(n)).ok())
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let stage = record.checkpoint.unwrap();
                 assert_eq!(
                     stage.author,
