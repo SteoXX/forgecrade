@@ -107,6 +107,16 @@ impl OfflineT3Session {
         cancel: &CancellationToken,
         profile: FixtureProfile,
     ) -> Result<Self, ProviderError> {
+        Self::launch_bound(state, files, cancel, profile, None).await
+    }
+
+    pub(crate) async fn launch_bound(
+        state: &Path,
+        files: &PreparedFiles,
+        cancel: &CancellationToken,
+        profile: FixtureProfile,
+        grant: Option<crate::broker::Grant>,
+    ) -> Result<Self, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
@@ -129,6 +139,7 @@ impl OfflineT3Session {
             sidecar.to_owned(),
             Arc::clone(&owner),
             files.ownership(),
+            grant,
         )?;
 
         let mut command = std::process::Command::new("/usr/bin/bwrap");
@@ -963,6 +974,10 @@ async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderErr
 /// Internal entry point for the packaged offline sidecar.
 #[doc(hidden)]
 pub async fn offline_sidecar(args: Vec<OsString>, executable: &Path) -> Result<(), ProviderError> {
+    if args == [OsString::from("app-server"), OsString::from("--stdio")] {
+        private_namespace()?;
+        return super::fixture::planner_server().await;
+    }
     if args == [OsString::from("peer")] {
         private_namespace()?;
         if Path::new("/broker").exists()

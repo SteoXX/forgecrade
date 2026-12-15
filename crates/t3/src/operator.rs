@@ -533,11 +533,17 @@ mod linux {
             .verify_source(&cancel)
             .await
             .map_err(|_| ProviderError::Scope)?;
-        let session = OfflineT3Session::launch_prepared(
+        let grant = crate::broker::Grant::new(
+            intent.clone(),
+            lease,
+            std::sync::Arc::new(fixture.verify(&cancel)),
+        );
+        let session = OfflineT3Session::launch_bound(
             fixture.state.path(),
             files,
             &cancel,
             FixtureProfile::Invoice,
+            Some(grant),
         )
         .await?;
         let journal = session.journal.clone();

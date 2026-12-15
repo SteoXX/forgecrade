@@ -1,4 +1,8 @@
 //! Host-side broker for the strictly offline, compiled fixture peer.
+#[path = "broker_relay.rs"]
+mod relay;
+pub(crate) use relay::Grant;
+use relay::{Relay, send_request};
 
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +43,7 @@ impl Broker {
         executable: PathBuf,
         owner: Arc<crate::offline::RuntimeLock>,
         prepared: Arc<tempfile::TempDir>,
+        grant: Option<Grant>,
     ) -> Result<Self, ProviderError> {
         let listener = UnixListener::bind(path).map_err(|_| ProviderError::Transport)?;
         let stop = CancellationToken::new();
@@ -61,9 +66,10 @@ impl Broker {
                             let state = state.clone();
                             let executable = executable.clone();
                             let cancel = run.clone();
+                            let grant=grant.clone();
                             workers.spawn(async move {
                                 let _permit = permit;
-                                match exchange(stream, &state, &executable, &cancel).await {
+                                match exchange(stream, &state, &executable, &cancel,grant).await {
                                     Err(ExchangeError::Unreaped) => Err(ProviderError::Transport),
                                     // A rejected peer has no outstanding process.
                                     Ok(()) | Err(ExchangeError::Peer) => Ok(()),
@@ -169,6 +175,7 @@ async fn exchange(
     state: &Path,
     executable: &Path,
     cancel: &CancellationToken,
+    grant: Option<Grant>,
 ) -> Result<(), ExchangeError> {
     let (input, mut outgoing) = stream.into_split();
     let mut incoming = BufReader::new(input);
@@ -198,10 +205,15 @@ async fn exchange(
         () = cancel.cancelled() => return Err(ExchangeError::Peer),
         result = fixture::writable_checkout(state, &checkout) => result?,
     };
-    let mut child = worker(state, executable, &checkout, writable)?;
+    let relay = match grant {
+        Some(grant) if !writable => Some(grant.bind(state.to_owned(), checkout.clone()).await?),
+        Some(_) => return Err(ExchangeError::Peer),
+        None => None,
+    };
+    let mut child = worker(state, executable, &checkout, writable, relay.is_some())?;
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
-        result = frames(&mut child, &mut incoming, &mut outgoing, &first) => result,
+        result = frames(&mut child, &mut incoming, &mut outgoing, first,relay) => result,
     };
     // Finish reaping before releasing the runtime ownership held by the broker.
     if child
@@ -218,15 +230,23 @@ async fn frames(
     child: &mut Child,
     input: &mut (impl AsyncBufRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),
-    first: &[u8],
+    first: Vec<u8>,
+    relay: Option<Relay>,
 ) -> Result<(), ProviderError> {
     let mut peer_in = child.stdin.take().ok_or(ProviderError::Transport)?;
     let mut peer_out = BufReader::new(child.stdout.take().ok_or(ProviderError::Transport)?);
-    write(&mut peer_in, first).await?;
+    send_request(&mut peer_in, first, &relay).await?;
+    let output = tokio::sync::Mutex::new(output);
     let request = async {
         while let Some(bytes) = frame(input).await? {
             fixture::check_broker_request(&bytes)?;
-            write(&mut peer_in, &bytes).await?;
+            if relay.is_some()
+                && let Some(reply) = fixture::decline_optional(&bytes)?
+            {
+                write(*output.lock().await, &reply).await?;
+                continue;
+            }
+            send_request(&mut peer_in, bytes, &relay).await?;
         }
         Ok(())
     };
@@ -237,7 +257,12 @@ async fn frames(
             if !response.is_object() {
                 return Err(ProviderError::Protocol);
             }
-            write(output, &bytes).await?;
+            if let Some(relay) = &relay {
+                let bytes = relay.response(bytes).await?;
+                write(*output.lock().await, &bytes).await?;
+            } else {
+                write(*output.lock().await, &bytes).await?;
+            }
         }
         Err(ProviderError::Transport)
     };
@@ -252,6 +277,7 @@ fn worker(
     executable: &Path,
     checkout: &Path,
     writable: bool,
+    planner: bool,
 ) -> Result<Child, ProviderError> {
     let mut child = Command::new("/usr/bin/bwrap");
     child
@@ -291,6 +317,20 @@ fn worker(
         .arg("--ro-bind")
         .arg(executable)
         .arg(SIDECAR);
+    if planner {
+        // Only the two committed files are visible. No journal, Git database,
+        // credential store, host home, runtime control socket or host network.
+        for grant in crate::bridge::file_grants("suggest")?.ok_or(ProviderError::Scope)? {
+            let path = checkout.join(grant.name);
+            child.arg("--ro-bind").arg(&path).arg(&path);
+        }
+        return child
+            .arg("--chdir")
+            .arg(checkout)
+            .args(["--", SIDECAR, "app-server", "--stdio"])
+            .spawn()
+            .map_err(|_| ProviderError::Unavailable);
+    }
     for (mode, source) in [
         ("--ro-bind", state.join("repo/.git").as_path()),
         ("--ro-bind", state.join("t3-receipts").as_path()),
@@ -345,6 +385,7 @@ mod tests {
             not_executable,
             lock,
             Arc::clone(&socket),
+            None,
         )
         .unwrap();
 

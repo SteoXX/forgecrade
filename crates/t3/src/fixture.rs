@@ -213,6 +213,24 @@ fn discovery_reply(method: &str) -> Option<Value> {
     }
 }
 
+/// Optional T3 metadata operations are outside the read-only server contract.
+pub(crate) fn decline_optional(bytes: &[u8]) -> Result<Option<Vec<u8>>, ProviderError> {
+    let request: Request = serde_json::from_slice(bytes).map_err(|_| ProviderError::Protocol)?;
+    if !matches!(
+        request.method.as_str(),
+        "thread/name/set" | "thread/sample" | "config/read"
+    ) {
+        return Ok(None);
+    }
+    let id = request.id.ok_or(ProviderError::Protocol)?;
+    let mut reply = serde_json::to_vec(
+        &json!({"id":id,"error":{"code":-32000,"message":"Fixture request refused"}}),
+    )
+    .map_err(|_| ProviderError::Protocol)?;
+    reply.push(10);
+    Ok(Some(reply))
+}
+
 pub(crate) fn check_broker_request(bytes: &[u8]) -> Result<(), ProviderError> {
     let request: Request = serde_json::from_slice(bytes).map_err(|_| ProviderError::Protocol)?;
     if discovery_reply(&request.method).is_some()
@@ -554,4 +572,71 @@ fn turn_shape(id: Uuid, status: &str, started_at: u64, completed_at: Option<u64>
         "startedAt": started_at, "completedAt": completed_at,
         "durationMs": completed_at.map(|end| end.saturating_sub(started_at)),
     })
+}
+
+/// Compiled substitute for a read-only app-server. No runtime metadata or
+/// credentials are mounted here. The broker owns all receipt writes.
+pub(crate) async fn planner_server() -> Result<(), ProviderError> {
+    let cwd = std::env::current_dir().map_err(|_| ProviderError::Scope)?;
+    if cwd.join(".git").exists() || Path::new("/broker").exists() || Path::new("/control").exists()
+    {
+        return Err(ProviderError::Scope);
+    }
+    for file in ["index.mjs", "index.test.mjs"] {
+        let path = cwd.join(file);
+        if !path.is_file() || std::fs::OpenOptions::new().write(true).open(path).is_ok() {
+            return Err(ProviderError::Scope);
+        }
+    }
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let thread = Uuid::new_v4().to_string();
+    for method in ["thread/start", "turn/start"] {
+        let mut line = Vec::new();
+        (&mut input)
+            .take(MAX_FRAME + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        if line.len() as u64 > MAX_FRAME || !line.ends_with(b"\n") {
+            return Err(ProviderError::Protocol);
+        }
+        let request: Request =
+            serde_json::from_slice(&line).map_err(|_| ProviderError::Protocol)?;
+        let id = request.id.ok_or(ProviderError::Protocol)?;
+        if request.method != method {
+            return Err(ProviderError::Scope);
+        }
+        if method == "thread/start" {
+            let args: ThreadStart = parse(request.params)?;
+            if args.cwd != cwd {
+                return Err(ProviderError::Scope);
+            }
+            write_frame(
+                &mut stdout,
+                &json!({"id":id,"result":thread_result(&thread,&cwd,"gpt-6-luna")}),
+            )
+            .await?;
+        } else {
+            let args: TurnStart = parse(request.params)?;
+            if args.cwd.as_ref() != Some(&cwd) || args.thread_id != thread || args.input.is_empty()
+            {
+                return Err(ProviderError::Scope);
+            }
+            let turn = Uuid::new_v4();
+            let start = now_ms()?;
+            let active = turn_shape(turn, "inProgress", start, None);
+            write_frame(&mut stdout, &json!({"id":id,"result":{"turn":active}})).await?;
+            write_frame(
+                &mut stdout,
+                &json!({"method":"turn/started","params":{"threadId":thread,"turn":active}}),
+            )
+            .await?;
+            let end = now_ms()?;
+            let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":r#"{"ops":["trim"],"files":"index"}"#,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
+            write_frame(&mut stdout,&json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item,"completedAtMs":end}})).await?;
+            write_frame(&mut stdout,&json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn_shape(turn,"completed",start,Some(end))}})).await?;
+        }
+    }
+    Ok(())
 }
