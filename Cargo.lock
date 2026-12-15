@@ -348,6 +348,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-observer"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-domain",
+ "forgecrade-git",
+ "forgecrade-persistence",
+ "forgecrade-t3",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "forgecrade-persistence"
 version = "1.0.0-rc.1"
 dependencies = [
