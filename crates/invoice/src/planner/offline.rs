@@ -847,13 +847,21 @@ impl OfflineInvoice {
                 }
                 Ok(())
             };
+            // An unconfirmed role cannot justify a gate. It also cannot
+            // prevent consolidation of a later, independently verified turn.
+            let mut first_error = None;
+            let mut observe = |role: &str, turn: Option<&Turn>, output: &str, parents: &[Oid]| {
+                if let Err(error) = verify(role, turn, output, parents) {
+                    first_error.get_or_insert(error);
+                }
+            };
             for review in &plan.reviews {
-                verify(
+                observe(
                     &review.job().name(),
                     Some(review.turn.as_ref().ok_or(InvoiceError::Conflict)?),
                     &plan.seed.expected(review.task).to_string(),
                     &review.parents,
-                )?;
+                );
             }
             let pending = |role: &str| {
                 self.invoice
@@ -865,31 +873,31 @@ impl OfflineInvoice {
             for job in &plan.pending {
                 let role = job.name();
                 if pending(&role)? {
-                    verify(
+                    observe(
                         &role,
                         None,
                         &plan.seed.expected(job.task).to_string(),
                         &job.parents,
-                    )?;
+                    );
                 }
             }
             if let Some(candidate) = &plan.candidate {
                 let verdict = if candidate.pass { "APPROVE" } else { "REJECT" };
-                verify(
+                observe(
                     "review",
                     Some(&candidate.turn),
                     &format!("{verdict} {}", candidate.sha),
                     &[],
-                )?;
+                );
             } else if pending("review")? {
                 let total = plan
                     .reviews
                     .last()
                     .filter(|r| r.task == Module::Total)
                     .ok_or(InvoiceError::Conflict)?;
-                verify("review", None, &format!("APPROVE {}", total.sha), &[])?;
+                observe("review", None, &format!("APPROVE {}", total.sha), &[]);
             }
-            Ok(())
+            first_error.map_or(Ok(()), Err)
         })();
         peers.shutdown(rt)?;
         result
@@ -2063,6 +2071,22 @@ async fn partial_wave_observes_committed_job_without_recharging() {
         let original = std::fs::read(&lost).unwrap();
         std::fs::remove_file(&lost).unwrap();
         drop(profile);
+        // Temporary loss of the first role's local claim must not prevent
+        // recovery of the original second turn. No gate may result.
+        let second = receipts.join(format!(
+            "{}-{}.receipt",
+            held.seed.run,
+            held.pending[1].name()
+        ));
+        let later = std::fs::read(&second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        let claim = open().workspace.join(format!("{role}.claim"));
+        let saved = claim.with_extension("saved");
+        std::fs::rename(&claim, &saved).unwrap();
+        assert!(OfflineInvoice::consolidate(&open(), &rt).is_err());
+        assert_eq!(std::fs::read(&second).unwrap(), later);
+        assert!(open().snapshot().unwrap().unwrap().gate.is_none());
+        std::fs::rename(saved, claim).unwrap();
         OfflineInvoice::consolidate(&open(), &rt).unwrap();
         assert_eq!(std::fs::read(&lost).unwrap(), original);
         assert_eq!(open().snapshot().unwrap(), Some(held.clone()));
