@@ -673,6 +673,14 @@ mod linux {
             crate::roles::Input::Proposal(text) => text.clone(),
             crate::roles::Input::Task(_) => "Execute the authorized synthetic role only.".into(),
         };
+        let durable = match &input {
+            crate::roles::Input::Task(request)
+                if matches!(intent.role(), "minutes" | "inspect") =>
+            {
+                Some(request.clone())
+            }
+            _ => None,
+        };
         let grant = crate::broker::Grant::new(
             input,
             intent.clone(),
@@ -717,7 +725,46 @@ mod linux {
             )
             .await;
         }
+        // Preserve the original attested answer before tearing down the peer.
+        // Never skip shutdown if the private evidence cannot be synchronized.
+        let stored = if let (Ok(receipt), Some(request)) = (&result, durable) {
+            let root = fixture.state.path().to_owned();
+            let receipt = receipt.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut edits = Vec::new();
+                let grants = crate::bridge::file_grants(request.intent().role())?
+                    .ok_or(ProviderError::Scope)?;
+                for grant in grants.into_iter().filter(|g| g.writable) {
+                    let path = root.join("role-output").join(grant.name);
+                    let meta =
+                        std::fs::symlink_metadata(&path).map_err(|_| ProviderError::Storage)?;
+                    if !meta.is_file() || meta.len() > 65536 {
+                        return Err(ProviderError::Scope);
+                    }
+                    std::fs::File::open(&path)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|_| ProviderError::Storage)?;
+                    edits.push(std::fs::read_to_string(path).map_err(|_| ProviderError::Storage)?);
+                }
+                if !edits.is_empty() {
+                    std::fs::File::open(root.join("role-output"))
+                        .and_then(|f| f.sync_all())
+                        .map_err(|_| ProviderError::Storage)?;
+                }
+                crate::RoleProof {
+                    intent: request.intent().clone(),
+                    attestation: Some(request.attest(&receipt, &edits)?),
+                    receipt,
+                }
+                .attest_completion(&root)
+            })
+            .await
+            .unwrap_or(Err(ProviderError::Storage))
+        } else {
+            Ok(())
+        };
         adapter.into_transport().shutdown().await?;
+        stored?;
         if let Some(code) = stop.get() {
             if result.is_ok() {
                 return Err(ProviderError::Conflict);

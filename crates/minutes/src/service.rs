@@ -34,6 +34,8 @@ pub struct Minutes {
     root: PathBuf,
     binding: Option<std::sync::Arc<crate::legacy::Binding>>,
     writer: forgecrade_t3::MinutesWriter,
+    #[cfg(test)]
+    fail_review_save: bool,
 }
 
 impl Minutes {
@@ -55,6 +57,8 @@ impl Minutes {
             root,
             binding: None,
             writer: forgecrade_t3::MinutesWriter::default(),
+            #[cfg(test)]
+            fail_review_save: false,
         })
     }
 
@@ -161,8 +165,12 @@ impl Minutes {
                             }),
                         });
                     } else {
-                        view.offline_recovery = !stage.claimed || stage.review.is_some();
+                        view.offline_recovery = !stage.claimed
+                            || stage.review.is_some()
+                            || self.pending_answer(&record);
                     }
+                } else {
+                    view.offline_recovery = self.pending_answer(&record);
                 }
             }
             Phase::Evaluated(evaluation) => {
@@ -293,6 +301,72 @@ impl Minutes {
         .map_err(|_| MinutesError::Interrupted)?
     }
 
+    fn pending_answer(&self, history: &Journal) -> bool {
+        let [
+            Event::Started {
+                implementer,
+                reviewer,
+                offline: true,
+                ..
+            },
+        ] = history.events.as_slice()
+        else {
+            return false;
+        };
+        let (id, role, sha) = if let Some(stage) = &history.checkpoint {
+            let Some(sha) = stage.candidate else {
+                return false;
+            };
+            (*reviewer, "inspect", sha)
+        } else {
+            (*implementer, "minutes", history.project.base)
+        };
+        self.read_answer(id, role, sha).is_ok()
+    }
+
+    fn read_answer(
+        &self,
+        id: Uuid,
+        role: &str,
+        sha: Sha,
+    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+        let parent = self.root.join(format!("pending-{id}"));
+        verify_root(&parent)?;
+        let mut dirs = fs::read_dir(&parent)?;
+        let state = dirs.next().ok_or(MinutesError::State)??.path();
+        if dirs.next().is_some() {
+            return Err(MinutesError::State);
+        }
+        verify_root(&state)?;
+        let intent = forgecrade_t3::TurnIntent::new(
+            &format!("{id}-{role}"),
+            sha.as_str(),
+            forgecrade_t3::DispatchVersion::Scoped,
+        )
+        .map_err(|_| MinutesError::State)?;
+        let proof =
+            forgecrade_t3::RoleProof::retained(&state, intent).map_err(|_| MinutesError::State)?;
+        let mut edits = Vec::new();
+        if role == "minutes" {
+            for name in NAMES {
+                edits.push(
+                    String::from_utf8(read_bytes(&state.join("role-output").join(name), 65536)?)
+                        .map_err(|_| MinutesError::State)?,
+                );
+            }
+        }
+        let record = proof.attestation.as_ref().ok_or(MinutesError::State)?;
+        if record
+            .request()
+            .attest(&proof.receipt, &edits)
+            .map_err(|_| MinutesError::State)?
+            != *record
+        {
+            return Err(MinutesError::State);
+        }
+        Ok((proof, edits))
+    }
+
     fn execute(
         &self,
         project: MinutesProject,
@@ -322,7 +396,8 @@ impl Minutes {
         if project != history.project {
             return Err(MinutesError::Stale);
         }
-        let recovering = peer.is_some() && history.checkpoint.is_some();
+        let recovering =
+            peer.is_some() && (history.checkpoint.is_some() || self.pending_answer(&history));
         if !matches!(history.phase()?, Phase::Registered) && !recovering {
             drop(_owner);
             return Ok(self.view());
@@ -407,9 +482,16 @@ impl Minutes {
                 .map_err(|_| MinutesError::State)?;
                 let lease = DispatchLease::new(token, at.saturating_add(300_000))
                     .map_err(|_| MinutesError::State)?;
-                let state = tempfile::Builder::new()
-                    .prefix("forgecrade-minutes-")
-                    .tempdir_in("/tmp")?;
+                let parent = self.root.join(format!("pending-{id}"));
+                forgecrade_platform::private_directory().create(&parent)?;
+                let mut state = tempfile::Builder::new()
+                    .prefix("role-")
+                    .tempdir_in(&parent)?;
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700))?;
+                state.disable_cleanup(true);
+                File::open(&parent)?.sync_all()?;
+                File::open(&self.root)?.sync_all()?;
                 IsolatedRepository::create(&state.path().join("repo"))?.reproduce_flat(
                     repo.repository(),
                     sha.as_str(),
@@ -460,17 +542,21 @@ impl Minutes {
         };
         let changes_path = self.root.join("author-changes-v1.json");
         if let Some(peer) = peer
-            && !recovering
+            && history.checkpoint.is_none()
         {
-            let (author, edits) = dispatch(
-                &history,
-                peer,
-                implementer,
-                "minutes",
-                project.base,
-                1,
-                None,
-            )?;
+            let (author, edits) = if recovering {
+                self.read_answer(implementer, "minutes", project.base)?
+            } else {
+                dispatch(
+                    &history,
+                    peer,
+                    implementer,
+                    "minutes",
+                    project.base,
+                    1,
+                    None,
+                )?
+            };
             let [code, tests] = edits.as_slice() else {
                 return Err(MinutesError::State);
             };
@@ -478,9 +564,17 @@ impl Minutes {
             let mut stage = tempfile::NamedTempFile::new_in(&self.root)?;
             serde_json::to_writer(&mut stage, &edits).map_err(|_| MinutesError::State)?;
             stage.as_file().sync_all()?;
-            stage
-                .persist_noclobber(&changes_path)
-                .map_err(|_| MinutesError::State)?;
+            if changes_path.try_exists()? {
+                if read_bytes(&changes_path, 131072).map_err(|_| MinutesError::State)?
+                    != serde_json::to_vec(&edits).map_err(|_| MinutesError::State)?
+                {
+                    return Err(MinutesError::State);
+                }
+            } else {
+                stage
+                    .persist_noclobber(&changes_path)
+                    .map_err(|_| MinutesError::State)?;
+            }
             journal::still_current(&self.root, &history)?;
             history.checkpoint = Some(Box::new(crate::MinutesCheckpoint {
                 run: project.run,
@@ -494,6 +588,7 @@ impl Minutes {
                 at: now()?,
             }));
             journal::save(&self.root, &history)?;
+            fs::remove_dir_all(self.root.join(format!("pending-{implementer}")))?;
         }
         let candidate = if let Some(candidate) =
             history.checkpoint.as_ref().and_then(|s| s.candidate)
@@ -625,7 +720,11 @@ impl Minutes {
         };
         let roles = if let Some(peer) = peer {
             let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
-            if !stage.claimed {
+            if stage.claimed && stage.review.is_none() {
+                let (review, _) = self.read_answer(reviewer, "inspect", candidate)?;
+                checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
+                fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
+            } else if !stage.claimed {
                 verify_candidate(
                     &repo,
                     &history,
@@ -681,7 +780,12 @@ impl Minutes {
                 if !edits.is_empty() {
                     return Err(MinutesError::State);
                 }
+                #[cfg(test)]
+                if self.fail_review_save {
+                    return Err(MinutesError::State);
+                }
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
+                fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
             }
             let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
             let review = stage.review.clone().ok_or(MinutesError::Interrupted)?;
@@ -1091,8 +1195,49 @@ mod tests {
             let root = temp.path().join("minutes");
             let project = Minutes::open(&root)?.register()?.project.unwrap();
             let rt = Handle::current();
-            let mut original = None;
+            let blocked = root.join("author-changes-v1.json");
+            fs::create_dir(&blocked)?;
+            let initial = Minutes::open(&root)?.execute(
+                project,
+                &CancellationToken::new(),
+                &rt,
+                Some(&peer),
+                || {},
+            );
+            assert!(matches!(initial, Err(MinutesError::State)), "{initial:?}");
+            fs::remove_dir(blocked)?;
+            let service = Minutes::open(&root)?;
+            let log = journal::load(&root)?.unwrap();
+            let Event::Started {
+                implementer,
+                reviewer,
+                ..
+            } = log.events[0]
+            else {
+                unreachable!()
+            };
+            service.read_answer(implementer, "minutes", project.base)?;
+            assert!(log.checkpoint.is_none() && service.view().offline_recovery);
+            let mut original = Some(service.read_answer(implementer, "minutes", project.base)?.0);
             for step in 0..10 {
+                if step == 9 {
+                    let mut service = Minutes::open(&root)?;
+                    service.fail_review_save = true;
+                    assert!(matches!(
+                        service.execute(
+                            project,
+                            &CancellationToken::new(),
+                            &rt,
+                            Some(&peer),
+                            || {}
+                        ),
+                        Err(MinutesError::State)
+                    ));
+                    assert!(service.view().offline_recovery && service.view().gate.is_none());
+                    let pending = journal::load(&root)?.unwrap().checkpoint.unwrap();
+                    assert!(pending.claimed && pending.review.is_none());
+                    service.read_answer(reviewer, "inspect", pending.candidate.unwrap())?;
+                }
                 let qa_calls = std::cell::Cell::new(0);
                 let cancel = CancellationToken::new();
                 let result =
