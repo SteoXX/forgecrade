@@ -37,7 +37,7 @@ pub struct Minutes {
     #[cfg(test)]
     fail_review_save: bool,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    fail_attestation: bool,
+    fail_attestation: Option<&'static str>,
     #[cfg(test)]
     clock: Option<u64>,
 }
@@ -64,7 +64,7 @@ impl Minutes {
             #[cfg(test)]
             fail_review_save: false,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            fail_attestation: false,
+            fail_attestation: None,
             #[cfg(test)]
             clock: None,
         })
@@ -345,7 +345,17 @@ impl Minutes {
             (*implementer, "minutes", history.project.base)
         };
         self.idle_role(id)
-            .and_then(|_owner| self.read_answer(id, role, sha))
+            .and_then(|_owner| {
+                self.read_answer(id, role, sha).map(|_| ()).or_else(|_| {
+                    let request =
+                        forgecrade_t3::RoleProof::unrecorded_minutes(&self.pending_root(id)?, id)
+                            .map_err(|_| MinutesError::State)?;
+                    if request.intent().sha() != sha.as_str() || request.intent().role() != role {
+                        return Err(MinutesError::State);
+                    }
+                    Ok(())
+                })
+            })
             .is_ok()
     }
 
@@ -563,10 +573,10 @@ impl Minutes {
                 )
                 .map_err(|_| MinutesError::State)?;
                 #[cfg(test)]
-                if self.fail_attestation {
+                if let Some(suffix) = self.fail_attestation {
                     let dir = state.path().join("t3-receipts");
                     forgecrade_platform::private_directory().create(&dir)?;
-                    fs::create_dir(dir.join(format!("{}.attestation", intent.key())))?;
+                    fs::create_dir(dir.join(format!("{}.{suffix}", intent.key())))?;
                 }
                 let (receipt, edits) = runtime
                     .block_on(
@@ -599,7 +609,35 @@ impl Minutes {
         };
         let consume = |history: &Journal, id: Uuid, role: &str, sha: Sha| {
             let owner = self.idle_role(id)?;
-            let (proof, edits, missing) = self.read_answer(id, role, sha)?;
+            let (owner, answer, restored) = match self.read_answer(id, role, sha) {
+                Ok(answer) => (owner, answer, false),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                Err(_) => {
+                    let state = self.pending_root(id)?;
+                    let request = forgecrade_t3::RoleProof::unrecorded_minutes(&state, id)
+                        .map_err(|_| MinutesError::State)?;
+                    if !request.matches_minutes(project.run, project.base, at)
+                        || request.intent().sha() != sha.as_str()
+                        || request.intent().role() != role
+                    {
+                        return Err(MinutesError::State);
+                    }
+                    journal::still_current(&self.root, history)?;
+                    verify_draft(&repo, history)?;
+                    remaining()?;
+                    drop(owner);
+                    runtime
+                        .block_on(
+                            peer.ok_or(MinutesError::State)?
+                                .restore_minutes(&state, request, cancel),
+                        )
+                        .map_err(|_| MinutesError::Interrupted)?;
+                    (self.idle_role(id)?, self.read_answer(id, role, sha)?, true)
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                Err(e) => return Err(e),
+            };
+            let (proof, edits, missing) = answer;
             let record = proof.attestation.as_ref().ok_or(MinutesError::State)?;
             if !record
                 .request()
@@ -610,7 +648,7 @@ impl Minutes {
             proof
                 .verify(id, role, sha.as_str(), at, self.role_time()?)
                 .map_err(|_| MinutesError::State)?;
-            let owner = if missing {
+            let owner = if missing && !restored {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     drop(owner);
@@ -1521,7 +1559,7 @@ mod tests {
             let root = temp.path().join("attestation");
             let mut service = Minutes::open(&root)?;
             let project = service.register()?.project.unwrap();
-            service.fail_attestation = true;
+            service.fail_attestation = Some("attestation");
             let mut turns = Vec::new();
             for role in ["minutes", "inspect"] {
                 assert!(matches!(
@@ -1552,10 +1590,8 @@ mod tests {
                         && service.view().gate.is_none()
                 );
                 fs::remove_dir(&path)?;
-                if role == "minutes" {
-                    // Simulate exit after the atomic result, before receipt publication.
-                    fs::remove_file(path.with_extension("receipt"))?;
-                }
+                // Simulate exit after the atomic result, before receipt publication.
+                fs::remove_file(path.with_extension("receipt"))?;
                 let (proof, _, missing) = service.read_answer(id, role, sha)?;
                 assert!(missing && service.view().offline_recovery);
                 turns.push(proof);
@@ -1576,6 +1612,72 @@ mod tests {
                 unreachable!()
             };
             assert_eq!([&roles.author, &roles.review], [&turns[0], &turns[1]]);
+            {
+                let suffix = "answer";
+                let root = temp.path().join(suffix);
+                let mut service = Minutes::open(&root)?;
+                let project = service.register()?.project.unwrap();
+                service.fail_attestation = Some(suffix);
+                let mut original = Vec::new();
+                for role in ["minutes", "inspect"] {
+                    assert!(matches!(
+                        service.execute(
+                            project,
+                            &CancellationToken::new(),
+                            &rt,
+                            Some(&peer),
+                            || {}
+                        ),
+                        Err(MinutesError::Interrupted)
+                    ));
+                    let log = journal::load(&root)?.unwrap();
+                    let Event::Started {
+                        implementer,
+                        reviewer,
+                        ..
+                    } = log.events[0]
+                    else {
+                        unreachable!()
+                    };
+                    let id = if role == "minutes" {
+                        implementer
+                    } else {
+                        reviewer
+                    };
+                    let file = service
+                        .pending_root(id)?
+                        .join("t3-receipts")
+                        .join(format!("{id}-{role}.{suffix}"));
+                    assert!(
+                        file.is_dir()
+                            && !file.with_extension("receipt").is_file()
+                            && service.view().gate.is_none()
+                    );
+                    assert!(!file.with_extension("answer").is_file());
+                    original.push(fs::read(file.with_extension("result-digest"))?);
+                    fs::remove_dir(file)?;
+                    assert!(Minutes::open(&root)?.view().offline_recovery);
+                }
+                let view = Minutes::open(&root)?.execute(
+                    project,
+                    &CancellationToken::new(),
+                    &rt,
+                    Some(&peer),
+                    || {},
+                )?;
+                assert_eq!(view.status, MinutesStatus::Review);
+                let log = journal::load(&root)?.unwrap();
+                let Event::Evaluated {
+                    roles: Some(roles), ..
+                } = &log.events[1]
+                else {
+                    unreachable!()
+                };
+                for (proof, bytes) in [&roles.author, &roles.review].into_iter().zip(original) {
+                    let digest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(digest["sha256"], hash(&serde_json::to_vec(proof).unwrap()));
+                }
+            }
             Ok(())
         })
         .await??;

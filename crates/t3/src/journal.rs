@@ -141,6 +141,26 @@ impl crate::RoleProof {
         journal.stopped(id)
     }
 
+    /// Locate an original dispatch whose local response could not be published.
+    ///
+    /// # Errors
+    /// Never replaces existing evidence or observes a cancelled operation.
+    pub fn unrecorded_minutes(root: &Path, id: Uuid) -> Result<crate::RoleRequest, ProviderError> {
+        let contract = Self::stopped_minutes(root, id)?;
+        let journal = Journal {
+            directory: root.join("t3-receipts"),
+            intervals: root.join("intervals"),
+        };
+        let intent = contract.intent();
+        journal.verify_dispatch(intent)?;
+        for suffix in ["answer", "receipt", "attestation"] {
+            if read(&journal.path(intent, suffix))?.is_some() {
+                return Err(ProviderError::Conflict);
+            }
+        }
+        Ok(contract)
+    }
+
     /// Preserve completed evidence in a workflow journal without creating dispatch authority.
     ///
     /// # Errors
@@ -557,14 +577,20 @@ impl Journal {
                 .and_then(|f| f.sync_all())
                 .map_err(|_| ProviderError::Storage)?;
         }
+        let proof = crate::RoleProof {
+            intent: intent.clone(),
+            receipt: receipt.clone(),
+            attestation: Some(request.attest(receipt, &edits)?),
+        };
+        let bytes = serde_json::to_vec(&proof).map_err(|_| ProviderError::Protocol)?;
         self.ensure_file(
-            &self.path(intent, "answer"),
-            &crate::RoleProof {
-                intent: intent.clone(),
-                receipt: receipt.clone(),
-                attestation: Some(request.attest(receipt, &edits)?),
+            &self.path(intent, "result-digest"),
+            &Request {
+                sha256: forgecrade_domain::Digest::from_bytes(Sha256::digest(bytes).into())
+                    .to_string(),
             },
-        )
+        )?;
+        self.ensure_file(&self.path(intent, "answer"), &proof)
     }
 
     pub(crate) fn record_receipt(

@@ -137,19 +137,60 @@ impl OfflineCheck {
         proof: &crate::RoleProof,
         cancel: &CancellationToken,
     ) -> Result<(), crate::ProviderError> {
-        if !matches!(proof.intent.role(), "minutes" | "inspect") {
-            return Err(crate::ProviderError::Scope);
-        }
-        Self::verify_role_source(state, &proof.intent, cancel).await?;
-        let epoch = crate::journal::SessionEpoch::arm(state, proof.intent.clone(), None).await?;
-        let adapter = self.invoice_adapter(state, cancel).await?;
-        let observed = adapter.inspect_snapshot(&proof.intent, cancel).await;
-        adapter.into_transport().shutdown().await?;
-        epoch.reaped().await?;
-        if !matches!(observed?,crate::Observation::Completed(original) if original==proof.receipt) {
+        if self.minutes_snapshot(state, &proof.intent, cancel).await? != proof.receipt {
             return Err(crate::ProviderError::Conflict);
         }
         Ok(())
+    }
+
+    /// Reconcile the original completed turn without starting another one.
+    ///
+    /// # Errors
+    /// Refuses unconfirmed shutdown, missing, cancelled or divergent dispatches.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn restore_minutes(
+        &self,
+        state: &std::path::Path,
+        contract: crate::RoleRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), crate::ProviderError> {
+        let receipt = self
+            .minutes_snapshot(state, contract.intent(), cancel)
+            .await?;
+        let root = state.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = crate::OfflineT3Session::fence_idle(&root, false)?;
+            let intent = contract.intent();
+            if crate::RoleProof::unrecorded_minutes(&root, intent.run())? != contract {
+                return Err(crate::ProviderError::Conflict);
+            }
+            crate::journal::Journal::open(&root)?.record_receipt(intent, &receipt)
+        })
+        .await
+        .map_err(|_| crate::ProviderError::Storage)?
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    async fn minutes_snapshot(
+        &self,
+        state: &std::path::Path,
+        intent: &crate::TurnIntent,
+        cancel: &CancellationToken,
+    ) -> Result<crate::TurnReceipt, crate::ProviderError> {
+        if !matches!(intent.role(), "minutes" | "inspect") {
+            return Err(crate::ProviderError::Scope);
+        }
+        Self::verify_role_source(state, intent, cancel).await?;
+        let epoch = crate::journal::SessionEpoch::arm(state, intent.clone(), None).await?;
+        let adapter = self.invoice_adapter(state, cancel).await?;
+        let observed = adapter.inspect_snapshot(intent, cancel).await;
+        adapter.into_transport().shutdown().await?;
+        epoch.reaped().await?;
+        Self::verify_role_source(state, intent, cancel).await?;
+        match observed? {
+            crate::Observation::Completed(original) => Ok(original),
+            _ => Err(crate::ProviderError::Conflict),
+        }
     }
 
     /// Open the pinned networkless peer for an isolated Invoice scheduler.
@@ -778,7 +819,19 @@ mod linux {
         })
         .await
         .unwrap_or(Err(ProviderError::Expired));
-        if result.is_err() {
+        // A terminal response can outlive failure of its local receipt write.
+        // Do not turn a completed operation into a cancelled dispatch.
+        if result.is_err()
+            && !(durable.is_some()
+                && matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        adapter.inspect_snapshot(&intent, &cancel)
+                    )
+                    .await,
+                    Ok(Ok(Observation::Completed(_)))
+                ))
+        {
             // Even a lost interrupt reply is followed by mandatory full session shutdown.
             let _interrupt = tokio::time::timeout(
                 Duration::from_secs(3),
