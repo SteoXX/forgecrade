@@ -10,11 +10,15 @@ use forgecrade_domain::{
     ProjectAction, ProjectId, ProjectView, RunId, WorkGate, WorkHold, WorkMode, WorkStep, Workflow,
     validate_work,
 };
+use forgecrade_domain::{PlanSource, TextSelection};
 use forgecrade_persistence::{Append, Store, StoreError};
 use forgecrade_runtime::QaPhase;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Result, TextError, git::WorkRepository, inspect_source};
+use crate::{
+    Result, TextError,
+    git::{Profile, WorkRepository},
+};
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -23,6 +27,13 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 pub struct TextWorkflow {
     database: PathBuf,
     state: PathBuf,
+    catalog: Option<CatalogSource>,
+}
+
+#[derive(Debug, Clone)]
+struct CatalogSource {
+    path: PathBuf,
+    identity: String,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +76,60 @@ impl Control {
 impl TextWorkflow {
     /// References the project database and existing private desktop state directory.
     pub fn new(database: PathBuf, state: PathBuf) -> Self {
-        Self { database, state }
+        Self {
+            database,
+            state,
+            catalog: None,
+        }
+    }
+
+    /// Explicitly opts a private benchmark into the synthetic M14 Catalog.
+    ///
+    /// The catalog must be the exact root, with the full verified graph,
+    /// no remotes and a stable repository identity. Normal project use
+    /// leaves this capability absent.
+    pub fn with_catalog(mut self, source: &forgecrade_git::Repository) -> Result<Self> {
+        source.require_local()?;
+        if source.head("main")? != forgecrade_git::CATALOG_BASE {
+            return Err(TextError::Source);
+        }
+        source.verify_catalog(forgecrade_git::CATALOG_BASE)?;
+        self.catalog = Some(CatalogSource {
+            path: source.path().to_owned(),
+            identity: source.identity().to_owned(),
+        });
+        Ok(self)
+    }
+
+    /// Classifies a source using this coordinator's explicit fixture capability.
+    pub fn inspect_source(
+        &self,
+        repo: &forgecrade_git::Repository,
+        run: &IntakeRun,
+        selection: &TextSelection,
+    ) -> Result<PlanSource> {
+        let names = crate::spec::names(selection)?;
+        let profile = self.profile(repo, run)?;
+        let [module, suite] = crate::git::read_source_for(repo, run, names, profile)?;
+        crate::spec::source_kind(names, &module, &suite)
+    }
+
+    pub(crate) fn profile(
+        &self,
+        repo: &forgecrade_git::Repository,
+        run: &IntakeRun,
+    ) -> Result<Profile> {
+        let Some(catalog) = &self.catalog else {
+            return Ok(Profile::Flat);
+        };
+        if catalog.path != repo.path()
+            || catalog.identity != repo.identity()
+            || run.sha().as_str() != forgecrade_git::CATALOG_BASE
+            || run.branch.as_str() != "main"
+        {
+            return Err(TextError::Source);
+        }
+        Ok(Profile::Catalog)
     }
 
     /// Applies a scoped Text launch, decision, or pause.
@@ -317,7 +381,7 @@ impl TextWorkflow {
                 }
                 validate_work(run, plan, scope.project)?;
                 let source = self.source(scope, Instant::now() + COMMAND_DEADLINE)?;
-                if inspect_source(&source, run, &binding.selection)? != binding.source {
+                if self.inspect_source(&source, run, &binding.selection)? != binding.source {
                     return Err(TextError::Source);
                 }
             }
@@ -451,10 +515,18 @@ impl TextWorkflow {
     }
 
     fn verify_candidate(&self, scope: Scope, view: &ProjectView) -> Result<WorkRepository> {
-        let deadline = Instant::now() + COMMAND_DEADLINE;
+        // A Catalog decision rechecks over 5,000 checkout paths and the
+        // authenticated graphs before transferring any objects.
+        let budget = if self.catalog.is_some() {
+            Duration::from_secs(45)
+        } else {
+            COMMAND_DEADLINE
+        };
+        let deadline = Instant::now() + budget;
         let run = scope.run(view)?;
         let source = self.source(scope, deadline)?;
-        let work = WorkRepository::open(&self.workspace()?, source, run, deadline)?;
+        let profile = self.profile(&source, run)?;
+        let work = WorkRepository::open(&self.workspace()?, source, run, profile)?;
         work.verify(run)?;
         Ok(work)
     }

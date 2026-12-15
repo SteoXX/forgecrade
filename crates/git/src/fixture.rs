@@ -674,6 +674,18 @@ pub(crate) struct VerifiedFile {
 pub(crate) fn verify_tree(repo: &Repository, sha: &str) -> Result<Vec<VerifiedFile>, GitError> {
     let deadline = repo.ready()?;
     let tree = repo.commit(sha, deadline)?.tree;
+    // The full Catalog graph receives the same authenticated file coverage
+    // through one bounded batch.
+    let root = repo.tree(&tree, deadline)?;
+    if root.len() == 3
+        && root.iter().any(|entry| {
+            entry.mode == Mode::Tree
+                && entry.name == b"library"
+                && entry.sha == crate::catalog::CATALOG_TREE
+        })
+    {
+        return repo.catalog_files(sha);
+    }
     let mut pending = VecDeque::from([(String::new(), tree)]);
     let mut files = Vec::new();
     let mut count = 0;

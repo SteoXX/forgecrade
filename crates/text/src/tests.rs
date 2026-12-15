@@ -8,6 +8,7 @@ use forgecrade_git::IsolatedRepository;
 use tempfile::TempDir;
 
 use super::*;
+use crate::inspect_source;
 
 struct Fixture {
     _temp: TempDir,
@@ -19,6 +20,10 @@ struct Fixture {
 }
 
 fn prepare() -> Result<Fixture> {
+    prepare_fixture(false)
+}
+
+fn prepare_fixture(catalog: bool) -> Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let projects = root.join("projects with spaces Ω");
@@ -27,8 +32,11 @@ fn prepare() -> Result<Fixture> {
     fs::create_dir(&state)?;
     let source = projects.join("Text");
     let git = IsolatedRepository::create(&source)?;
-    let sha: Sha = git
-        .seed(
+    let sha: Sha = if catalog {
+        git.seed_catalog(&forgecrade_runtime::catalog_files())?;
+        forgecrade_git::CATALOG_BASE.parse()?
+    } else {
+        git.seed(
             &[
                 (
                     "index.mjs",
@@ -38,11 +46,17 @@ fn prepare() -> Result<Fixture> {
             ],
             "test: seed a synthetic Text fixture",
         )?
-        .parse()?;
+        .parse()?
+    };
     let database = state.join("forgecrade.sqlite");
     let worker = TextWorkflow::new(database.clone(), state);
     let mut store = Store::open(&database)?;
     let repo = git.repository();
+    let worker = if catalog {
+        worker.with_catalog(repo)?
+    } else {
+        worker
+    };
     let root: Digest = repo.scope().parse()?;
     let entry = store.register_project(
         root,
@@ -99,15 +113,23 @@ fn prepare() -> Result<Fixture> {
         project,
         version: view.version,
     };
+    let (space, input, expected) = if catalog {
+        (TextOperation::Trim, "  Città  Blu  ", "CITTÀ  BLU")
+    } else {
+        (TextOperation::Spaces, " a  b ", "A B")
+    };
     let selection = TextSelection {
-        operations: vec![TextOperation::Spaces, TextOperation::Upper],
+        operations: vec![space, TextOperation::Upper],
         files: vec![WorkFile::Index, WorkFile::IndexTest],
-        input: " a  b ".to_owned(),
-        expected: "A B".to_owned(),
+        input: input.to_owned(),
+        expected: expected.to_owned(),
     };
     let request = scope.run(&view)?;
+    if catalog {
+        assert!(inspect_source(repo, request, &selection).is_err());
+    }
     assert_eq!(
-        inspect_source(repo, request, &selection)?,
+        worker.inspect_source(repo, request, &selection)?,
         PlanSource::Standard
     );
     let resolution = propose_work(project, request, &selection, Some(PlanSource::Standard));
@@ -371,5 +393,150 @@ async fn restart_observes_attributed_delivery_without_republishing() -> Result<(
         repo.exact_ref(&work_ref(scope.run))?,
         gate.candidate.as_str()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_qualification_requires_frozen_library_on_recovery() -> Result<()> {
+    if !forgecrade_runtime::probe_check_support().await {
+        assert!(
+            std::env::var_os("FORGECRADE_REQUIRE_TEXT_SANDBOX").is_none(),
+            "a qualified Text sandbox is required for Catalog QA"
+        );
+        eprintln!("Text sandbox unavailable; skipped Catalog fixture after QA");
+        return Ok(());
+    }
+
+    let Fixture {
+        _temp,
+        worker,
+        source,
+        scope,
+        sha,
+        launch,
+    } = prepare_fixture(true)?;
+    let checkout_file = source.join("index.mjs");
+    let index_file = source.join(".git/index");
+    fs::write(&checkout_file, b"// untouched synthetic draft\n")?;
+    let initial_index = fs::read(&index_file)?;
+    let token = CancellationToken::new();
+    let gated = worker
+        .apply(scope.root, launch, token)
+        .await
+        .inspect_err(|error| eprintln!("Catalog launch: {error}"))?;
+    let ApprovalPhase::Gate(gate) = phase(scope, &gated)? else {
+        return Err(TextError::State);
+    };
+    assert_eq!(workflow(scope, &gated)?.attempts.len(), 5);
+    let decision = ProjectAction::Decide {
+        scope: CommandScope {
+            key: OperationId::new(),
+            project: scope.project,
+            version: gated.version,
+        },
+        run: scope.run,
+        gate,
+        choice: Choice::Approve,
+    };
+    let approved = worker.append(scope, &decision)?.into_value();
+    let work = worker
+        .verify_candidate(scope, &approved)
+        .inspect_err(|error| eprintln!("Catalog gate verification: {error}"))?;
+    work.publish(scope.run(&approved)?, gate, || {
+        worker.read(scope).is_ok_and(|view| {
+            phase(scope, &view).is_ok_and(|phase| phase == ApprovalPhase::Approved(gate))
+        })
+    })
+    .inspect_err(|error| eprintln!("Catalog publication: {error}"))?;
+    drop(work);
+
+    let repo = forgecrade_git::Repository::inspect(&source)?;
+    let reopened = TextWorkflow::new(worker.database, worker.state).with_catalog(&repo)?;
+    // The pinned blob is the first inventory in the disposable fixture.
+    let missing = source.join(".git/objects/33/5879795617cd00981faff8f9af56485a13faf4");
+    let held = _temp.path().join("held-library-object");
+    fs::rename(&missing, &held)?;
+    assert!(repo.verify_catalog(gate.candidate.as_str()).is_err());
+    let uncertain = reopened
+        .reconcile(scope.root, scope.project, scope.run)
+        .await?;
+    assert_eq!(
+        phase(scope, &uncertain)?,
+        ApprovalPhase::DeliveryUncertain(gate)
+    );
+
+    fs::rename(&held, &missing)?;
+    let restored = reopened
+        .reconcile(scope.root, scope.project, scope.run)
+        .await?;
+    assert_eq!(phase(scope, &restored)?, ApprovalPhase::Delivered(gate));
+    let observed = reopened
+        .reconcile(scope.root, scope.project, scope.run)
+        .await?;
+    assert_eq!(restored, observed);
+    repo.confirm_catalog(
+        scope.run.as_str().parse().map_err(|_| TextError::State)?,
+        gate.id.as_str().parse().map_err(|_| TextError::State)?,
+        gate.candidate.as_str(),
+    )?;
+    assert_eq!(repo.head("main")?, sha.as_str());
+    assert_eq!(fs::read(checkout_file)?, b"// untouched synthetic draft\n");
+    assert_eq!(fs::read(index_file)?, initial_index);
+    Ok(())
+}
+
+#[test]
+fn catalog_import_refuses_a_missing_base_object_before_writing_the_private_ref() -> Result<()> {
+    use forgecrade_git::{Attribution, CheckoutSnapshot, Delivery, Edit, Repository};
+    use sha2::{Digest as _, Sha256};
+
+    let Fixture {
+        _temp,
+        source,
+        scope,
+        ..
+    } = prepare_fixture(true)?;
+    let source_repo = Repository::inspect(&source)?;
+    let working = IsolatedRepository::create(&_temp.path().join("private"))?;
+    working.reproduce_catalog(&source_repo)?;
+    let attempt = uuid::Uuid::new_v4();
+    let base = forgecrade_git::CATALOG_BASE;
+    let checkout = working.checkout(attempt, base)?;
+    let original = source_repo.read_catalog(base)?;
+    let digest = forgecrade_domain::Digest::from_bytes(Sha256::digest(original.module()).into());
+    let candidate = working.record(
+        &checkout,
+        "test: change one permitted file",
+        &[Edit {
+            path: "index.mjs",
+            before: digest.as_str(),
+            text: "export function format(value) { return value.trim().toUpperCase() }\n",
+        }],
+    )?;
+    let paths = working.catalog_snapshot_paths(attempt, base, &candidate.sha)?;
+    let expiry = now()? + APPROVAL_LIFETIME_MS;
+    let request = Delivery::new(
+        "main",
+        base,
+        &candidate.sha,
+        Attribution::Text {
+            run: scope.run.as_str().parse().map_err(|_| TextError::State)?,
+            gate: uuid::Uuid::new_v4(),
+        },
+        expiry,
+        CheckoutSnapshot::capture_catalog(&paths)?,
+    )?;
+
+    let missing = source.join(".git/objects/33/5879795617cd00981faff8f9af56485a13faf4");
+    let held = _temp.path().join("held-library-object");
+    fs::rename(missing, held)?;
+    assert!(
+        working
+            .publish_catalog(&source_repo, &request, || expiry - 1)
+            .is_err()
+    );
+    assert!(source_repo.exact_ref(&work_ref(scope.run)).is_err());
+    assert_eq!(source_repo.head("main")?, base);
+    working.verify_evidence(&candidate)?;
     Ok(())
 }

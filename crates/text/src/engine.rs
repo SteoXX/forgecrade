@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     Result, TextError,
     coordinator::{Control, TextWorkflow, check_deadline, workflow},
-    git::{WorkRepository, binding},
+    git::{Profile, WorkRepository, binding},
     spec,
 };
 
@@ -50,7 +50,9 @@ impl TextWorkflow {
                 let view = this.running(scope)?;
                 let source = this.source(scope, deadline)?;
                 check_deadline(&token, deadline)?;
-                let work = WorkRepository::create(&this.workspace()?, source, scope.run(&view)?)?;
+                let run = scope.run(&view)?;
+                let profile = this.profile(&source, run)?;
+                let work = WorkRepository::create(&this.workspace()?, source, run, profile)?;
                 Ok(Arc::new(work))
             })
             .await?;
@@ -244,6 +246,32 @@ impl TextWorkflow {
                         diagnose_text(selection, &module, &suite, budget, cancel.clone()),
                     )
                     .await?;
+                if result.diagnosis == QaDiagnosis::Passed && work.profile == Profile::Catalog {
+                    let cancel = control.cancel.child_token();
+                    let report = self
+                        .observe_check(
+                            control,
+                            &cancel,
+                            forgecrade_runtime::score_catalog(&module, &suite, cancel.clone()),
+                        )
+                        .await?
+                        .map_err(|error| {
+                            tracing::debug!(
+                                ?error,
+                                "Catalog check did not produce confirmed evidence"
+                            );
+                            TextError::Qa(QaPhase::Generated)
+                        })?;
+                    if !report.build
+                        || report.pass != 12
+                        || report.total != 12
+                        || !report.regression
+                        || report.suite_id != forgecrade_runtime::catalog_suite_id()
+                    {
+                        return Err(TextError::Qa(QaPhase::Generated));
+                    }
+                    tracing::debug!(pass = report.pass, suite_id = %report.suite_id, "Catalog acceptance verified");
+                }
                 let (verdict, checks, exit) = match result.diagnosis {
                     QaDiagnosis::Passed => (WorkVerdict::Passed, QaChecks::Passed, 0),
                     QaDiagnosis::Logic => (WorkVerdict::Logic, QaChecks::Logic, 1),

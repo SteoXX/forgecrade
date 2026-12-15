@@ -4,6 +4,7 @@
 //! constructed in a new directory with its own object store and sanitized Git configuration.
 
 mod archive;
+mod catalog;
 mod command;
 mod fixture;
 mod identity;
@@ -14,6 +15,7 @@ pub use archive::{
     ArchiveHistory, ArchivedRef, HeldCommit, RefEvidence, archive_attribution,
     capture_archive_pack, read_archive_ref, restore_archive_pack,
 };
+pub use catalog::{CATALOG_BASE, CATALOG_TREE, CatalogSnapshot};
 pub use fixture::{Edit, GitEvidence, IsolatedRepository, Worktree};
 pub use publication::{Attribution, CheckoutSnapshot, Delivery};
 pub use repository::{Branch, Repository};

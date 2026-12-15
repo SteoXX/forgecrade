@@ -62,7 +62,16 @@ impl CheckoutSnapshot {
     /// Paths must be canonical, ordinary files or directories. Platforms without an
     /// equivalent change-time guarantee refuse publication before accessing Git.
     pub fn capture(paths: &[PathBuf]) -> Result<Self, GitError> {
-        if paths.is_empty() || paths.len() > 256 {
+        Self::capture_bounded(paths, 256)
+    }
+
+    /// Captures the exact file identities for all frozen Catalog worktrees.
+    pub fn capture_catalog(paths: &[PathBuf]) -> Result<Self, GitError> {
+        Self::capture_bounded(paths, 9 * 1_040)
+    }
+
+    fn capture_bounded(paths: &[PathBuf], limit: usize) -> Result<Self, GitError> {
+        if paths.is_empty() || paths.len() > limit {
             return Err(GitError::InvalidInput);
         }
         let entries = paths
@@ -190,6 +199,33 @@ impl IsolatedRepository {
         names: &[&str],
         now: impl Fn() -> u64,
     ) -> Result<(), GitError> {
+        self.publish_text_graph(destination, delivery, now, |repo, sha| {
+            repo.read_flat(sha, names).map(|_| ())
+        })
+    }
+
+    /// Imports an authenticated Catalog candidate and publishes only the approved private ref.
+    ///
+    /// The frozen catalog base and library must be complete before and after transfer.
+    pub fn publish_catalog(
+        &self,
+        destination: &Repository,
+        delivery: &Delivery,
+        now: impl Fn() -> u64,
+    ) -> Result<(), GitError> {
+        if delivery.base != crate::catalog::CATALOG_BASE || delivery.base_branch != "main" {
+            return Err(GitError::InvalidInput);
+        }
+        self.publish_text_graph(destination, delivery, now, Repository::verify_catalog)
+    }
+
+    fn publish_text_graph(
+        &self,
+        destination: &Repository,
+        delivery: &Delivery,
+        now: impl Fn() -> u64,
+        authenticate: impl Fn(&Repository, &str) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         if !matches!(delivery.attribution, Attribution::Text { .. }) {
             return Err(GitError::InvalidInput);
         }
@@ -202,24 +238,24 @@ impl IsolatedRepository {
             return Err(GitError::StaleApproval);
         }
         delivery.snapshot.unchanged()?;
-        self.repository.read_flat(&delivery.candidate, names)?;
-        destination.read_flat(&delivery.base, names)?;
+        authenticate(&self.repository, &delivery.candidate)?;
+        authenticate(destination, &delivery.base)?;
         let pack = self.run(
             ["pack-objects", "--stdout", "--revs", "--threads=1"],
             format!("{}\n^{}\n", delivery.candidate, delivery.base).as_bytes(),
         )?;
         delivery.snapshot.unchanged()?;
         ensure_safe_object_import(destination)?;
+        if now() >= delivery.expires_at {
+            return Err(GitError::StaleApproval);
+        }
         run(&mut destination.command(), ["unpack-objects", "-q"], &pack)?;
-        destination.read_flat(&delivery.candidate, names)?;
+        authenticate(destination, &delivery.candidate)?;
         publish_ref(destination, delivery, &now)?;
         destination
-            .confirm_text(
-                text_run(delivery.attribution)?.0,
-                text_run(delivery.attribution)?.1,
-                &delivery.candidate,
-                names,
-            )
+            .confirm_observed(delivery.attribution, &delivery.candidate, || {
+                authenticate(destination, &delivery.candidate)
+            })
             .map_err(|_| GitError::Uncertain)
     }
 
@@ -260,6 +296,13 @@ impl Repository {
         })
     }
 
+    /// Reconcile a Catalog delivery using the attributed ref and complete graph evidence.
+    pub fn confirm_catalog(&self, run: Uuid, gate: Uuid, candidate: &str) -> Result<(), GitError> {
+        self.confirm_observed(Attribution::Text { run, gate }, candidate, || {
+            self.verify_catalog(candidate)
+        })
+    }
+
     /// Reconcile Minutes by its exact attributed ref and expected two-file revision.
     pub fn confirm_minutes(&self, run: Uuid, candidate: &str, base: &str) -> Result<(), GitError> {
         self.confirm_observed(Attribution::Minutes { run }, candidate, || {
@@ -294,13 +337,6 @@ impl Repository {
         check_ref()?;
         verify_objects()?;
         check_ref()
-    }
-}
-
-fn text_run(attribution: Attribution) -> Result<(Uuid, Uuid), GitError> {
-    match attribution {
-        Attribution::Text { run, gate } => Ok((run, gate)),
-        _ => Err(GitError::InvalidInput),
     }
 }
 

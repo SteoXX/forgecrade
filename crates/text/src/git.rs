@@ -1,7 +1,6 @@
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
-    time::Instant,
 };
 
 use forgecrade_domain::{
@@ -22,11 +21,18 @@ use crate::{
 
 type FilePair = [Vec<u8>; 2];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Flat,
+    Catalog,
+}
+
 pub(crate) struct WorkRepository {
     source: Repository,
     isolated: IsolatedRepository,
     names: [&'static str; 2],
     mutation: Mutex<()>,
+    pub(crate) profile: Profile,
 }
 
 pub(crate) fn read_source(
@@ -34,12 +40,21 @@ pub(crate) fn read_source(
     run: &IntakeRun,
     names: [&str; 2],
 ) -> Result<FilePair> {
+    read_source_for(repo, run, names, Profile::Flat)
+}
+
+pub(crate) fn read_source_for(
+    repo: &Repository,
+    run: &IntakeRun,
+    names: [&str; 2],
+    profile: Profile,
+) -> Result<FilePair> {
     repo.require_local()?;
     let branch = run.request.branch.as_str();
     if repo.head(branch)? != run.sha().as_str() {
         return Err(TextError::Source);
     }
-    let inputs = read_pair(repo, run.sha(), names)?;
+    let inputs = read_pair(repo, run.sha(), names, profile)?;
     if repo.head(branch)? != run.sha().as_str() {
         return Err(TextError::Source);
     }
@@ -53,11 +68,18 @@ pub(crate) fn binding(run: &IntakeRun) -> Result<&PlanBinding> {
         .ok_or(TextError::State)
 }
 
-fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2]) -> Result<FilePair> {
-    let pair: FilePair = repo
-        .read_flat(sha.as_str(), &names)?
-        .try_into()
-        .map_err(|_| TextError::Source)?;
+fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2], profile: Profile) -> Result<FilePair> {
+    let pair: FilePair = match profile {
+        Profile::Flat => repo
+            .read_flat(sha.as_str(), &names)?
+            .try_into()
+            .map_err(|_| TextError::Source)?,
+        Profile::Catalog if names == ["index.mjs", "index.test.mjs"] => {
+            let snapshot = repo.read_catalog(sha.as_str())?;
+            [snapshot.module().to_vec(), snapshot.suite().to_vec()]
+        }
+        Profile::Catalog => return Err(TextError::Source),
+    };
     for bytes in &pair {
         spec::checked_text(bytes)?;
     }
@@ -65,20 +87,39 @@ fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2]) -> Result<FilePair> 
 }
 
 impl WorkRepository {
-    pub(crate) fn create(root: &Path, source: Repository, run: &IntakeRun) -> Result<Self> {
+    pub(crate) fn create(
+        root: &Path,
+        source: Repository,
+        run: &IntakeRun,
+        profile: Profile,
+    ) -> Result<Self> {
         let run_dir = root.join(run.id.as_str());
         create_private_dir(&run_dir)?;
         let names = spec::names(&binding(run)?.selection)?;
-        let isolated = IsolatedRepository::create(&run_dir.join("repo"))?;
+        // The Pilot archive authenticates this fixed legacy branch as well as its SHA.
+        let branch = if run.sha().as_str() == "c9b654a8df01c7da6187ff3d49b3f9a807c4833f"
+            && run.request.branch.as_str() == "pilot-base"
+        {
+            "pilot-base"
+        } else {
+            "main"
+        };
+        let isolated = IsolatedRepository::create_on_branch(&run_dir.join("repo"), branch)?;
         let work = Self {
             source,
             isolated,
             names,
             mutation: Mutex::new(()),
+            profile,
         };
         work.original(run)?;
-        work.isolated
-            .reproduce_flat(&work.source, run.sha().as_str(), &work.names)?;
+        match profile {
+            Profile::Flat => {
+                work.isolated
+                    .reproduce_flat(&work.source, run.sha().as_str(), &work.names)?
+            }
+            Profile::Catalog => work.isolated.reproduce_catalog(&work.source)?,
+        }
         Ok(work)
     }
 
@@ -86,7 +127,7 @@ impl WorkRepository {
         root: &Path,
         source: Repository,
         run: &IntakeRun,
-        _deadline: Instant,
+        profile: Profile,
     ) -> Result<Self> {
         let names = spec::names(&binding(run)?.selection)?;
         let isolated = IsolatedRepository::open(&root.join(run.id.as_str()).join("repo"))?;
@@ -95,6 +136,7 @@ impl WorkRepository {
             isolated,
             names,
             mutation: Mutex::new(()),
+            profile,
         })
     }
 
@@ -103,7 +145,7 @@ impl WorkRepository {
     }
 
     pub(crate) fn original(&self, run: &IntakeRun) -> Result<FilePair> {
-        let inputs = read_source(&self.source, run, self.names)?;
+        let inputs = read_source_for(&self.source, run, self.names, self.profile)?;
         if spec::source_kind(self.names, &inputs[0], &inputs[1])? != binding(run)?.source {
             return Err(TextError::Source);
         }
@@ -111,7 +153,7 @@ impl WorkRepository {
     }
 
     pub(crate) fn candidate(&self, commit: Sha) -> Result<FilePair> {
-        read_pair(self.isolated.repository(), commit, self.names)
+        read_pair(self.isolated.repository(), commit, self.names, self.profile)
     }
 
     pub(crate) fn combine(&self, parents: &[Sha]) -> Result<Sha> {
@@ -168,10 +210,10 @@ impl WorkRepository {
     }
 
     pub(crate) fn verify(&self, run: &IntakeRun) -> Result<()> {
-        self.verified_paths(run).map(|_| ())
+        self.verified_paths(run, false).map(|_| ())
     }
 
-    fn verified_paths(&self, run: &IntakeRun) -> Result<Vec<std::path::PathBuf>> {
+    fn verified_paths(&self, run: &IntakeRun, capture: bool) -> Result<Vec<std::path::PathBuf>> {
         let original = self.original(run)?;
         let flow = run.workflow.as_ref().ok_or(TextError::State)?;
         if flow.mode != WorkMode::Local || run.planning.as_ref().is_some_and(|p| p.turn.is_some()) {
@@ -187,11 +229,23 @@ impl WorkRepository {
             if outcome.turn.is_some() {
                 return Err(TextError::Unavailable);
             }
-            let candidate = self.candidate(outcome.commit)?;
-            paths.extend(
-                self.verify_checkout(attempt, outcome.commit)?
-                    .snapshot_paths()?,
-            );
+            if self.profile == Profile::Flat {
+                self.candidate(outcome.commit)?;
+            }
+            match (capture, self.profile) {
+                (true, Profile::Catalog) => paths.extend(self.isolated.catalog_snapshot_paths(
+                    uuid(attempt.id.as_str())?,
+                    attempt.input.as_str(),
+                    outcome.commit.as_str(),
+                )?),
+                (true, Profile::Flat) => paths.extend(
+                    self.verify_checkout(attempt, outcome.commit)?
+                        .snapshot_paths()?,
+                ),
+                (false, _) => {
+                    self.verify_checkout(attempt, outcome.commit)?;
+                }
+            }
             if let [left, right] = attempt.parents.as_slice() {
                 let parents = repo.parents(attempt.input.as_str())?;
                 if parents != [left.as_str(), right.as_str()]
@@ -218,6 +272,7 @@ impl WorkRepository {
                     return Err(TextError::State);
                 }
                 if attempt.task == WorkTask::Examples && attempt.number > 1 {
+                    let candidate = self.candidate(outcome.commit)?;
                     let before = self.candidate(attempt.input)?;
                     if !forgecrade_runtime::corrected_suite(
                         &binding(run)?.selection,
@@ -266,8 +321,11 @@ impl WorkRepository {
         {
             return Err(TextError::State);
         }
-        let paths = self.verified_paths(run)?;
-        let snapshot = CheckoutSnapshot::capture(&paths)?;
+        let paths = self.verified_paths(run, true)?;
+        let snapshot = match self.profile {
+            Profile::Flat => CheckoutSnapshot::capture(&paths)?,
+            Profile::Catalog => CheckoutSnapshot::capture_catalog(&paths)?,
+        };
         // Check the bytes again after capturing the checkout timestamps.
         self.verify(run)?;
         let delivery = Delivery::new(
@@ -288,18 +346,28 @@ impl WorkRepository {
                 gate.expires_at
             }
         };
-        self.isolated
-            .publish_flat(&self.source, &delivery, &self.names, clock)?;
+        match self.profile {
+            Profile::Flat => {
+                self.isolated
+                    .publish_flat(&self.source, &delivery, &self.names, clock)?
+            }
+            Profile::Catalog => self
+                .isolated
+                .publish_catalog(&self.source, &delivery, clock)?,
+        }
         Ok(())
     }
 
     pub(crate) fn confirm(&self, run: &IntakeRun, gate: WorkGate) -> Result<()> {
-        self.source.confirm_text(
-            uuid(run.id.as_str())?,
-            uuid(gate.id.as_str())?,
-            gate.candidate.as_str(),
-            &self.names,
-        )?;
+        let run = uuid(run.id.as_str())?;
+        let approval = uuid(gate.id.as_str())?;
+        let candidate = gate.candidate.as_str();
+        match self.profile {
+            Profile::Flat => self
+                .source
+                .confirm_text(run, approval, candidate, &self.names)?,
+            Profile::Catalog => self.source.confirm_catalog(run, approval, candidate)?,
+        }
         Ok(())
     }
 }
