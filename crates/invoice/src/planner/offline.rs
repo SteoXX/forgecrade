@@ -84,12 +84,16 @@ impl OfflineInvoice {
     /// # Errors
     /// Refuses a different run, invalid transition or changed payload.
     pub fn control(&self, command: Control) -> Result<Plan> {
-        self.invoice.control_with(command, |plan| {
+        let controlled = self.invoice.control_with(command, |plan| {
             if plan.seed.run != self.run || plan.seed.runtime != Some(Runtime::T3) {
                 return Err(InvoiceError::Conflict);
             }
             Ok(())
-        })
+        })?;
+        if controlled.status == Status::Cancelling {
+            self.invoice.cancel.cancel();
+        }
+        Ok(controlled)
     }
 
     /// Reopen the runtime for observation only. The peer must attest all
@@ -222,17 +226,37 @@ impl OfflineInvoice {
     /// A failed observation leaves its durable reservation fenced.
     pub fn drive(&self, rt: &Handle) -> Result<Plan> {
         let invoice = &self.invoice;
-        invoice.authority()?;
         let current = self.snapshot()?;
         if current.status != Status::Running || current.paused {
             return Ok(current);
         }
+        invoice.authority()?;
         let peer = rt
             .block_on(self.check.invoice_adapter(&self.state, &invoice.cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
         let result = self.waves(rt, &peer);
         rt.block_on(peer.into_transport().shutdown())
             .map_err(|_| InvoiceError::Shutdown)?;
+        // The child and broker have both been reaped. Only this owner
+        // can turn its in-flight cancellation into a confirmed stop.
+        let final_state = invoice.update(|current, _| {
+            let live = current.ok_or(InvoiceError::Conflict)?;
+            if live.seed.run != self.run {
+                return Err(InvoiceError::Conflict);
+            }
+            if live.status != Status::Cancelling {
+                return Ok(Vec::new());
+            }
+            let token = live.lease.ok_or(InvoiceError::LeaseLost)?.token;
+            Ok(vec![PlanEvent::Stopped {
+                at: invoice.now()?,
+                token,
+                reason: StopReason::Cancel,
+            }])
+        })?;
+        if final_state.appended {
+            return Invoice::required(&final_state.events);
+        }
         result
     }
 

@@ -1735,3 +1735,56 @@ async fn offline_invoice_runs_the_reserved_dag_and_reviews_exact_candidate()
     .await??;
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn offline_invoice_fences_cancel_and_exhaustion_before_the_second_wave()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_invoice::{Control, ControlAction, Limits, Status};
+    let dir = tempfile::tempdir()?;
+    let client = Client::open_at(dir.path().join("state")).await?;
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    for cancel in [true, false] {
+        let control = client.t3_diagnostic();
+        let profile = control
+            .invoice(
+                bundle.clone().into(),
+                Limits {
+                    turns: 2,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let worker = profile.clone();
+        let driving =
+            tokio::task::spawn_blocking(move || worker.drive(&tokio::runtime::Handle::current()));
+        if cancel {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let plan = profile.snapshot()?;
+                if plan.status == Status::Reserved {
+                    let stopped =
+                        profile.control(Control::new(plan.seed.run, ControlAction::Cancel))?;
+                    assert_eq!(stopped.status, Status::Cancelling);
+                    break;
+                }
+                assert!(std::time::Instant::now() < until && !driving.is_finished());
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        let done = driving.await??;
+        assert_eq!(
+            done.status,
+            if cancel {
+                Status::Cancelled
+            } else {
+                Status::BudgetExhausted
+            }
+        );
+        assert_eq!(done.turns, 2);
+        assert!(done.gate.is_none() && done.lease.is_none());
+        assert_eq!(profile.snapshot()?, done);
+    }
+    Ok(())
+}
