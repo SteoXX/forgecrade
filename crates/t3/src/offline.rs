@@ -414,6 +414,16 @@ fn bind_profile(runtime: &Path, profile: FixtureProfile) -> Result<(), ProviderE
 // release the lock when the last runtime owner leaves, even in that interval.
 pub(crate) struct RuntimeLock(File);
 
+impl RuntimeLock {
+    /// An uncertain reap permanently fences this state pending operator inspection.
+    /// If persistence itself fails, retain ownership for this process lifetime.
+    pub(crate) fn quarantine(self: Arc<Self>) {
+        if self.0.set_len(1).and_then(|()| self.0.sync_all()).is_err() {
+            std::mem::forget(self);
+        }
+    }
+}
+
 impl Drop for RuntimeLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -446,6 +456,9 @@ pub(crate) fn runtime_lock(path: &Path) -> Result<RuntimeLock, ProviderError> {
         Err(_) => return Err(ProviderError::Storage),
     };
     lock.try_lock().map_err(|_| ProviderError::Conflict)?;
+    if lock.metadata().map_err(|_| ProviderError::Storage)?.len() != 0 {
+        return Err(ProviderError::Conflict);
+    }
     Ok(RuntimeLock(lock))
 }
 
@@ -475,7 +488,11 @@ impl RuntimeProcess {
                     &socket.path().join("control/t3.sock"),
                     requested,
                 );
-                drop(lock);
+                if matches!(result, Err(ProviderError::Transport)) {
+                    lock.quarantine();
+                } else {
+                    drop(lock);
+                }
                 let _ = done.send(result);
             })
             .map_err(|_| ProviderError::Unavailable)?;
@@ -1058,6 +1075,17 @@ mod lock_tests {
     }
 
     use super::*;
+    #[test]
+    fn unconfirmed_reap_fences_runtime_after_last_handle_is_dropped() {
+        let area = tempfile::tempdir().unwrap();
+        let path = area.path().join("runtime.lock");
+        let supervisor = Arc::new(runtime_lock(&path).unwrap());
+        let provider = supervisor.clone();
+        supervisor.quarantine();
+        drop(provider);
+        assert!(matches!(runtime_lock(&path), Err(ProviderError::Conflict)));
+    }
+
     #[test]
     fn only_last_owner_releases_lock_even_with_a_duplicate_descriptor() {
         let area = tempfile::tempdir().unwrap();

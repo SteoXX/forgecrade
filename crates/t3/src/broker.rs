@@ -49,7 +49,7 @@ impl Broker {
         let stop = CancellationToken::new();
         let run = stop.clone();
         let task = tokio::spawn(async move {
-            let _lifetime = (owner, socket_area, prepared);
+            let _lifetime = (socket_area, prepared);
             let budget = Arc::new(Semaphore::new(MAX_PEERS));
             let mut workers = JoinSet::new();
             let mut confirmed = true;
@@ -84,7 +84,13 @@ impl Broker {
             while let Some(result) = workers.join_next().await {
                 confirmed &= matches!(result, Ok(Ok(())));
             }
-            confirmed.then_some(()).ok_or(ProviderError::Transport)
+            if !confirmed {
+                tokio::task::spawn_blocking(move || owner.quarantine())
+                    .await
+                    .map_err(|_| ProviderError::Transport)?;
+                return Err(ProviderError::Transport);
+            }
+            Ok(())
         });
         Ok(Self {
             stop,
