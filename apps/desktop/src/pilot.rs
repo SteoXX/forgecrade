@@ -280,7 +280,9 @@ async fn execute(
     } else {
         operation.await?
     };
-    if let Some(scope) = request.scope {
+    if let Some(scope) = request.scope
+        && next.pending.contains(&scope)
+    {
         session.pilot.acknowledge_window(scope).await?;
         next.pending.retain(|pending| *pending != scope);
     }

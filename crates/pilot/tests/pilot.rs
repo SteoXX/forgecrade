@@ -373,6 +373,29 @@ async fn pilot_window_retains_rendered_operation_key_across_restart() {
     let recovered = reopened.recover_window(snapshot.pending[0]).await.unwrap();
     assert_eq!(recovered.selected.unwrap().version, view.version + 1);
     reopened.acknowledge_window(scope).await.unwrap();
+    let replay = reopened
+        .execute_window(&view, scope, Command::Configure(Profile::Test))
+        .await
+        .unwrap();
+    assert!(replay.pending.is_empty());
+    let current = replay.selected.unwrap();
+    assert_eq!(current.version, view.version + 1);
+    let next = CommandScope {
+        key: OperationId::new(),
+        version: current.version,
+        project: current.id,
+    };
+    reopened
+        .execute_window(&current, next, Command::Reset)
+        .await
+        .unwrap();
+    let replay = reopened
+        .execute_window(&view, scope, Command::Configure(Profile::Test))
+        .await
+        .unwrap();
+    assert_eq!(replay.pending, [next]);
+    assert_eq!(replay.selected.unwrap().version, view.version + 2);
+    reopened.acknowledge_window(next).await.unwrap();
     assert!(
         reopened
             .execute(Command::Refresh)
