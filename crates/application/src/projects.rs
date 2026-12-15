@@ -26,7 +26,7 @@ fn find_run(project: &ProjectView, id: RunId) -> Result<&IntakeRun, AppError> {
         .ok_or(AppError::Stale)
 }
 
-fn repeats(command: &Command, action: &ProjectAction) -> bool {
+pub(super) fn repeats(command: &Command, action: &ProjectAction) -> bool {
     use ProjectAction as A;
     match (command, action) {
         (Command::Configure(value), A::Configure { profile, .. }) => value == profile,
@@ -123,8 +123,16 @@ impl Session {
                     if record.identity != Some(identity) {
                         return Err(AppError::Git);
                     }
-                    self.store
-                        .attach_project_directory(record.id, root, identity, repo.path())?;
+                    match self.store.project_directory(record.id)? {
+                        Some(path) if path == repo.path() => {}
+                        Some(_) => return Err(AppError::Git),
+                        None => self.store.attach_project_directory(
+                            record.id,
+                            root,
+                            identity,
+                            repo.path(),
+                        )?,
+                    }
                     selected = Some(record.id);
                 } else {
                     let project = self.store.register_project(
@@ -203,6 +211,7 @@ impl Session {
         }
         self.selected = selected;
         Ok(Snapshot {
+            pending: self.pending_windows()?,
             projects: entries
                 .into_iter()
                 .map(|p| ProjectSummary {

@@ -1223,3 +1223,49 @@ async fn lost_intake_response_replays_original_scope_after_restart() {
         Some(view)
     );
 }
+
+#[tokio::test]
+async fn window_reopens_its_own_intent_and_retries_without_a_second_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let repo = repository(&dir, "Testo");
+    let client = Client::open_at(root.clone()).await.unwrap();
+    let initial = client
+        .execute(Command::Register(repo.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.execute(Command::Register(repo)).await.unwrap(),
+        initial
+    );
+    let id = initial.selected.as_ref().unwrap().id;
+    let version = initial.selected.as_ref().unwrap().version;
+    {
+        let intent = scope(initial.selected.as_ref().unwrap());
+        client
+            .execute_window(intent, Command::Start(intake(&initial, "criterio")))
+            .await
+            .unwrap();
+        // Window disappeared before acknowledge_window.
+        assert!(
+            client
+                .execute_window(intent, Command::Start(intake(&initial, "altro")))
+                .await
+                .is_err()
+        );
+    }
+    drop(client);
+    let reopened = Client::open_at(root).await.unwrap();
+    let selected = reopened.execute(Command::Select(id)).await.unwrap();
+    let [pending] = selected.pending.as_slice() else {
+        panic!("missing window intent")
+    };
+    let recovered = reopened.recover_window(*pending).await.unwrap();
+    let view = recovered.selected.unwrap();
+    assert_eq!(view.version, version + 1);
+    assert_eq!(view.runs.len(), 1);
+    reopened.acknowledge_window(*pending).await.unwrap();
+    let done = reopened.execute(Command::Refresh).await.unwrap();
+    assert!(done.pending.is_empty());
+    assert_eq!(done.selected, Some(view));
+}

@@ -191,6 +191,7 @@ pub(crate) fn PilotFixture(mut activity: Signal<bool>) -> Element {
                 }
             }
             if let Some(state) = snapshot.read().as_ref() {
+                {crate::pending_receipts(state, send, busy || !controls_available)}
                 if let Some(current) = session.read().as_ref()
                     && state.projects.is_empty() {
                     {
@@ -244,10 +245,16 @@ async fn execute(
     );
     let operation = async {
         if let Some(scope) = request.scope {
+            if request.recover {
+                return session.pilot.recover_window(scope).await;
+            }
             let view = rendered
                 .filter(|view| view.id == scope.project && view.version == scope.version)
                 .ok_or(PilotError::Stale)?;
-            session.pilot.execute_for(&view, request.command).await
+            session
+                .pilot
+                .execute_window(&view, scope, request.command)
+                .await
         } else {
             if !permits_global(&session.root, &request.command) {
                 return Err(PilotError::Policy);
@@ -255,7 +262,7 @@ async fn execute(
             session.pilot.execute(request.command).await
         }
     };
-    let next = if observe {
+    let mut next = if observe {
         let delay = Duration::from_millis(450);
         let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + delay, delay);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -273,6 +280,10 @@ async fn execute(
     } else {
         operation.await?
     };
+    if let Some(scope) = request.scope {
+        session.pilot.acknowledge_window(scope).await?;
+        next.pending.retain(|pending| *pending != scope);
+    }
     reconcile_snapshot(snapshot, next);
     Ok(())
 }

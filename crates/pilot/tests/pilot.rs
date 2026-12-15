@@ -326,3 +326,42 @@ async fn drain_reconciles_abandoned_authorization_without_dispatch()
     assert_eq!(Pilot::drain(root).await?, drained);
     Ok(())
 }
+
+#[tokio::test]
+async fn pilot_window_retains_rendered_operation_key_across_restart() {
+    use forgecrade_application::{CommandScope, OperationId};
+    let area = tempdir().unwrap();
+    let root = area.path().canonicalize().unwrap().join("pilot");
+    Pilot::initialize(&root).unwrap();
+    let pilot = Pilot::open(root.clone()).await.unwrap();
+    let view = pilot
+        .execute(Command::Register(root.join("projects/Pilot")))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    let scope = CommandScope {
+        key: OperationId::new(),
+        project: view.id,
+        version: view.version,
+    };
+    pilot
+        .execute_window(&view, scope, Command::Configure(Profile::Test))
+        .await
+        .unwrap();
+    drop(pilot);
+    let reopened = Pilot::open(root).await.unwrap();
+    let snapshot = reopened.execute(Command::Refresh).await.unwrap();
+    assert_eq!(snapshot.pending, [scope]);
+    let recovered = reopened.recover_window(snapshot.pending[0]).await.unwrap();
+    assert_eq!(recovered.selected.unwrap().version, view.version + 1);
+    reopened.acknowledge_window(scope).await.unwrap();
+    assert!(
+        reopened
+            .execute(Command::Refresh)
+            .await
+            .unwrap()
+            .pending
+            .is_empty()
+    );
+}

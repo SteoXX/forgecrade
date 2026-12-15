@@ -93,6 +93,7 @@ pub(crate) struct ProjectScope {
 }
 
 pub(crate) struct Request {
+    recover: bool,
     command: Command,
     scope: Option<forgecrade_application::CommandScope>,
 }
@@ -101,6 +102,7 @@ impl Request {
     pub(crate) fn global(command: Command) -> Self {
         Self {
             command,
+            recover: false,
             scope: None,
         }
     }
@@ -108,6 +110,7 @@ impl Request {
     pub(crate) fn project(scope: ProjectScope, command: Command) -> Self {
         Self {
             command,
+            recover: false,
             scope: Some(forgecrade_application::CommandScope {
                 project: scope.id,
                 version: scope.version,
@@ -186,7 +189,7 @@ fn App() -> Element {
                 spawn(async move {
                     let current = client.peek().clone();
                     if let (Some(client), Some(scope)) = (current, request.scope) {
-                        match client.execute_intent(scope, request.command).await {
+                        match send_window(&client, scope, request).await {
                             Ok(next) => reconcile_snapshot(snapshot, next),
                             Err(_) => notice.set(Some(
                                 "Impossibile confermare lo stop. Verifica lo stato del tentativo.",
@@ -439,6 +442,7 @@ fn App() -> Element {
                 div { hidden: active != Screen::Projects,
                         h1 { class: "sr-only", "Progetti Git · Dashboard locale" }
                         if let Some(data) = snapshot.read().as_ref() {
+                            {pending_receipts(data, send, matches!(*status.read(), LocalStatus::Busy) || control_pending())}
                             {projects::render(data, send, healthy, busy, !*control_pending.read() && (healthy || busy))}
                         } else {
                             section { class: "panel loading", aria_busy: busy,
@@ -464,6 +468,37 @@ fn App() -> Element {
     }
 }
 
+fn pending_receipts(data: &Snapshot, send: Callback<Request>, busy: bool) -> Element {
+    rsx! {
+        if !busy {
+            for scope in data.pending.iter().copied() {
+                div { class: "notice warning between", role: "alert",
+                    p { "Conferma mancante per la revisione {scope.version}. Verifica l’esito originale senza ripetere l’azione." }
+                    button { r#type: "button", class: "btn outline",
+                        onclick: move |_| send.call(Request {command: Command::Refresh, scope:Some(scope), recover:true}),
+                        "Recupera conferma"
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_window(
+    client: &Client,
+    scope: forgecrade_application::CommandScope,
+    request: Request,
+) -> Result<Snapshot, forgecrade_application::AppError> {
+    let mut next = if request.recover {
+        client.recover_window(scope).await?
+    } else {
+        client.execute_window(scope, request.command).await?
+    };
+    client.acknowledge_window(scope).await?;
+    next.pending.retain(|pending| *pending != scope);
+    Ok(next)
+}
+
 async fn execute(
     request: Request,
     mut service: Signal<Option<Client>>,
@@ -486,7 +521,7 @@ async fn execute(
         }
     };
     let result = if let Some(scope) = request.scope {
-        client.execute_intent(scope, request.command).await
+        send_window(&client, scope, request).await
     } else {
         client.execute(request.command).await
     };
@@ -495,7 +530,12 @@ async fn execute(
             reconcile_snapshot(snapshot, next);
             status.set(LocalStatus::Ready);
         }
-        Err(error) => status.set(LocalStatus::Error(error.to_string())),
+        Err(error) => {
+            if let Ok(next) = client.execute(Command::Refresh).await {
+                reconcile_snapshot(snapshot, next);
+            }
+            status.set(LocalStatus::Error(error.to_string()));
+        }
     }
 }
 

@@ -219,6 +219,48 @@ impl Pilot {
     /// Returns an error for expired UI state, a disallowed operation, outstanding
     /// work or when the lifetime request quota is exhausted.
     pub async fn execute_for(&self, view: &ProjectView, command: Command) -> Result<Snapshot> {
+        self.apply_scoped(view, command, None).await
+    }
+
+    /// Retain the renderer key without weakening the one-project policy.
+    pub async fn execute_window(
+        &self,
+        view: &ProjectView,
+        scope: forgecrade_application::CommandScope,
+        command: Command,
+    ) -> Result<Snapshot> {
+        if scope.project != view.id || scope.version != view.version {
+            return Err(PilotError::Stale);
+        }
+        self.apply_scoped(view, command, Some(scope)).await
+    }
+
+    /// Confirm only a previously recorded intent on the verified Pilot.
+    pub async fn recover_window(
+        &self,
+        scope: forgecrade_application::CommandScope,
+    ) -> Result<Snapshot> {
+        self.verify().await?;
+        let snapshot = self.client.recover_window(scope).await?;
+        validate_snapshot(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Confirm that the Pilot window received the scoped result.
+    pub async fn acknowledge_window(
+        &self,
+        scope: forgecrade_application::CommandScope,
+    ) -> Result<()> {
+        self.client.acknowledge_window(scope).await?;
+        Ok(())
+    }
+
+    async fn apply_scoped(
+        &self,
+        view: &ProjectView,
+        command: Command,
+        scope: Option<forgecrade_application::CommandScope>,
+    ) -> Result<Snapshot> {
         self.verify().await?;
         let _slot = if makes_reservation(&command) {
             Some(self.active.try_acquire().map_err(|_| PilotError::Busy)?)
@@ -255,7 +297,10 @@ impl Pilot {
             | Command::Decide(_, _, _) => {}
             _ => return Err(PilotError::Policy),
         }
-        let snapshot = self.client.execute_for(&current, command).await?;
+        let snapshot = match scope {
+            Some(original) => self.client.execute_window(original, command).await?,
+            None => self.client.execute_for(&current, command).await?,
+        };
         validate_snapshot(&snapshot)?;
         Ok(snapshot)
     }

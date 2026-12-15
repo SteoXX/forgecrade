@@ -8,6 +8,7 @@ mod archive;
 mod atlas;
 mod checks;
 mod fixtures;
+mod intents;
 pub use fixtures::InvoiceCommand;
 mod minutes;
 mod projects;
@@ -43,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 use projects::Prepared;
 
 /// Only these operator actions can enter the application from the desktop.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Command {
     /// Read the registry and the currently selected project.
     Refresh,
@@ -108,6 +110,8 @@ pub struct RestoreSummary {
 pub struct Snapshot {
     /// All explicitly registered projects.
     pub projects: Vec<ProjectSummary>,
+    /// Window requests still awaiting receipt confirmation, scoped to this selection.
+    pub pending: Vec<CommandScope>,
     /// Current selection and history.
     pub selected: Option<ProjectView>,
     /// Actual current local heads of the selected repository.
