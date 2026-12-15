@@ -245,7 +245,7 @@ async fn execute(
     let operation = async {
         if let Some(scope) = request.scope {
             let view = rendered
-                .filter(|view| view.id == scope.id && view.version == scope.version)
+                .filter(|view| view.id == scope.project && view.version == scope.version)
                 .ok_or(PilotError::Stale)?;
             session.pilot.execute_for(&view, request.command).await
         } else {
