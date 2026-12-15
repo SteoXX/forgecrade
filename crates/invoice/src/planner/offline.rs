@@ -558,7 +558,14 @@ impl OfflineInvoice {
         let binding = invoice.binding()?;
         let check = rt
             .block_on(OfflineCheck::prepare(binding.bundle, &invoice.cancel))
-            .map_err(|_| InvoiceError::ExternalRuntime)?;
+            .map_err(|_error| {
+                #[cfg(test)]
+                eprintln!(
+                    "invoice reopen phase={:?}, reason={}",
+                    _error.stage, _error.code
+                );
+                InvoiceError::ExternalRuntime
+            })?;
         if invoice.binding()?.seed != binding.seed {
             return Err(InvoiceError::Conflict);
         }

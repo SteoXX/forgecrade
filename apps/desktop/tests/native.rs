@@ -1516,7 +1516,20 @@ fn pinned_invoice_reopens_networkless_candidate() -> TestResult<()> {
     while !root.join("invoice-ready").exists() {
         desktop.running()?;
         if Instant::now() >= until {
-            return Err("invoice gate timeout".into());
+            let phase = fixture.snapshot()?.map(|p| {
+                (
+                    p.status,
+                    p.paused,
+                    p.turns,
+                    p.hold,
+                    p.limit,
+                    p.reviews.len(),
+                )
+            });
+            return Err(format!(
+                "invoice gate timeout (status, paused, turns, hold, limit, reviews) {phase:?}"
+            )
+            .into());
         }
         thread::sleep(Duration::from_millis(100));
     }
