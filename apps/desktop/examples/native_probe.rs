@@ -29,12 +29,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))?;
             runtime.spawn(async move {
                 if lost.recv().await.is_some() {
-                    tokio::fs::write(root.join("lost"), []).await.unwrap();
+                    return tokio::fs::write(root.join("lost"), []).await;
                 }
+                Ok(())
             });
             Some(client)
         }
-        "minutes" | "history" | "window-retry" => None,
+        "minutes" | "history" | "planning" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
@@ -59,10 +60,19 @@ fn Probe() -> Element {
                     | "retry"
                     | "settled"
                     | "advanced"
+                    | "quota"
+                    | "limited"
+                    | "cancel"
+                    | "cancelled"
             ) {
-                tokio::fs::write(stage, []).await.unwrap();
+                tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(stage)
+                    .await?;
             }
         }
+        Ok::<(), std::io::Error>(())
     });
     rsx! { App {} }
 }

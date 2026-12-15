@@ -434,7 +434,10 @@ fn git_at(path: &Path, args: &[&str]) -> TestResult<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-async fn prepare_text(root: &Path) -> TestResult<forgecrade_application::ProjectView> {
+async fn prepare_text(
+    root: &Path,
+    require_checks: bool,
+) -> TestResult<forgecrade_application::ProjectView> {
     use forgecrade_application::{Command as Action, IntakeRequest, Priority, Profile};
     let repo = root.join("Testo");
     fs::create_dir(&repo)?;
@@ -458,7 +461,9 @@ async fn prepare_text(root: &Path) -> TestResult<forgecrade_application::Project
     let configured = client
         .execute_for(&project, Action::Configure(Profile::Test))
         .await?;
-    assert!(configured.checks_available);
+    if require_checks {
+        assert!(configured.checks_available);
+    }
     let head = &configured.branches[0];
     let request = IntakeRequest {
         branch: head.branch.clone(), sha: head.sha, profile: Profile::Test,
@@ -505,7 +510,7 @@ fn text_case(cancel: bool) -> TestResult<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let project = runtime.block_on(prepare_text(arena.path()))?;
+    let project = runtime.block_on(prepare_text(arena.path(), true))?;
     let run = project.runs[0].id;
     let repo = arena.path().join("Testo");
     let display = IsolatedDisplay::start(arena.path())?;
@@ -834,6 +839,93 @@ fn sandbox_minutes_gate_tracks_focus_expiry_and_drift() -> TestResult<()> {
             );
         }
         desktop.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_planner_recovery() -> TestResult<()> {
+    use forgecrade_application::*;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for (issue, stage) in [
+        (Some(PlanningIssue::Quota), "quota"),
+        (Some(PlanningIssue::RateLimit), "limited"),
+        (None, "cancel"),
+    ] {
+        let arena = tempfile::tempdir()?;
+        let root = arena.path();
+        let view = runtime.block_on(prepare_text(root, false))?;
+        let state = root.join("data/forgecrade/state");
+        let mut store = forgecrade_persistence::Store::open(&state.join("forgecrade.sqlite"))?;
+        let entry = store.projects()?.remove(0);
+        let run = &view.runs[0];
+        let id = AttemptId::new();
+        let mut request = ProjectAction::Suggest {
+            scope: CommandScope {
+                project: view.id,
+                key: OperationId::new(),
+                version: view.version,
+            },
+            run: run.id,
+            sha: run.sha,
+            files: SuggestionFiles,
+            mode: WorkMode::T3,
+            reservation: None,
+        };
+        let version = PlanningVersion::Two;
+        let context = planner_context(&entry, run, &request, version)?;
+        if let ProjectAction::Suggest { reservation, .. } = &mut request {
+            *reservation = Some(Reservation::new(id, 123, context, version));
+        }
+        let digest = entry.root.ok_or("registration")?;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        store.append_project_event(digest, &request, at)?;
+        if let Some(issue) = issue {
+            store.append_project_event(
+                digest,
+                &ProjectAction::Suggested {
+                    project: view.id,
+                    run: run.id,
+                    observation: SuggestionObservation {
+                        id,
+                        token: 123,
+                        context,
+                        verified_at: Some(at),
+                        result: SuggestionResult::Issue { issue },
+                    },
+                },
+                at,
+            )?;
+        }
+        drop(store);
+        let display = IsolatedDisplay::start(root)?;
+        let mut desktop = Desktop::launch(&display, root, Some("planning"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 99, 180)?;
+        observed(&mut desktop, root, stage)?;
+        if issue.is_none() {
+            display.focus_and_key(window, "Return")?;
+            observed(&mut desktop, root, "cancelled")?;
+        }
+        desktop.stop()?;
+        assert!(
+            !state
+                .join(format!("forgecrade.sqlite.suggest-{id}.json"))
+                .exists()
+        );
+        let client = runtime.block_on(Client::open_at(state))?;
+        let after = runtime
+            .block_on(client.execute(Command::Select(view.id)))?
+            .selected
+            .ok_or("selection")?;
+        assert_eq!(after.version, view.version + 2);
+        let plan = after.runs[0].planning.as_ref().ok_or("reservation")?;
+        assert_eq!(plan.reservation.id, id);
+        assert_eq!(plan.issue, issue.or(Some(PlanningIssue::Cancelled)));
     }
     Ok(())
 }

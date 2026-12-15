@@ -1620,6 +1620,7 @@ dependencies = [
  "dioxus",
  "dioxus-ssr",
  "forgecrade-application",
+ "forgecrade-persistence",
  "forgecrade-pilot",
  "forgecrade-platform",
  "rfd 0.17.2",

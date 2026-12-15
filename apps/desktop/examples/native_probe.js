@@ -10,6 +10,14 @@ const visible = el => el && el.getClientRects().length > 0
 const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
 const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
 setInterval(() => {
+    if (document.body.innerText.includes('Quota esaurita.')) report('quota')
+    if (document.body.innerText.includes('Limite di frequenza raggiunto.')) report('limited')
+    if (document.body.innerText.includes('Tentativo annullato.')) report('cancelled')
+    const cancel = button('Annulla tentativo')
+    if (cancel && !cancel.disabled && !seen.has('cancel')) {
+        cancel.focus()
+        report('cancel')
+    }
     const diff = button('Diff del candidato')
     if (diff && !seen.has('diff')) {
         seen.add('diff')
