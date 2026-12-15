@@ -1,0 +1,270 @@
+use super::*;
+use forgecrade_git::Repository;
+use forgecrade_persistence::restore_snapshot_with_invoice;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub(super) enum Prepared {
+    Recorded,
+    Planning(Box<suggestions::Job>),
+    Check(Box<checks::Reservation>),
+    Workflow(Digest, Box<ProjectAction>),
+}
+
+fn inspect(repo: &Path) -> Result<Repository, AppError> {
+    Ok(Repository::inspect_before(
+        repo,
+        Instant::now() + Duration::from_secs(4),
+    )?)
+}
+
+fn find_run(project: &ProjectView, id: RunId) -> Result<&IntakeRun, AppError> {
+    project
+        .runs
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or(AppError::Stale)
+}
+
+impl Session {
+    fn repo(&self, entry: &ProjectRegistration) -> Result<Repository, AppError> {
+        let path = self
+            .store
+            .project_directory(entry.id)?
+            .ok_or(AppError::Git)?;
+        let repo = inspect(&path)?;
+        if Some(repo.identity().parse()?) != entry.identity
+            || Some(repo.scope().parse()?) != entry.root
+        {
+            return Err(AppError::Git);
+        }
+        Ok(repo)
+    }
+
+    pub(super) fn navigate(&mut self, command: Command) -> Result<Snapshot, AppError> {
+        let mut selected = self.selected;
+        match command {
+            Command::Refresh => (),
+            Command::Register(path) => {
+                let repo = inspect(&path)?;
+                let name = repo
+                    .path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or(AppError::Git)?;
+                if self.owner.root().starts_with(repo.path())
+                    || repo.path().starts_with(self.owner.root())
+                    || repo.branches()?.is_empty()
+                {
+                    return Err(AppError::Git);
+                }
+                repo.revalidate()?;
+                let root = repo.scope().parse()?;
+                let identity = repo.identity().parse()?;
+                if let Some(record) = self
+                    .store
+                    .projects()?
+                    .into_iter()
+                    .find(|p| p.root == Some(root) && p.name == name)
+                {
+                    if record.identity != Some(identity) {
+                        return Err(AppError::Git);
+                    }
+                    self.store
+                        .attach_project_directory(record.id, root, identity, repo.path())?;
+                    selected = Some(record.id);
+                } else {
+                    let project = self.store.register_project(
+                        root,
+                        name,
+                        identity,
+                        OperationId::new(),
+                        now()?,
+                        Some(repo.path()),
+                    )?;
+                    selected = Some(project.id);
+                }
+            }
+            Command::Select(id) => selected = Some(id),
+            Command::Backup(directory) => {
+                let folder = directory.canonicalize().map_err(|_| AppError::Storage)?;
+                if !folder.is_dir() || folder.starts_with(self.owner.root()) {
+                    return Err(AppError::Storage);
+                }
+                for project in self.store.projects()? {
+                    if self
+                        .store
+                        .project_directory(project.id)?
+                        .is_some_and(|path| folder.starts_with(path))
+                    {
+                        return Err(AppError::Git);
+                    }
+                }
+                let backup = self
+                    .store
+                    .backup_with_invoice::<invoice::PlanEvent>(invoice::validate_history)?;
+                let hash = &backup.summary().sha256;
+                backup.save(&folder.join(format!("forgecrade-{hash}.sqlite")))?;
+                self.backup = Some(hash.clone());
+            }
+            Command::Restore { source, digest } => {
+                let copy = restore_snapshot_with_invoice(
+                    &source,
+                    &digest,
+                    self.owner.root(),
+                    invoice::validate_history,
+                )?;
+                self.restore = Some(RestoreSummary {
+                    projects: copy.summary().projects,
+                    sha256: copy.summary().sha256.clone(),
+                });
+            }
+            _ => return Err(AppError::Stale),
+        }
+        let entries = self.store.projects()?;
+        let mut branches = Vec::new();
+        let mut view = None;
+        if let Some(id) = selected {
+            let entry = entries.iter().find(|e| e.id == id).ok_or(AppError::Stale)?;
+            // Own the journal independently of a missing, moved or replaced checkout.
+            // Every mutation performs a fresh repository verification in prepare().
+            if let Ok(repo) = self.repo(entry)
+                && let Ok(heads) = repo.branches()
+                && repo.revalidate().is_ok()
+            {
+                for item in heads {
+                    branches.push(LocalBranch {
+                        branch: item.name.try_into()?,
+                        sha: item.sha.parse()?,
+                        node: item.node,
+                    });
+                }
+            }
+            view = Some(
+                self.store
+                    .read_project(entry.root.ok_or(AppError::Git)?, id)?,
+            );
+        }
+        self.selected = selected;
+        Ok(Snapshot {
+            projects: entries
+                .into_iter()
+                .map(|p| ProjectSummary {
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect(),
+            selected: view,
+            branches,
+            checks_available: self.checks_available,
+            last_backup: self.backup.clone(),
+            last_restore: self.restore.clone(),
+        })
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        scope: CommandScope,
+        command: Command,
+    ) -> Result<Prepared, AppError> {
+        if self.selected != Some(scope.project) {
+            return Err(AppError::Stale);
+        }
+        let entry = self
+            .store
+            .projects()?
+            .into_iter()
+            .find(|e| e.id == scope.project)
+            .ok_or(AppError::Stale)?;
+        let root = entry.root.ok_or(AppError::Git)?;
+        let repo = self.repo(&entry)?;
+        let project = self.store.read_project(root, scope.project)?;
+        if project.version != scope.version && !matches!(command, Command::Pause(_)) {
+            return Err(AppError::Stale);
+        }
+        let action = match command {
+            Command::Configure(profile) => ProjectAction::Configure { scope, profile },
+            Command::Reset => ProjectAction::Reset { scope },
+            Command::Start(request) => {
+                if repo.head(request.branch.as_str())? != request.sha.as_str() {
+                    return Err(AppError::Stale);
+                }
+                ProjectAction::Start { scope, request }
+            }
+            Command::Clarify(run, answer) => ProjectAction::Clarify { scope, run, answer },
+            Command::Authorize(id) => {
+                if !self.checks_available {
+                    return Err(AppError::Unavailable);
+                }
+                let run = find_run(&project, id)?;
+                let job = checks::reserve(&mut self.store, &repo, root, scope, run)?;
+                return Ok(Prepared::Check(Box::new(job)));
+            }
+            Command::Compose(id, selection) => {
+                let run = find_run(&project, id)?;
+                let source = if selection_issue(&selection).is_some() {
+                    None
+                } else {
+                    forgecrade_text::inspect_source(&repo, run, &selection).ok()
+                };
+                let resolution = propose_work(scope.project, run, &selection, source);
+                ProjectAction::Compose {
+                    scope,
+                    run: id,
+                    sha: run.sha,
+                    selection,
+                    resolution: Some(resolution),
+                }
+            }
+            Command::Suggest(id) => {
+                let run = find_run(&project, id)?;
+                let job = suggestions::reserve(&mut self.store, repo, &entry, scope, run)?;
+                return Ok(Prepared::Planning(Box::new(job)));
+            }
+            Command::CancelPlanner(run, attempt) => ProjectAction::CancelPlanner {
+                scope,
+                run,
+                attempt,
+            },
+            Command::Launch(id) | Command::ConfirmLaunch(id, _) => {
+                let confirmation = if let Command::ConfirmLaunch(_, confirm) = command {
+                    Some(confirm)
+                } else {
+                    None
+                };
+                if !self.checks_available {
+                    return Err(AppError::Unavailable);
+                }
+                let run = find_run(&project, id)?;
+                let plan = run.proposal.clone().ok_or(AppError::Stale)?;
+                ProjectAction::Launch {
+                    scope,
+                    run: id,
+                    sha: run.sha,
+                    mode: WorkMode::Local,
+                    plan,
+                    confirmation,
+                }
+            }
+            Command::Pause(run) => ProjectAction::Pause { scope, run },
+            Command::Decide(run, gate, choice) => ProjectAction::Decide {
+                scope,
+                run,
+                gate,
+                choice,
+            },
+            _ => return Err(AppError::Stale),
+        };
+        repo.revalidate()?;
+        if matches!(
+            action,
+            ProjectAction::Launch { .. }
+                | ProjectAction::Pause { .. }
+                | ProjectAction::Decide { .. }
+        ) {
+            return Ok(Prepared::Workflow(root, Box::new(action)));
+        }
+        self.store.append_project_event(root, &action, now()?)?;
+        Ok(Prepared::Recorded)
+    }
+}

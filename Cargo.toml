@@ -40,7 +40,7 @@ forgecrade-invoice = { version = "=1.0.0-rc.1", path = "crates/invoice" }
 forgecrade-text = { version = "=1.0.0-rc.1", path = "crates/text" }
 dioxus = { version = "0.6.3", default-features = false, features = ["minimal", "desktop", "document", "mounted"] }
 dioxus-ssr = "0.6"
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.17.2", default-features = false, features = ["gtk3"] }
 directories = "6"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }

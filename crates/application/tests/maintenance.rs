@@ -1,0 +1,240 @@
+//! Operator commands against disposable fixture state and SQLite copies.
+
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use forgecrade_persistence::{
+    FixtureBinding, FixtureObservation, FixtureProject, FixtureStart, FixtureStatus, FixtureTask,
+    ObservationStatus, Store,
+};
+use serde_json::{Value, json};
+
+const BASE: &str = "c8f73ab000000000000000000000000000000000";
+const RUN: &str = "run-048";
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn private_state(directory: &tempfile::TempDir) -> TestResult<std::path::PathBuf> {
+    let path = directory.path().join("private state");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        builder.mode(0o700);
+    }
+    builder.create(&path)?;
+    Ok(path)
+}
+
+fn command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forgecrade-maintenance"));
+    command.arg("--state-dir").arg(root);
+    command
+}
+
+fn invoke(root: &Path, args: &[&str], input: Option<&Value>, status: i32) -> TestResult<Value> {
+    let mut command = command(root);
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(input) = input {
+        let mut child = command.stdin(Stdio::piped()).spawn()?;
+        let mut stdin = child.stdin.take().ok_or("linked child stdin missing")?;
+        serde_json::to_writer(&mut stdin, input)?;
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "unexpected decision status"
+        );
+        assert!(output.stderr.is_empty());
+        Ok(serde_json::from_slice(&output.stdout)?)
+    } else {
+        let output = command.stdin(Stdio::null()).output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "unexpected maintenance status"
+        );
+        assert!(output.stderr.is_empty());
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+}
+
+fn request() -> TestResult<FixtureStart> {
+    Ok(FixtureStart {
+        project_id: FixtureProject::AtlasDemo,
+        run_id: RUN.into(),
+        base_sha: BASE.parse()?,
+        key: "maintenance-fixture".into(),
+        task: FixtureTask::ExportOrders,
+    })
+}
+
+fn now() -> TestResult<u64> {
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
+}
+
+#[test]
+fn inspect_reads_bank_without_starting_or_seeding() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let root = state.as_path();
+    let database = root.join("forgecrade.sqlite");
+    let mut store = Store::open(&database)?;
+    store.fixture_request(&request()?, now()?)?;
+    drop(store);
+
+    let observed = invoke(root, &["inspect"], None, 0)?;
+    assert_eq!(observed["projectId"], "atlas-demo");
+    assert_eq!(observed["runs"][0]["status"], "queued");
+    assert_eq!(observed["runs"][0]["runId"], RUN);
+    assert_eq!(observed["events"].as_array().map(Vec::len), Some(1));
+    assert!(observed["runs"][0].get("binding").is_none());
+    assert!(!root.join("atlas.sqlite").exists());
+    assert!(!root.join("atlas-demo-run-048.json").exists());
+
+    let projection = Store::open(&database)?.fixture_projection(FixtureProject::AtlasDemo)?;
+    assert_eq!(projection.runs[0].status, FixtureStatus::Queued);
+    assert_eq!(projection.runs[0].version, 1);
+    Ok(())
+}
+
+#[test]
+fn decision_replays_one_consumed_gate_and_hides_provider_metadata() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let root = state.as_path();
+    let database = root.join("atlas.sqlite");
+    let mut store = Store::open(&database)?;
+    let now = now()?;
+    let initial = store.fixture_request(&request()?, now)?;
+    let reserved = store
+        .fixture_claim(&initial, now)?
+        .ok_or("unclaimed fixture")?;
+    let run = store
+        .fixture_reconcile(
+            &reserved,
+            FixtureObservation::Observed {
+                binding: FixtureBinding {
+                    thread_id: "mcp:4bbde303-73da-4c59-a12f-f80040021377".into(),
+                    runtime_run_id: "fd7f24a0966949ff8d58259d0a823895".into(),
+                },
+                status: ObservationStatus::Completed,
+            },
+            now,
+        )?
+        .current;
+    let approval = run.approval.ok_or("fixture gate missing")?;
+    drop(store);
+
+    let original = invoke(root, &["inspect"], None, 0)?;
+    assert_eq!(
+        original["runs"][0]["approval"]["id"],
+        approval.id.to_string()
+    );
+    assert!(original["runs"][0].get("binding").is_none());
+    let decision = json!({
+        "projectId": "atlas-demo",
+        "runId": RUN,
+        "baseSha": BASE,
+        "approvalId": approval.id,
+        "actor": "local-reviewer",
+        "action": "record-result",
+        "key": "commit-exact-result",
+        "choice": "approve"
+    });
+
+    let mut out_of_scope = decision.clone();
+    out_of_scope["projectId"] = json!("lumen-demo");
+    let rejected = invoke(root, &["decision"], Some(&out_of_scope), 2)?;
+    assert_eq!(rejected["reason"], "outside_fixture");
+    let mut wrong_base = decision.clone();
+    wrong_base["baseSha"] = json!("f".repeat(40));
+    let rejected = invoke(root, &["decision"], Some(&wrong_base), 2)?;
+    assert_eq!(rejected["reason"], "stale_decision");
+
+    let committed = invoke(root, &["decision"], Some(&decision), 0)?;
+    assert_eq!(committed["status"], "completed");
+    assert_eq!(committed["version"], 4);
+    assert!(committed.get("binding").is_none());
+    assert_eq!(invoke(root, &["decision"], Some(&decision), 0)?, committed);
+
+    let after = invoke(root, &["inspect"], None, 0)?;
+    let audit = after["events"].as_array().ok_or("audit is not an array")?;
+    assert_eq!(audit.len(), 4);
+    assert_eq!(audit[0]["kind"], "approved");
+    assert_eq!(audit[0]["actor"], "local-reviewer");
+    assert!(!after.to_string().contains("4bbde303"));
+    assert!(!after.to_string().contains(root.to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[test]
+fn verification_and_archive_report_only_safe_metadata() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let root = state.as_path();
+    let check = invoke(root, &["backup-check"], None, 0)?;
+    assert_eq!(check["schemaVersion"], 5);
+    assert_eq!(check["projects"], 0);
+    assert_eq!(check["sha256"].as_str().map(str::len), Some(64));
+    let snapshot = invoke(root, &["snapshot", "local"], None, 0)?;
+    let digest = snapshot["digest"]
+        .as_str()
+        .ok_or("archive digest missing")?;
+    assert_eq!(digest.len(), 64);
+    assert_eq!(snapshot["repositories"], 0);
+    let restored = invoke(root, &["restore", "local", digest], None, 0)?;
+    assert_eq!(restored["digest"], digest);
+    assert_eq!(restored["projects"], 0);
+    assert_eq!(restored["unresolved"], 0);
+    assert!(restored.get("folder").is_none());
+    assert!(
+        !restored
+            .to_string()
+            .contains(root.to_string_lossy().as_ref())
+    );
+    let refused = invoke(root, &["restore", "local", "not-a-digest"], None, 2)?;
+    assert_eq!(refused["reason"], "invalid_input");
+    let audit = invoke(root, &["plan-audit"], None, 0)?;
+    assert_eq!(audit, json!([]));
+    Ok(())
+}
+
+#[test]
+fn invalid_command_is_rejected_before_opening_the_state() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let unused = directory.path().join("unopened");
+    assert_eq!(
+        invoke(&unused, &["snapshot", "t3"], None, 2)?["reason"],
+        "invalid_input"
+    );
+    let invalid = json!({"command": "private text must never leave the request"});
+    let refused = invoke(&unused, &["decision"], Some(&invalid), 2)?;
+    assert_eq!(refused["reason"], "invalid_input");
+    assert!(!unused.exists());
+    assert!(!refused.to_string().contains("private text"));
+    Ok(())
+}
+
+#[test]
+fn an_open_desktop_owner_refuses_maintenance_without_mutating_the_bank() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = private_state(&directory)?;
+    let owner = forgecrade_platform::Instance::acquire(&state)?;
+    let outcome = invoke(&state, &["inspect"], None, 75)?;
+    assert_eq!(outcome["reason"], "state_unavailable");
+    assert!(!state.join("forgecrade.sqlite").exists());
+    drop(owner);
+    assert_eq!(invoke(&state, &["inspect"], None, 0)?["runs"], json!([]));
+    Ok(())
+}
