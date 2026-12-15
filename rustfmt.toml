@@ -1,0 +1,2 @@
+# Pin the style for standalone rustfmt invocations too.
+style_edition = "2024"

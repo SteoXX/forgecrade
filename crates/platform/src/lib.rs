@@ -1,0 +1,187 @@
+//! Native locations, single-instance ownership, and durable window preferences.
+#![forbid(unsafe_code)]
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Private, machine-local state, deliberately separate from a checkout or legacy data.
+pub fn data_root() -> io::Result<PathBuf> {
+    ProjectDirs::from("io", "ForgeCrade", "ForgeCrade")
+        .map(|dirs| dirs.data_local_dir().to_owned())
+        .ok_or_else(|| io::Error::other("missing user data directory"))
+}
+
+fn prepare(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() {
+        return Err(io::Error::other(
+            "expected an absolute application directory",
+        ));
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(root)?;
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("invalid application directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("application directory must be private"));
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the exclusive OS file lock until the last background operation is finished.
+#[derive(Debug)]
+pub struct Instance {
+    _lock: File,
+    root: PathBuf,
+}
+
+impl Instance {
+    /// Acquire before opening journals or reconciling reservations.
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        prepare(root)?;
+        let path = root.join("desktop.lock");
+        if path.is_symlink() {
+            return Err(io::Error::other("invalid instance lock"));
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            _lock: lock,
+            root: root.into(),
+        })
+    }
+
+    /// The private application state directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Logical pixels keep the window usable across scale factors.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Preferences {
+    /// Logical window width.
+    pub width: f64,
+    /// Logical window height.
+    pub height: f64,
+    /// Dark appearance.
+    pub dark: bool,
+    /// Compact dashboard rows.
+    pub compact: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 820.0,
+            dark: false,
+            compact: false,
+        }
+    }
+}
+
+impl Preferences {
+    fn valid(&self) -> bool {
+        (480.0..=7680.0).contains(&self.width) && (320.0..=4320.0).contains(&self.height)
+    }
+
+    /// Invalid or missing settings restore safe defaults.
+    pub fn load() -> Self {
+        data_root()
+            .and_then(|root| Self::read(&root))
+            .unwrap_or_default()
+    }
+
+    fn read(root: &Path) -> io::Result<Self> {
+        let path = root.join("window-v1.json");
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return Err(io::Error::other("invalid settings file"));
+        }
+        let value: Self = serde_json::from_reader(File::open(path)?)?;
+        if !value.valid() {
+            return Err(io::Error::other("invalid dimensions"));
+        }
+        Ok(value)
+    }
+
+    /// Persist only display settings. Never store repository or provider data here.
+    pub fn save(&self) -> io::Result<()> {
+        self.write(&data_root()?)
+    }
+
+    fn write(&self, root: &Path) -> io::Result<()> {
+        if !self.valid() {
+            return Err(io::Error::other("invalid dimensions"));
+        }
+        prepare(root)?;
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(root.join("window-v1.json"))?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_owner_released_by_drop() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("Città di prova");
+        let owner = Instance::acquire(&root)?;
+        assert!(Instance::acquire(&root).is_err());
+        drop(owner);
+        Instance::acquire(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn private_atomic_settings_survive_invalid_update() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("storage");
+        let prefs = Preferences {
+            dark: true,
+            ..Default::default()
+        };
+        prefs.write(&root)?;
+        assert!(
+            Preferences {
+                width: f64::NAN,
+                ..prefs
+            }
+            .write(&root)
+            .is_err()
+        );
+        assert_eq!(Preferences::read(&root)?, prefs);
+        fs::write(root.join("window-v1.json"), "{}")?;
+        assert!(Preferences::read(&root).is_err());
+        Ok(())
+    }
+}
