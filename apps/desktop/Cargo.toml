@@ -1,0 +1,27 @@
+[package]
+name = "forgecrade-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "forgecrade"
+
+[[bin]]
+name = "forgecrade"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+forgecrade-application.workspace = true
+arboard.workspace = true
+dioxus.workspace = true
+rfd.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+forgecrade-platform.workspace = true
+
+[dev-dependencies]
+dioxus-ssr.workspace = true

@@ -1,4 +1,5 @@
 //! Exercise the same public commands as the native window against real, disposable Git and SQLite.
+#![cfg(test)]
 use forgecrade_application::*;
 use std::fs;
 use std::path::{Path, PathBuf};

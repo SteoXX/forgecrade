@@ -1,0 +1,542 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+//! Native ForgeCrade window and desktop integration.
+
+mod archive;
+mod demo;
+mod invoice;
+mod minutes;
+mod projects;
+mod task;
+mod visual;
+
+use dioxus::desktop::{
+    Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, WindowEvent, tao::event::Event,
+    use_asset_handler, use_window, use_wry_event_handler,
+};
+use dioxus::prelude::*;
+use forgecrade_application::{Client, Command, ProjectId, Snapshot};
+use forgecrade_platform::Preferences;
+use std::rc::Rc;
+use tracing_subscriber::{Layer, filter::Targets, prelude::*};
+use visual::{Brand, CSS, Glyph, Icon, IconButton};
+
+const INDEX: &str = r#"<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forgecrade</title>
+</head>
+<body><div id="dioxus-root"></div></body>
+</html>"#;
+
+fn main() -> std::io::Result<()> {
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_filter(Targets::new().with_target("forgecrade", tracing::Level::INFO)),
+        )
+        .try_init();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let _runtime_handle = runtime.enter();
+    let prefs = Preferences::load();
+    let window = WindowBuilder::new()
+        .with_title("Forgecrade")
+        .with_inner_size(LogicalSize::new(prefs.width, prefs.height))
+        .with_min_inner_size(LogicalSize::new(480.0, 360.0));
+    let color = if prefs.dark {
+        (16, 17, 19, 255)
+    } else {
+        (248, 248, 244, 255)
+    };
+    let config = Config::new()
+        .with_window(window)
+        .with_custom_index(INDEX.to_owned())
+        .with_root_name("dioxus-root")
+        .with_menu(None)
+        .with_background_color(color)
+        .with_disable_context_menu(false)
+        .with_close_behaviour(WindowCloseBehaviour::LastWindowHides);
+    dioxus::LaunchBuilder::desktop()
+        .with_context(prefs)
+        .with_cfg(config)
+        .launch(App);
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Projects,
+    Invoice,
+    Demo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectScope {
+    pub id: ProjectId,
+    pub version: u64,
+}
+
+pub(crate) struct Request {
+    command: Command,
+    scope: Option<ProjectScope>,
+}
+
+impl Request {
+    pub(crate) fn global(command: Command) -> Self {
+        Self {
+            command,
+            scope: None,
+        }
+    }
+
+    pub(crate) fn project(scope: ProjectScope, command: Command) -> Self {
+        Self {
+            command,
+            scope: Some(scope),
+        }
+    }
+}
+
+#[derive(Default)]
+enum LocalStatus {
+    #[default]
+    Loading,
+    Busy,
+    Ready,
+    Error(String),
+}
+
+impl LocalStatus {
+    fn label(&self) -> &str {
+        match self {
+            Self::Loading => "Apertura del registro…",
+            Self::Busy => "Operazione in corso…",
+            Self::Ready => "Servizio connesso",
+            Self::Error(_) => "Verifica richiesta",
+        }
+    }
+
+    fn tone(&self) -> &'static str {
+        match self {
+            Self::Ready => "positive",
+            Self::Error(_) => "warning",
+            _ => "muted",
+        }
+    }
+}
+
+#[component]
+fn App() -> Element {
+    use_asset_handler("branding", visual::serve_asset);
+    let initial_prefs = use_context::<Preferences>();
+    let mut prefs = use_signal(move || initial_prefs);
+    let mut screen = use_signal(|| Screen::Projects);
+    let client = use_context_provider(|| Signal::new(None::<Client>));
+    use_context_provider(visual::Clipboard::spawn);
+    let snapshot = use_signal(|| None::<Snapshot>);
+    let mut status = use_signal(LocalStatus::default);
+    let mut notice = use_signal(|| None::<&'static str>);
+    let invoice_work = use_signal(|| false);
+    let invoice_control = use_signal(|| false);
+    let demo_modal = use_signal(|| false);
+    let minutes_work = use_signal(|| false);
+    let task_work = use_signal(|| false);
+    let archive_work = use_context_provider(|| Signal::new(false));
+    let mut fixtures_seen = use_signal(|| false);
+    let mut demo_seen = use_signal(|| false);
+    let mut control_pending = use_signal(|| false);
+    let mut epoch = use_signal(|| 0u64);
+    let mut content = use_signal(|| None::<Rc<MountedData>>);
+
+    let send = use_callback(move |request: Request| {
+        let is_control = matches!(
+            request.command,
+            Command::Pause(_) | Command::CancelPlanner(..)
+        );
+        if matches!(*status.peek(), LocalStatus::Busy) {
+            if is_control && !*control_pending.peek() {
+                control_pending.set(true);
+                let next_epoch = epoch.peek().wrapping_add(1);
+                epoch.set(next_epoch);
+                spawn(async move {
+                    let current = client.peek().clone();
+                    if let (Some(client), Some(scope)) = (current, request.scope) {
+                        match client
+                            .execute_scoped(scope.id, scope.version, request.command)
+                            .await
+                        {
+                            Ok(next) => reconcile_snapshot(snapshot, next),
+                            Err(_) => notice.set(Some(
+                                "Impossibile confermare lo stop. Verifica lo stato del tentativo.",
+                            )),
+                        }
+                    }
+                    control_pending.set(false);
+                });
+            }
+            return;
+        }
+        notice.set(None);
+        let next_epoch = epoch.peek().wrapping_add(1);
+        epoch.set(next_epoch);
+        status.set(LocalStatus::Busy);
+        spawn(execute(request, client, snapshot, status));
+    });
+    let _ =
+        use_future(move || execute(Request::global(Command::Refresh), client, snapshot, status));
+    let _ = use_future(move || observe(client, snapshot, status, epoch));
+
+    let window = use_window();
+    let window_for_events = window.clone();
+    let _ = use_wry_event_handler(move |event, _| {
+        let Event::WindowEvent {
+            window_id,
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if *window_id != window_for_events.id() {
+            return;
+        }
+        let busy = matches!(*status.peek(), LocalStatus::Busy)
+            || *control_pending.peek()
+            || *invoice_work.peek()
+            || *invoice_control.peek()
+            || *task_work.peek()
+            || *minutes_work.peek()
+            || *archive_work.peek();
+        if busy {
+            notice.set(Some(
+                "Attendi l'esito dell'operazione prima di chiudere la finestra.",
+            ));
+            let window = window_for_events.clone();
+            spawn(async move {
+                // Dioxus processes the native close event after this callback.
+                window.set_visible(true);
+                window.set_focus();
+            });
+        } else {
+            if let Some(client) = client.peek().as_ref() {
+                client.cancel();
+            }
+            if let Err(error) = save_preferences(*prefs.peek(), &window_for_events) {
+                tracing::warn!(io_kind = ?error.kind(), "window preferences could not be saved");
+            }
+            window_for_events.close();
+        }
+    });
+
+    let closable_window = window.clone();
+    use_effect(move || {
+        let working = matches!(*status.read(), LocalStatus::Busy)
+            || control_pending()
+            || invoice_work()
+            || invoice_control()
+            || minutes_work()
+            || task_work()
+            || archive_work();
+        closable_window.set_closable(!working);
+    });
+    let busy = matches!(*status.read(), LocalStatus::Busy | LocalStatus::Loading);
+    let healthy = matches!(*status.read(), LocalStatus::Ready);
+    let dark = prefs().dark;
+    let compact = prefs().compact;
+    let active = screen();
+    let overlay_open = active == Screen::Demo && demo_modal();
+    let theme_label = if dark {
+        "Usa tema chiaro"
+    } else {
+        "Usa tema scuro"
+    };
+    let status_tone = status.read().tone();
+    let status_label = status.read().label().to_owned();
+    let theme_window = window.clone();
+    let move_focus = use_callback(move |()| {
+        let target = content.peek().clone();
+        if let Some(target) = target {
+            spawn(async move {
+                let _ = target.set_focus(true).await;
+            });
+        }
+    });
+    let navigate = use_callback(move |next| {
+        if screen() != next {
+            match next {
+                Screen::Invoice => fixtures_seen.set(true),
+                Screen::Demo => demo_seen.set(true),
+                Screen::Projects => (),
+            }
+            screen.set(next);
+            move_focus.call(());
+        }
+    });
+
+    rsx! {
+        style { "{CSS}" }
+        div {
+            class: "shell",
+            "data-theme": if dark { "dark" } else { "light" },
+            "data-compact": if compact { "true" } else { "false" },
+            a {
+                class: "skip",
+                href: "#content",
+                tabindex: if overlay_open { "-1" } else { "0" },
+                onclick: move |event| {
+                    event.prevent_default();
+                    move_focus.call(());
+                },
+                "Vai al contenuto"
+            }
+            header { class: "app-header", "inert": overlay_open.then_some(""),
+                div { class: "frame frame-header",
+                    Brand {}
+                    nav { aria_label: "Dashboard locale", class: "app-nav",
+                        button {
+                            r#type: "button",
+                            aria_pressed: active == Screen::Projects,
+                            onclick: move |_| navigate.call(Screen::Projects),
+                            Icon { glyph: Glyph::Folder } "Progetti Git"
+                        }
+                        button {
+                            r#type: "button",
+                            aria_pressed: active == Screen::Invoice,
+                            onclick: move |_| navigate.call(Screen::Invoice),
+                            Icon { glyph: Glyph::Boxes } "Fixture"
+                        }
+                        button {
+                            r#type: "button",
+                            aria_pressed: active == Screen::Demo,
+                            onclick: move |_| navigate.call(Screen::Demo),
+                            Icon { glyph: Glyph::Workflow } "Demo"
+                        }
+                    }
+                    div { class: "actions header-controls",
+                        if active == Screen::Projects {
+                            span { role: "status", class: "connection {status_tone}", "{status_label}" }
+                        }
+                        button {
+                            class: "btn icon-btn",
+                            r#type: "button",
+                            title: "Vista compatta",
+                            aria_label: "Vista compatta",
+                            aria_pressed: compact,
+                            onclick: move |_| {
+                                prefs.write().compact = !compact;
+                                if save_preferences(*prefs.peek(), &window).is_err() {
+                                    notice.set(Some("Impossibile salvare le preferenze della finestra."));
+                                }
+                            },
+                            Icon { glyph: Glyph::Rows }
+                        }
+                        IconButton {
+                            glyph: if dark { Glyph::Sun } else { Glyph::Moon },
+                            label: theme_label,
+                            on_click: move |_| {
+                                prefs.write().dark = !dark;
+                                if save_preferences(*prefs.peek(), &theme_window).is_err() {
+                                    notice.set(Some("Impossibile salvare le preferenze della finestra."));
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            main {
+                id: "content",
+                class: if active == Screen::Demo { "demo-main" } else { "frame app-main" },
+                tabindex: "-1",
+                onmounted: move |event: MountedEvent| content.set(Some(event.data())),
+                if let Some(message) = notice() {
+                    p { class: "notice warning", role: "status", "{message}" }
+                }
+                        if (active == Screen::Projects || client.read().is_none())
+                    && let LocalStatus::Error(message) = &*status.read()
+                {
+                            div { class: "notice warning between", role: "alert",
+                                p { "{message} Rileggi lo stato prima di proseguire." }
+                                button {
+                                    class: "btn outline", r#type: "button",
+                                    onclick: move |_| send.call(Request::global(Command::Refresh)),
+                                    "Rileggi lo stato"
+                                }
+                            }
+                        }
+                div { hidden: active != Screen::Projects,
+                        h1 { class: "sr-only", "Progetti Git · Dashboard locale" }
+                        if let Some(data) = snapshot.read().as_ref() {
+                            {projects::render(data, send, healthy, busy, !*control_pending.read() && (healthy || busy))}
+                        } else {
+                            section { class: "panel loading", aria_busy: busy,
+                                p { "{status_label}" }
+                            }
+                        }
+                }
+                if fixtures_seen() {
+                    div { hidden: active != Screen::Invoice,
+                        Fixtures { client, invoice_work, invoice_control, minutes_work, task_work }
+                    }
+                }
+                if demo_seen() {
+                    div { hidden: active != Screen::Demo, demo::Demo { modal_active: demo_modal } }
+                }
+            }
+        }
+    }
+}
+
+async fn execute(
+    request: Request,
+    mut service: Signal<Option<Client>>,
+    snapshot: Signal<Option<Snapshot>>,
+    mut status: Signal<LocalStatus>,
+) {
+    let existing = service.peek().clone();
+    let client = if let Some(existing) = existing {
+        existing
+    } else {
+        match Client::open().await {
+            Ok(client) => {
+                service.set(Some(client.clone()));
+                client
+            }
+            Err(error) => {
+                status.set(LocalStatus::Error(error.to_string()));
+                return;
+            }
+        }
+    };
+    let result = if let Some(scope) = request.scope {
+        client
+            .execute_scoped(scope.id, scope.version, request.command)
+            .await
+    } else {
+        client.execute(request.command).await
+    };
+    match result {
+        Ok(next) => {
+            reconcile_snapshot(snapshot, next);
+            status.set(LocalStatus::Ready);
+        }
+        Err(error) => status.set(LocalStatus::Error(error.to_string())),
+    }
+}
+
+// Read after each durable update and preserve the rendered scope if a user operation is pending.
+async fn observe(
+    mut source: Signal<Option<Client>>,
+    snapshot: Signal<Option<Snapshot>>,
+    status: Signal<LocalStatus>,
+    epoch: Signal<u64>,
+) {
+    loop {
+        let current = source.peek().clone();
+        let Some(client) = current else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        };
+        let mut events = client.subscribe();
+        while events.changed().await.is_ok() {
+            let revision = *epoch.peek();
+            if let Ok(updated) = client.execute(Command::Refresh).await
+                && revision == *epoch.peek()
+                && !matches!(*status.peek(), LocalStatus::Error(_))
+            {
+                reconcile_snapshot(snapshot, updated);
+            }
+        }
+        source.set(None);
+        return;
+    }
+}
+
+fn reconcile_snapshot(mut snapshot: Signal<Option<Snapshot>>, next: Snapshot) {
+    let latest = snapshot.peek();
+    let regressed = latest
+        .as_ref()
+        .and_then(|state| state.selected.as_ref())
+        .zip(next.selected.as_ref())
+        .is_some_and(|(current, update)| {
+            current.id == update.id && current.version > update.version
+        });
+    if !regressed && latest.as_ref() != Some(&next) {
+        drop(latest);
+        snapshot.set(Some(next));
+    }
+}
+
+fn save_preferences(
+    mut prefs: Preferences,
+    window: &dioxus::desktop::DesktopService,
+) -> std::io::Result<()> {
+    if !window.is_maximized() && !window.is_minimized() {
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        prefs.width = size.width.clamp(480.0, 7680.0);
+        prefs.height = size.height.clamp(360.0, 4320.0);
+    }
+    prefs.save()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixturePage {
+    Invoice,
+    Task,
+    Archive,
+    Minutes,
+}
+
+#[component]
+fn Fixtures(
+    client: Signal<Option<Client>>,
+    invoice_work: Signal<bool>,
+    invoice_control: Signal<bool>,
+    minutes_work: Signal<bool>,
+    task_work: Signal<bool>,
+) -> Element {
+    let mut current = use_signal(|| FixturePage::Invoice);
+    let mut show_task = use_signal(|| false);
+    let mut show_archive = use_signal(|| false);
+    let mut show_minutes = use_signal(|| false);
+    let page = current();
+    rsx! {
+        nav { class: "fixture-switcher fixture-tabs", aria_label: "Profili sintetici",
+            button {
+                r#type: "button", aria_pressed: page == FixturePage::Invoice,
+                onclick: move |_| current.set(FixturePage::Invoice),
+                Icon { glyph: Glyph::Boxes } "Invoice Toy"
+            }
+            button {
+                r#type: "button", aria_pressed: page == FixturePage::Task,
+                onclick: move |_| { show_task.set(true); current.set(FixturePage::Task); },
+                Icon { glyph: Glyph::File } "Atlas Toy"
+            }
+            button {
+                r#type: "button", aria_pressed: page == FixturePage::Archive,
+                onclick: move |_| { show_archive.set(true); current.set(FixturePage::Archive); },
+                Icon { glyph: Glyph::History } "Archivio M1"
+            }
+            button {
+                r#type: "button", aria_pressed: page == FixturePage::Minutes,
+                onclick: move |_| { show_minutes.set(true); current.set(FixturePage::Minutes); },
+                Icon { glyph: Glyph::Clipboard } "Minutes"
+            }
+        }
+        div { hidden: page != FixturePage::Invoice, invoice::Invoice { client, working: invoice_work, control_pending: invoice_control } }
+        if show_task() {
+            div { hidden: page != FixturePage::Task, task::Task { client, working: task_work } }
+        }
+        if show_archive() {
+            div { hidden: page != FixturePage::Archive, archive::Archive { client } }
+        }
+        if show_minutes() {
+            div { hidden: page != FixturePage::Minutes, minutes::Minutes { client, working: minutes_work } }
+        }
+    }
+}

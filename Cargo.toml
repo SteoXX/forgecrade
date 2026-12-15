@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/desktop"]
 
 [workspace.package]
 version = "1.0.0-rc.1"
@@ -21,40 +21,40 @@ dbg_macro = "deny"
 allow_attributes_without_reason = "deny"
 
 [workspace.dependencies]
-forgecrade-observer = { version = "=1.0.0-rc.1", path = "crates/observer" }
-forgecrade-task = { version = "=1.0.0-rc.1", path = "crates/task" }
-forgecrade-pilot = { version = "=1.0.0-rc.1", path = "crates/pilot" }
-forgecrade-archive = { version = "=1.0.0-rc.1", path = "crates/archive" }
-forgecrade-minutes = { version = "=1.0.0-rc.1", path = "crates/minutes" }
-forgecrade-coda = { version = "=1.0.0-rc.1", path = "crates/coda" }
 arboard = { version = "3.6", default-features = false }
-forgecrade-domain = { version = "=1.0.0-rc.1", path = "crates/domain" }
-forgecrade-persistence = { version = "=1.0.0-rc.1", path = "crates/persistence" }
-forgecrade-application = { version = "=1.0.0-rc.1", path = "crates/application" }
-forgecrade-platform = { version = "=1.0.0-rc.1", path = "crates/platform" }
-forgecrade-runtime = { version = "=1.0.0-rc.1", path = "crates/runtime" }
-forgecrade-git = { version = "=1.0.0-rc.1", path = "crates/git" }
-forgecrade-t3 = { version = "=1.0.0-rc.1", path = "crates/t3" }
-forgecrade-preview = { version = "=1.0.0-rc.1", path = "crates/preview" }
-forgecrade-invoice = { version = "=1.0.0-rc.1", path = "crates/invoice" }
-forgecrade-text = { version = "=1.0.0-rc.1", path = "crates/text" }
 dioxus = { version = "0.6.3", default-features = false, features = ["minimal", "desktop", "document", "mounted"] }
 dioxus-ssr = "0.6"
-rfd = { version = "0.17.2", default-features = false, features = ["gtk3"] }
 directories = "6"
+forgecrade-application = { version = "=1.0.0-rc.1", path = "crates/application" }
+forgecrade-archive = { version = "=1.0.0-rc.1", path = "crates/archive" }
+forgecrade-coda = { version = "=1.0.0-rc.1", path = "crates/coda" }
+forgecrade-domain = { version = "=1.0.0-rc.1", path = "crates/domain" }
+forgecrade-git = { version = "=1.0.0-rc.1", path = "crates/git" }
+forgecrade-invoice = { version = "=1.0.0-rc.1", path = "crates/invoice" }
+forgecrade-minutes = { version = "=1.0.0-rc.1", path = "crates/minutes" }
+forgecrade-observer = { version = "=1.0.0-rc.1", path = "crates/observer" }
+forgecrade-persistence = { version = "=1.0.0-rc.1", path = "crates/persistence" }
+forgecrade-pilot = { version = "=1.0.0-rc.1", path = "crates/pilot" }
+forgecrade-platform = { version = "=1.0.0-rc.1", path = "crates/platform" }
+forgecrade-preview = { version = "=1.0.0-rc.1", path = "crates/preview" }
+forgecrade-runtime = { version = "=1.0.0-rc.1", path = "crates/runtime" }
+forgecrade-t3 = { version = "=1.0.0-rc.1", path = "crates/t3" }
+forgecrade-task = { version = "=1.0.0-rc.1", path = "crates/task" }
+forgecrade-text = { version = "=1.0.0-rc.1", path = "crates/text" }
+proptest = "1"
+rfd = { version = "0.17.2", default-features = false, features = ["gtk3"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 sha1 = "0.11"
 sha2 = "0.11"
-uuid = { version = "1", features = ["v4", "serde"] }
+tempfile = "3"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
-tempfile = "3"
-proptest = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [patch.crates-io]
 # Use Dioxus’ WebView protocol without its old browser implementation.

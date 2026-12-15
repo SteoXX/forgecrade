@@ -1,0 +1,583 @@
+//! Invoice profile with a separate durable synthetic journal.
+
+use dioxus::prelude::*;
+use forgecrade_application::invoice::{
+    Approval, AuditEntry, Choice, Control, ControlAction, Decision, Destination, EventKind, Module,
+    Plan, Scenario, Status,
+};
+use forgecrade_application::{AppError, Client};
+use std::time::Duration;
+
+use crate::projects::{
+    ShaLine,
+    workflow::{confirm, now},
+};
+use crate::visual::{Badge, Glyph, Icon, IconButton};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Plan,
+    Review,
+    Log,
+}
+
+#[derive(Clone)]
+enum Action {
+    Read,
+    Reconcile,
+    Resume(Control, Scenario),
+    Run(Scenario),
+    Control(Control),
+    Decide(Box<Decision>),
+}
+
+#[component]
+pub(crate) fn Invoice(
+    client: Signal<Option<Client>>,
+    working: Signal<bool>,
+    control_pending: Signal<bool>,
+) -> Element {
+    let mut plan = use_signal(|| None::<Plan>);
+    let mut scenario = use_signal(Scenario::default);
+    let tab = use_signal(|| Tab::Plan);
+    let mut failure = use_signal(|| None::<String>);
+    let mut loading = use_signal(|| true);
+    let mut revision = use_signal(|| 0u64);
+    let mut time = use_signal(now);
+    let mut inbox = use_signal(|| false);
+    let submit = use_callback(move |action: Action| {
+        let handle = client.peek().clone();
+        let Some(handle) = handle else {
+            failure.set(Some(
+                "Apri il registro locale per usare la fixture.".to_owned(),
+            ));
+            return;
+        };
+        let concurrent = matches!(
+            action,
+            Action::Read | Action::Reconcile | Action::Control(_)
+        );
+        if (concurrent && *control_pending.peek()) || (!concurrent && *working.peek()) {
+            return;
+        }
+        let epoch = revision.peek().wrapping_add(1);
+        revision.set(epoch);
+        if concurrent {
+            control_pending.set(true);
+        } else {
+            working.set(true);
+        }
+        failure.set(None);
+        spawn(async move {
+            let result = apply(&handle, action).await;
+            if epoch == *revision.peek() {
+                match result {
+                    Ok(next) => plan.set(next),
+                    Err(error) => failure.set(Some(error.to_string())),
+                }
+            }
+            if concurrent {
+                control_pending.set(false);
+            } else {
+                working.set(false);
+            }
+            loading.set(false);
+        });
+    });
+
+    let _ = use_future(move || async move {
+        loop {
+            let handle = client.peek().clone();
+            if let Some(handle) = handle {
+                match handle.invoice_snapshot().await {
+                    Ok(next) => plan.set(next),
+                    Err(error) => failure.set(Some(error.to_string())),
+                }
+                loading.set(false);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            time.set(now());
+            if (*working.peek() || *control_pending.peek())
+                && let Some(handle) = client.peek().clone()
+            {
+                let epoch = *revision.peek();
+                if let Ok(next) = handle.invoice_snapshot().await
+                    && epoch == *revision.peek()
+                    && (*working.peek() || *control_pending.peek())
+                    && *plan.peek() != next
+                {
+                    plan.set(next);
+                }
+            }
+        }
+    });
+
+    let log = use_resource(move || {
+        let handle = client();
+        let show = tab() == Tab::Log;
+        let _ = revision();
+        let _ = plan.read();
+        async move {
+            if let Some(handle) = handle.filter(|_| show) {
+                Some(
+                    handle
+                        .invoice_audit()
+                        .await
+                        .map_err(|error| error.to_string()),
+                )
+            } else {
+                None
+            }
+        }
+    });
+    let changes = use_resource(move || {
+        let handle = client();
+        let key = plan
+            .read()
+            .as_ref()
+            .filter(|current| current.status == Status::AwaitingApproval)
+            .and_then(|current| current.gate.as_ref().map(|gate| gate.id.to_string()));
+        let _ = revision();
+        let show = tab() == Tab::Review;
+        async move {
+            if let (Some(handle), Some(key)) = (handle.filter(|_| show), key) {
+                Some((
+                    key,
+                    handle
+                        .invoice_diff()
+                        .await
+                        .map_err(|error| error.to_string()),
+                ))
+            } else {
+                None
+            }
+        }
+    });
+    let supported = client
+        .read()
+        .as_ref()
+        .is_some_and(Client::invoice_supported);
+    let ready = client.read().is_some() && !loading();
+    let pending = working();
+    let command_pending = control_pending();
+    let plan_data = plan.read();
+    let inbox_count = usize::from(
+        plan_data
+            .as_ref()
+            .is_some_and(|plan| plan.status == Status::AwaitingApproval),
+    );
+
+    rsx! {
+        section { class: "fixture", aria_label: "Fixture sintetiche",
+            div { class: "between",
+                div {
+                    div { class: "eyebrow active", Icon { glyph: Glyph::Activity } "Fixture sintetiche" }
+                    h1 { "Attività locali" }
+                }
+                div { class: "actions",
+                    if pending {
+                        span { class: "connection blue", role: "status", "Operazione in corso" }
+                    } else if ready {
+                        span { class: "connection positive", role: "status", "Archivio locale" }
+                    }
+                    IconButton {
+                        glyph: Glyph::Refresh, label: "Rileggi fixture",
+                        disabled: !ready || command_pending,
+                        on_click: move |_| submit.call(Action::Read),
+                    }
+                }
+            }
+            if let Some(message) = failure.read().as_ref() {
+                p { class: "notice warning", role: "alert", "{message}" }
+            }
+            div { class: "panel fixture-board",
+                aside { aria_label: "Attività",
+                    div { class: "fixture-tabs",
+                        button { r#type: "button", aria_pressed: !inbox(), onclick: move |_| inbox.set(false), Icon { glyph: Glyph::Rows } "Coda 1" }
+                        button { r#type: "button", aria_pressed: inbox(), onclick: move |_| inbox.set(true), Icon { glyph: Glyph::Inbox } "Inbox {inbox_count}" }
+                    }
+                    if !inbox() || inbox_count > 0 {
+                        div { class: "fixture-row",
+                            span { class: "mono active", "Invoice Toy" }
+                            b { "Calcolo della fattura" }
+                            small { class: "muted", "{plan_data.as_ref().map_or(\"Da avviare\", |current| plan_status(current).0)}" }
+                        }
+                    } else {
+                        p { class: "notice muted", "Nessuna decisione in attesa." }
+                    }
+                }
+                div { class: "fixture-inspector",
+                    if !ready {
+                        p { role: "status", class: "muted", "Apertura del registro della fixture…" }
+                    } else if let Some(current) = &*plan_data {
+                        {render_plan(current, Panel {
+                            tab,
+                            submit,
+                            pending,
+                            control_pending: command_pending,
+                            time: time(),
+                            supported,
+                            log,
+                            changes,
+                        })}
+                    } else {
+                        h2 { "Calcolo della fattura" }
+                        p { class: "muted", "Esegui il piano Invoice Toy in un repository sintetico indipendente, con worker locali." }
+                        if !supported {
+                            p { class: "notice warning", "L'esecuzione di Invoice non è disponibile su questo sistema." }
+                        }
+                        label {
+                            "Scenario"
+                            select {
+                                disabled: pending || !supported,
+                                onchange: move |event| scenario.set(match event.value().as_str() {
+                                    "conflict" => Scenario::Conflict,
+                                    "exhausted" => Scenario::Exhausted,
+                                    _ => Scenario::Standard,
+                                }),
+                                option { value: "standard", "Standard" }
+                                option { value: "conflict", "Conflitto" }
+                                option { value: "exhausted", "Tentativi esauriti" }
+                            }
+                        }
+                        button {
+                            r#type: "button", class: "btn accent action-start", disabled: pending || !supported,
+                            onclick: move |_| submit.call(Action::Run(scenario())),
+                            Icon { glyph: Glyph::Workflow } "Avvia piano locale"
+                        }
+                    }
+                }
+            }
+            footer { "Solo su questo computer · Fixture Invoice Toy" }
+        }
+    }
+}
+
+async fn apply(client: &Client, action: Action) -> Result<Option<Plan>, AppError> {
+    match action {
+        Action::Read => client.invoice_snapshot().await,
+        Action::Reconcile => client.invoice_reconcile().await,
+        Action::Resume(command, scenario) => {
+            client.invoice_control(command).await?;
+            client.invoice_run(scenario).await
+        }
+        Action::Run(scenario) => client.invoice_run(scenario).await,
+        Action::Control(control) => client.invoice_control(control).await,
+        Action::Decide(decision) => client.invoice_decide(*decision).await,
+    }
+}
+
+type AuditView = Option<Result<Vec<AuditEntry>, String>>;
+type DiffView = Option<(String, Result<Option<String>, String>)>;
+
+struct Panel {
+    tab: Signal<Tab>,
+    submit: Callback<Action>,
+    pending: bool,
+    control_pending: bool,
+    time: Option<u64>,
+    supported: bool,
+    log: Resource<AuditView>,
+    changes: Resource<DiffView>,
+}
+
+fn render_plan(plan: &Plan, panel: Panel) -> Element {
+    let Panel {
+        mut tab,
+        submit,
+        pending,
+        control_pending,
+        time,
+        supported,
+        log,
+        changes,
+    } = panel;
+    let active_tab = tab();
+    let diff = changes.read();
+    let bound_diff = diff.as_ref().and_then(Option::as_ref).filter(|(id, _)| {
+        plan.gate
+            .as_ref()
+            .is_some_and(|gate| gate.id.to_string() == *id)
+    });
+    let clear_to_approve = bound_diff.is_some_and(|(_, result)| matches!(result, Ok(Some(_))));
+    let history = log.read();
+    let (label, tone) = plan_status(plan);
+    let controls_available = matches!(
+        plan.status,
+        Status::Running | Status::Reserved | Status::Cancelling
+    );
+    let run = plan.seed.run;
+    let scenario = plan.seed.scenario;
+    let pause_action = if plan.paused {
+        ControlAction::Resume
+    } else {
+        ControlAction::Pause
+    };
+    let pause_label = if plan.paused {
+        "Riprendi piano"
+    } else {
+        "Sospendi piano"
+    };
+    rsx! {
+        div { class: "between",
+            div {
+                div { class: "eyebrow muted", "Invoice Toy / Worker locali" }
+                h2 { "Calcolo della fattura" }
+            }
+            Badge { label, tone }
+        }
+        dl { class: "metrics",
+            div { dt { "Turni prenotati" } dd { "{plan.turns}" } }
+            div { dt { "Revisioni registrate" } dd { "{plan.reviews.len()}" } }
+            div { dt { "Tentativi in attesa" } dd { "{plan.pending.len()}" } }
+        }
+        div { class: "fixture-tabs", aria_label: "Viste del piano",
+            button { r#type: "button", aria_pressed: active_tab == Tab::Plan, onclick: move |_| tab.set(Tab::Plan), Icon { glyph: Glyph::Workflow } "Piano" }
+            button { r#type: "button", aria_pressed: active_tab == Tab::Review, onclick: move |_| tab.set(Tab::Review), Icon { glyph: Glyph::File } "Diff e test" }
+            button { r#type: "button", aria_pressed: active_tab == Tab::Log, onclick: move |_| tab.set(Tab::Log), Icon { glyph: Glyph::Terminal } "Log" }
+        }
+        match active_tab {
+            Tab::Plan => rsx! {
+                ol { class: "plan-list",
+                    for node in &plan.seed.graph.nodes {
+                        {
+                            let name = module_name(node.id);
+                            let review = plan.reviews.iter().rev().find(|r| r.task == node.id);
+                            let (module_label, module_tone) = match review {
+                                Some(proof) if proof.scope.pass && proof.arithmetic.pass => ("Verificato", "positive"),
+                                Some(_) => ("Controlli non superati", "warning"),
+                                None => ("In attesa", "muted"),
+                            };
+                            rsx! {
+                                li { key: "{name}",
+                                    code { "{name}" }
+                                    span { class: "muted",
+                                        if node.needs.is_empty() { "Dalla base" }
+                                        else { "Dopo {node.needs.iter().map(|module| module_name(*module)).collect::<Vec<_>>().join(\" + \")}" }
+                                    }
+                                    Badge { label: module_label, tone: module_tone }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(limits) = plan.seed.limits {
+                    small { class: "muted", "Limiti del piano · {limits.concurrency} worker · {limits.turns} turni · {limits.duration_ms} ms" }
+                }
+            },
+            Tab::Review => rsx! {
+                if let Some((_, outcome)) = bound_diff {
+                    match outcome {
+                        Ok(Some(content)) => rsx! { pre { class: "diff evidence", "{content}" } },
+                        _ => rsx! { p { class: "notice warning", role: "alert", "Diff non verificabile. L'approvazione resta sospesa." } },
+                    }
+                } else if plan.status == Status::AwaitingApproval {
+                    p { class: "muted", role: "status", "Verifica del diff candidato…" }
+                }
+                h3 { "Test e revisioni conservate" }
+                if let Some(candidate) = &plan.candidate {
+                    ShaLine { value: candidate.sha.to_string(), label: "Candidato revisionato" }
+                    pre { class: "evidence", "{candidate.tests}" }
+                }
+                if plan.reviews.is_empty() { p { class: "muted", "Nessuna revisione disponibile." } }
+                ul { class: "audit-list",
+                    for review in &plan.reviews {
+                        li { key: "{module_name(review.task)}-{review.attempt}",
+                            b { "{module_name(review.task)} · T{review.attempt}" }
+                            span { "Ambito · " if review.scope.pass { "Superato" } else { "Fallito" } }
+                            span { "Calcolo · " if review.arithmetic.pass { "Superato" } else { "Fallito" } }
+                            ShaLine { value: review.sha.to_string(), label: "Commit revisionato" }
+                        }
+                    }
+                }
+            },
+            Tab::Log => rsx! {
+                ShaLine { value: plan.seed.base_sha.to_string(), label: "Base" }
+                h3 { "Registro eventi" }
+                match history.as_ref().and_then(Option::as_ref) {
+                    Some(Ok(events)) => rsx! {
+                        ol { class: "audit-list",
+                            for entry in events {
+                                li { key: "{entry.sequence}",
+                                    span { class: "mono muted", "{entry.sequence}" }
+                                    b { "{event_name(entry.kind)}" }
+                                    if let Some(detail) = &entry.detail {
+                                        span { class: "muted", "{detail}" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    Some(Err(message)) => rsx! { p { role: "alert", class: "warning", "{message}" } },
+                    None => rsx! { p { role: "status", class: "muted", "Lettura del registro…" } },
+                }
+            },
+        }
+        if controls_available {
+            div { class: "actions",
+                if plan.status != Status::Cancelling && supported {
+                    {
+                        let paused = plan.paused;
+                        rsx! { button { r#type: "button", class: "btn outline", disabled: control_pending || (paused && pending),
+                            onclick: move |_| {
+                                let control = Control::new(run, pause_action);
+                                submit.call(if paused { Action::Resume(control, scenario) } else { Action::Control(control) });
+                            },
+                            "{pause_label}"
+                        } }
+                    }
+                    button { r#type: "button", class: "btn outline", disabled: control_pending,
+                        onclick: move |_| submit.call(Action::Control(Control::new(run, ControlAction::Cancel))),
+                        "Annulla piano"
+                    }
+                }
+                if !pending && plan.seed.runtime.is_none() {
+                    button { r#type: "button", class: "btn outline", disabled: control_pending,
+                        onclick: move |_| submit.call(Action::Reconcile),
+                        "Riconcilia piano"
+                    }
+                }
+            }
+        }
+        if plan.status == Status::Approved && !pending {
+            button { r#type: "button", class: "btn outline action-start", disabled: control_pending,
+                onclick: move |_| submit.call(Action::Reconcile), "Verifica consegna"
+            }
+        }
+        if let Some(gate) = &plan.gate {
+            Gate {
+                gate: gate.clone(),
+                enabled: !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
+                approve_enabled: clear_to_approve,
+                time,
+                submit,
+            }
+        }
+    }
+}
+
+#[component]
+fn Gate(
+    gate: Approval,
+    enabled: bool,
+    approve_enabled: bool,
+    time: Option<u64>,
+    submit: Callback<Action>,
+) -> Element {
+    let expired = time.is_none_or(|value| value >= gate.expires_at);
+    let expires_in = time.map_or(0, |time| {
+        gate.expires_at.saturating_sub(time).div_ceil(1000)
+    });
+    let accept = gate.clone();
+    rsx! {
+        div { class: "gate-summary",
+            div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Integrazione locale" }
+            p { "Rischio locale · " code { "{Destination::REF}" } }
+            ShaLine { value: gate.base_sha.to_string(), label: "Base approvata" }
+            if let Some(candidate) = gate.candidate_sha {
+                ShaLine { value: candidate.to_string(), label: "Candidato verificato" }
+            }
+            for source in &gate.sources {
+                div { key: "{module_name(source.task)}", class: "between",
+                    span { "{module_name(source.task)} · T{source.attempt}" }
+                    code { "{source.sha}" }
+                }
+            }
+            if expired { p { class: "warning", "Approvazione scaduta" } }
+            else { p { class: "muted", "Scadenza tra {expires_in / 60}m {expires_in % 60}s" } }
+            if enabled && !expired {
+                if !approve_enabled {
+                    p { class: "muted", "Controlla «Diff e test» prima di approvare." }
+                }
+                div { class: "actions",
+                    button {
+                        r#type: "button", class: "btn accent", disabled: !approve_enabled,
+                        onclick: move |_| {
+                            let gate = accept.clone();
+                            async move {
+                                let revisions = gate.sources.iter()
+                                    .map(|source| format!("{} · {}", module_name(source.task), source.sha))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if confirm("Integra la fattura", format!("Destinazione {}\n{}\nRischio locale.", Destination::REF, revisions)).await {
+                                    submit.call(Action::Decide(Box::new(Decision { gate, choice: Choice::Approve })));
+                                }
+                            }
+                        },
+                        "Approva integrazione"
+                    }
+                    button {
+                        r#type: "button", class: "btn outline",
+                        onclick: move |_| {
+                            let gate = gate.clone();
+                            async move {
+                                if confirm("Rifiuta integrazione", format!("Rifiutare la consegna verso {}?", Destination::REF)).await {
+                                    submit.call(Action::Decide(Box::new(Decision { gate, choice: Choice::Reject })));
+                                }
+                            }
+                        },
+                        "Rifiuta integrazione"
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn module_name(module: Module) -> &'static str {
+    match module {
+        Module::Net => "net",
+        Module::Tax => "tax",
+        Module::Total => "total",
+        Module::Summary => "summary",
+    }
+}
+
+const fn plan_status(plan: &Plan) -> (&'static str, &'static str) {
+    if plan.paused && matches!(plan.status, Status::Running | Status::Reserved) {
+        return ("In pausa", "warning");
+    }
+    if plan.hold.is_some() && matches!(plan.status, Status::Running | Status::Reserved) {
+        return ("Da riconciliare", "warning");
+    }
+    match plan.status {
+        Status::Running | Status::Reserved => ("In esecuzione", "blue"),
+        Status::Cancelling => ("Annullamento in corso", "warning"),
+        Status::Cancelled => ("Piano annullato", "muted"),
+        Status::BudgetExhausted => ("Budget esaurito", "warning"),
+        Status::Exhausted => ("Tentativi esauriti", "warning"),
+        Status::AwaitingApproval => ("In attesa di decisione", "warning"),
+        Status::Approved => ("Consegna in verifica", "blue"),
+        Status::Rejected => ("Integrazione rifiutata", "bad"),
+        Status::Invalidated => ("Integrazione invalidata", "warning"),
+        Status::Conflict => ("Conflitto", "bad"),
+        Status::Integrated => ("Integrazione verificata", "positive"),
+    }
+}
+
+const fn event_name(event: EventKind) -> &'static str {
+    match event {
+        EventKind::Planned => "Piano registrato",
+        EventKind::Reserved => "Turni prenotati",
+        EventKind::DashboardRequested => "Comando ricevuto",
+        EventKind::CandidateReserved => "Candidato da verificare",
+        EventKind::Unconfirmed => "Esito incerto",
+        EventKind::Heartbeat => "Esecuzione confermata",
+        EventKind::Reclaimed => "Esecuzione riconciliata",
+        EventKind::Controlled => "Controllo registrato",
+        EventKind::Stopped => "Piano fermato",
+        EventKind::Limited => "Limite del piano raggiunto",
+        EventKind::Reviewed => "Revisione registrata",
+        EventKind::CandidateReviewed => "Candidato verificato",
+        EventKind::CandidatePaused => "Candidato sospeso",
+        EventKind::Requested => "Integrazione richiesta",
+        EventKind::Decided => "Decisione registrata",
+        EventKind::Conflict => "Conflitto rilevato",
+        EventKind::Invalidated => "Approvazione invalidata",
+        EventKind::Integrated => "Integrazione verificata",
+    }
+}

@@ -1,0 +1,185 @@
+//! Minutes fixture and its exact, expiring delivery decision.
+
+use dioxus::prelude::*;
+use forgecrade_application::{
+    Choice, Client, MinutesGate, MinutesProject, MinutesStatus, MinutesView, minutes_profile,
+};
+use std::time::Duration;
+
+use crate::projects::{
+    ShaLine,
+    workflow::{confirm, now},
+};
+use crate::visual::{Badge, Glyph, Icon, IconButton};
+
+#[derive(Clone, Copy)]
+enum Action {
+    Read,
+    Register,
+    Start(MinutesProject),
+    Decide(MinutesGate, Choice),
+}
+
+#[component]
+pub(crate) fn Minutes(client: Signal<Option<Client>>, working: Signal<bool>) -> Element {
+    let mut view = use_signal(|| None::<MinutesView>);
+    let mut failure = use_signal(|| None::<String>);
+    let mut clock = use_signal(now);
+    let submit = use_callback(move |action: Action| {
+        if *working.peek() {
+            return;
+        }
+        let source = client.peek().clone();
+        if let Some(source) = source {
+            working.set(true);
+            spawn(async move {
+                let result = match action {
+                    Action::Read => source.minutes_view().await,
+                    Action::Register => source.minutes_register().await,
+                    Action::Start(project) => source.minutes_start(project).await,
+                    Action::Decide(gate, choice) => source.minutes_decide(gate, choice).await,
+                };
+                match result {
+                    Ok(next) => {
+                        view.set(Some(next));
+                        failure.set(None);
+                    }
+                    Err(error) => failure.set(Some(error.to_string())),
+                }
+                working.set(false);
+            });
+        }
+    });
+    let _ = use_future(move || async move {
+        loop {
+            let source = client.peek().clone();
+            if let Some(source) = source {
+                match source.minutes_view().await {
+                    Ok(next) => view.set(Some(next)),
+                    Err(error) => failure.set(Some(error.to_string())),
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            clock.set(now());
+        }
+    });
+    let data = view.read();
+    let busy = working();
+    rsx! {
+        section { class: "fixture", aria_label: "Minutes",
+            div { class: "between",
+                div {
+                    div { class: "eyebrow active", Icon { glyph: Glyph::Clipboard } "Fixture sintetica · Peer locale" }
+                    h1 { "Formattazione orari" }
+                }
+                IconButton { glyph: Glyph::Refresh, label: "Rileggi Minutes", disabled: busy, on_click: move |_| submit.call(Action::Read) }
+            }
+            if let Some(error) = failure.read().as_ref() {
+                p { class: "notice warning", role: "alert", "{error}" }
+            }
+            div { class: "panel project-panel", aria_busy: busy,
+                div { class: "between",
+                    h2 { "Minutes" }
+                    if busy {
+                        span { class: "connection blue", role: "status", "Operazione in corso…" }
+                    } else if let Some(data) = data.as_ref() {
+                        {
+                            let (label, tone) = status_label(data.status);
+                            rsx! { Badge { label, tone } }
+                        }
+                    }
+                }
+                p { "{minutes_profile::REQUEST}" }
+                p { "{minutes_profile::CRITERION}" }
+                p { "Test consentito · " code { "{minutes_profile::COMMAND}" } }
+                if let Some(data) = data.as_ref() {
+                    if let Some(project) = data.project {
+                        ShaLine { value: project.base.to_string(), label: "Revisione di base" }
+                        if data.status == MinutesStatus::Registered {
+                            button { class: "btn accent action-start", r#type: "button",
+                                disabled: busy,
+                                onclick: move |_| submit.call(Action::Start(project)),
+                                "Avvia Minutes con peer locale"
+                            }
+                        }
+                    }
+                    if data.status == MinutesStatus::Empty {
+                        button { class: "btn accent action-start", r#type: "button", disabled: busy,
+                            onclick: move |_| submit.call(Action::Register),
+                            "Crea e registra Minutes"
+                        }
+                    }
+                    if data.draft_changed {
+                        p { class: "notice warning", "Il contenuto originale è cambiato dopo la registrazione." }
+                    }
+                    if let Some(evidence) = &data.evidence {
+                        ShaLine { value: evidence.candidate.to_string(), label: "SHA candidato" }
+                        p { "Exit {evidence.exit} · {evidence.output}" }
+                        details {
+                            summary { "Diff del modulo e del test" }
+                            pre { class: "diff evidence", "{evidence.diff}" }
+                        }
+                    }
+                    if let Some(gate) = data.gate {
+                        div { class: "gate-summary",
+                            div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Consegna locale" }
+                            code { "{minutes_profile::DESTINATION}" }
+                            if clock().is_none_or(|value| value >= gate.expires_at) {
+                                p { role: "status", class: "warning", "Approvazione scaduta" }
+                            } else if data.status == MinutesStatus::Review && !busy {
+                                div { class: "actions",
+                                    button {
+                                        class: "btn accent", r#type: "button",
+                                        onclick: move |_| async move {
+                                            if confirm("Approva consegna locale", format!("Destinazione {}\nCandidato {}\nRischio locale.", minutes_profile::DESTINATION, gate.candidate)).await {
+                                                submit.call(Action::Decide(gate, Choice::Approve));
+                                            }
+                                        },
+                                        "Approva consegna locale"
+                                    }
+                                    button {
+                                        class: "btn outline", r#type: "button",
+                                        onclick: move |_| async move {
+                                            if confirm("Rifiuta consegna", format!("Rifiutare il candidato {}?", gate.candidate)).await {
+                                                submit.call(Action::Decide(gate, Choice::Reject));
+                                            }
+                                        },
+                                        "Rifiuta consegna"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches!(data.status, MinutesStatus::Uncertain | MinutesStatus::Paused) {
+                        button { r#type: "button", class: "btn outline action-start", disabled: busy,
+                            onclick: move |_| submit.call(Action::Read),
+                            "Verifica consegna"
+                        }
+                    }
+                } else if failure.read().is_none() {
+                    p { class: "muted", role: "status", "Apertura del registro locale…" }
+                }
+            }
+        }
+    }
+}
+
+const fn status_label(status: MinutesStatus) -> (&'static str, &'static str) {
+    match status {
+        MinutesStatus::Empty => ("Da registrare", "muted"),
+        MinutesStatus::Registered => ("Pronto", "positive"),
+        MinutesStatus::Running => ("In esecuzione", "blue"),
+        MinutesStatus::Paused => ("Da riconciliare", "warning"),
+        MinutesStatus::Failed => ("Verifica non superata", "bad"),
+        MinutesStatus::Review => ("In attesa di approvazione", "warning"),
+        MinutesStatus::Expired => ("Approvazione scaduta", "warning"),
+        MinutesStatus::Invalidated => ("Approvazione sospesa", "warning"),
+        MinutesStatus::Rejected => ("Consegna rifiutata", "bad"),
+        MinutesStatus::Delivered => ("Consegnato nella ref locale", "positive"),
+        MinutesStatus::Uncertain => ("Decisione registrata · Consegna da verificare", "warning"),
+    }
+}

@@ -50,3 +50,17 @@ I CSS di riferimento sono `src/base.css`, `console.css`, `workspace.css`, `task.
 ## Prove riproducibili
 
 La baseline si verifica da una copia isolata del commit, con Node 22.22.1, pnpm 11.25.0, Chrome 159.0.8154.58 e Playwright Test 1.66.0. Le fixture caricano una scheda in memoria o un database temporaneo, con repository creati dalla suite e con il provider reale disattivato. Eseguire `pnpm migrate` due volte, poi `CAPTURE=1 pnpm check`. Le schermate di riferimento coprono larghezze di 1440 × 900 e 390 × 844 a DPR 1 con movimento ridotto nella seconda configurazione. Il test Fixture verifica anche una larghezza minima di 320 px. I risultati restano nell'archivio temporaneo delle prove, fuori dall'indice Git.
+
+## Esito della baseline
+
+La doppia migrazione della copia di prova ha restituito lo schema SQLite v5. Lint, formattazione, typecheck e build Vite sono riusciti. Il banco M0 ha completato 5 casi, i test dell'engine 12, il bridge Python 11 e la suite locale Node 324. La suite Node è durata 90,84 s. Playwright Test ha eseguito 68 casi originali e 18 passaggi supplementari con le stesse asserzioni e catture aggiuntive, per 86 passaggi in 4,7 minuti. Le 20 esclusioni sono 16 varianti mobile ridondanti dei peer Invoice e 4 casi live disattivati. Su questo host le prove con Bubblewrap sono state eseguite.
+
+Le 95 catture all'avvio della migrazione comprendono le immagini di `CAPTURE=1`, i passaggi supplementari Playwright Test e una sessione Playwright CLI isolata. La sessione CLI copre anche Console a 1080 × 760 nei due temi, ricerca, creazione, approvazioni, storico, filtro per repository, log, artifact, pausa e run non disponibile. Sono stati esaminati anche stato di ripristino, richiesta con chiarimento, registro e stati di Minutes. I dati sono sintetici e le catture restano locali.
+
+## Adattamenti desktop
+
+- La finestra apre Progetti Git. Console demo, Invoice Toy, Atlas Toy, Archivio M1 e Minutes hanno voci proprie con indicazione esplicita del profilo sintetico. La promozione web rimane nella cronologia Git.
+- Il selettore di cartella e file usa il dialog del sistema. Le conferme operative usano un dialog nativo e riportano i riferimenti verificati della modifica. La Console mantiene i dialog locali della demo, con focus iniziale, Escape e ritorno al controllo che li ha aperti.
+- La finestra mantiene tema, densità e dimensioni logiche tra gli avvii. Il tema scuro resta la configurazione iniziale. I bordi dei campi hanno più contrasto rispetto ai divisori. I valori lunghi mostrano una didascalia e un'azione esplicita per la copia nativa.
+- Forgecrade include il marchio, Geist e IBM Plex Mono nel binario Rust e li serve nel protocollo privato della WebView. Le licenze sono in `apps/desktop/assets/licenses/`. I colori, le superfici e la struttura a colonne seguono i token della baseline. Newsreader e le illustrazioni legacy appartengono alla landing.
+- L'interfaccia usa [Dioxus Desktop 0.6.3](https://docs.rs/dioxus-desktop/0.6.3/dioxus_desktop/) per il protocollo interno della WebView. La linea 0.7 usa un listener TCP per gli aggiornamenti visivi. I comandi e gli snapshot applicativi restano chiamate Rust tipizzate.
