@@ -309,6 +309,16 @@ impl IsolatedRepository {
 
     /// Allocate a detached worktree from a verified commit and check its initial state.
     pub fn checkout(&self, id: Uuid, sha: &str) -> Result<Worktree, GitError> {
+        self.checkout_guarded(id, sha, &|| Ok(()))
+    }
+
+    /// Check current authority immediately before worktree creation.
+    pub fn checkout_guarded(
+        &self,
+        id: Uuid,
+        sha: &str,
+        guard: &impl Fn() -> Result<(), GitError>,
+    ) -> Result<Worktree, GitError> {
         let _owner = self.lock()?;
         self.verify_tree(sha)?;
         let path = self.run_root.join(id.to_string());
@@ -320,6 +330,7 @@ impl IsolatedRepository {
             "-q".into(),
         ];
         arguments.extend([command_path(&path), sha.into()]);
+        guard()?;
         self.run(arguments, &[])?;
         let worktree = self.read_worktree(id, sha)?;
         if !run(
@@ -372,6 +383,17 @@ impl IsolatedRepository {
         node: &str,
         edits: &[Edit<'_>],
     ) -> Result<GitEvidence, GitError> {
+        self.record_guarded(worktree, node, edits, &|| Ok(()))
+    }
+
+    /// Recheck authority before edits, object writes, commits and ref creation.
+    pub fn record_guarded(
+        &self,
+        worktree: &Worktree,
+        node: &str,
+        edits: &[Edit<'_>],
+        guard: &impl Fn() -> Result<(), GitError>,
+    ) -> Result<GitEvidence, GitError> {
         let _owner = self.lock()?;
         let tree = self.verify_worktree(worktree.id, &worktree.input, &worktree.input)?;
         let mut names = BTreeSet::new();
@@ -399,9 +421,10 @@ impl IsolatedRepository {
             if digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before {
                 return Err(GitError::Unverified);
             }
+            guard()?;
             staging.persist(path).map_err(|error| error.error)?;
         }
-        self.record_checked(&tree, node, &names.into_iter().collect::<Vec<_>>())
+        self.record_checked(&tree, node, &names.into_iter().collect::<Vec<_>>(), guard)
     }
 
     /// Commit already-written confined fixture outputs using a separate index.
@@ -415,7 +438,7 @@ impl IsolatedRepository {
         paths: &[&str],
     ) -> Result<GitEvidence, GitError> {
         let _owner = self.lock()?;
-        self.record_checked(worktree, node, paths)
+        self.record_checked(worktree, node, paths, &|| Ok(()))
     }
 
     /// Retain the verified aggregate commit under its private attempt ref.
@@ -473,6 +496,7 @@ impl IsolatedRepository {
         worktree: &Worktree,
         node: &str,
         paths: &[&str],
+        guard: &impl Fn() -> Result<(), GitError>,
     ) -> Result<GitEvidence, GitError> {
         let worktree = self.read_worktree(worktree.id, &worktree.input)?;
         let expected = self.verify_tree(&worktree.input)?;
@@ -488,12 +512,14 @@ impl IsolatedRepository {
         {
             return Err(GitError::Unverified);
         }
+        guard()?;
         let index = TempDir::new_in(&self.run_root)?;
         let git = || {
             let mut git = self.worktree_command(&worktree);
             git.env("GIT_INDEX_FILE", command_path(&index.path().join("index")));
             git
         };
+        guard()?;
         run(&mut git(), ["read-tree", &worktree.input], &[])?;
         let mut changed = Vec::new();
         for entry in expected {
@@ -508,8 +534,10 @@ impl IsolatedRepository {
             if !allowed.contains(entry.path.as_str()) || bytes.len() as u64 > CHANGE_LIMIT {
                 return Err(GitError::Unverified);
             }
+            guard()?;
             let sha = self.write_object(ObjectKind::Blob, &bytes)?;
             let mode = if entry.executable { "100755" } else { "100644" };
+            guard()?;
             run(
                 &mut git(),
                 [
@@ -527,7 +555,9 @@ impl IsolatedRepository {
         if changed.len() != allowed.len() {
             return Err(GitError::Unverified);
         }
+        guard()?;
         let tree = line(run(&mut git(), ["write-tree"], &[])?)?;
+        guard()?;
         let commit = self.commit_tree(&tree, &[&worktree.input], node)?;
         let observed = self.repository.changed_paths(&worktree.input, &commit)?;
         if observed.iter().map(String::as_str).collect::<BTreeSet<_>>() != allowed
@@ -536,6 +566,7 @@ impl IsolatedRepository {
             return Err(GitError::Unverified);
         }
         self.verify_worktree(worktree.id, &worktree.input, &commit)?;
+        guard()?;
         self.run(
             [
                 "update-ref",

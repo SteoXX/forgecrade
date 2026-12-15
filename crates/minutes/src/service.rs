@@ -222,7 +222,7 @@ impl Minutes {
     ) -> Result<MinutesView, MinutesError> {
         let minutes = self.clone();
         let runtime = Handle::current();
-        tokio::task::spawn_blocking(move || minutes.execute(project, &cancel, &runtime))
+        tokio::task::spawn_blocking(move || minutes.execute(project, &cancel, &runtime, || {}))
             .await
             .map_err(|_| MinutesError::Interrupted)?
     }
@@ -232,7 +232,23 @@ impl Minutes {
         project: MinutesProject,
         cancel: &CancellationToken,
         runtime: &Handle,
+        boundary: impl Fn(),
     ) -> Result<MinutesView, MinutesError> {
+        let guard = || {
+            boundary();
+            if cancel.is_cancelled() {
+                Err(forgecrade_git::GitError::StaleApproval)
+            } else {
+                Ok(())
+            }
+        };
+        let checked = |e| {
+            if cancel.is_cancelled() {
+                MinutesError::Interrupted
+            } else {
+                MinutesError::Git(e)
+            }
+        };
         verify_root(&self.root)?;
         let _owner = journal::lease(&self.root)?;
         let mut history = journal::load(&self.root)?.ok_or(MinutesError::Stale)?;
@@ -257,7 +273,9 @@ impl Minutes {
         });
         journal::save(&self.root, &history)?;
 
-        let author = repo.checkout(implementer, project.base.as_str())?;
+        let author = repo
+            .checkout_guarded(implementer, project.base.as_str(), &guard)
+            .map_err(checked)?;
         let files = repo.repository().read_flat(project.base.as_str(), NAMES)?;
         let [seed, seed_test] = files.as_slice() else {
             return Err(MinutesError::State);
@@ -275,7 +293,14 @@ impl Minutes {
                 text: REGRESSION,
             },
         ];
-        let result = repo.record(&author, "Implement minute formatting and tests", &edits)?;
+        let result = repo
+            .record_guarded(
+                &author,
+                "Implement minute formatting and tests",
+                &edits,
+                &guard,
+            )
+            .map_err(checked)?;
         let candidate = result.sha.parse::<Sha>().map_err(|_| MinutesError::State)?;
         let diff = repo
             .repository()
@@ -284,7 +309,9 @@ impl Minutes {
         let [module, tests] = verified_files.as_slice() else {
             return Err(MinutesError::State);
         };
-        repo.checkout(reviewer, candidate.as_str())?;
+        repo.checkout_guarded(reviewer, candidate.as_str(), &guard)
+            .map_err(checked)?;
+        guard().map_err(checked)?;
         let report = runtime.block_on(run_minutes(
             module,
             tests,
@@ -298,6 +325,7 @@ impl Minutes {
             // A distinct read-only checkout confirms exact bytes and checks that
             // the candidate suite exposes the defect on the base.
             repo.verify_worktree(reviewer, candidate.as_str(), candidate.as_str())?;
+            guard().map_err(checked)?;
             runtime
                 .block_on(run_minutes(
                     seed,
@@ -329,6 +357,7 @@ impl Minutes {
         verify_root(&self.root)?;
         journal::still_current(&self.root, &history)?;
         verify_candidate(&repo, &history, &evaluation)?;
+        guard().map_err(checked)?;
         history.events.push(Event::Evaluated {
             at: now()?,
             evidence,
@@ -558,6 +587,37 @@ fn verify_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_after_started_fences_each_git_boundary() -> Result<(), MinutesError> {
+        for stop in [1, 2, 3, 6, 12, 13] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("minutes");
+            let fixture = Minutes::open(&root)?;
+            let project = fixture.register()?.project.ok_or(MinutesError::State)?;
+            let rt = Handle::current();
+            let result = tokio::task::spawn_blocking(move || {
+                let cancel = CancellationToken::new();
+                let count = std::cell::Cell::new(0);
+                let result = fixture.execute(project, &cancel, &rt, || {
+                    count.set(count.get() + 1);
+                    if count.get() == stop {
+                        cancel.cancel();
+                    }
+                });
+                assert_eq!(count.get(), stop);
+                result
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(MinutesError::Interrupted)));
+            let history = journal::load(&root)?.ok_or(MinutesError::State)?;
+            assert!(matches!(history.phase()?, Phase::Started));
+            assert_eq!(Minutes::open(&root)?.view().status, MinutesStatus::Paused);
+            assert_eq!(journal::load(&root)?, Some(history));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn process_loss_leaves_started_intent_on_hold() -> Result<(), MinutesError> {
