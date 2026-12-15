@@ -1333,6 +1333,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_write_and_staged_index_recover_one_commit_on_original_charge() {
+        for cut in [2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Invoice::open(&dir.path().join("db"), dir.path()).unwrap();
+            let seed = engine
+                .prepare_seed(Limits {
+                    concurrency: 1,
+                    ..Limits::default()
+                })
+                .unwrap();
+            engine.install_seed(&seed, false).unwrap();
+            let events = engine
+                .update(|p, events| {
+                    Ok(vec![PlanEvent::Reserved {
+                        at: engine.now()?,
+                        jobs: p.unwrap().next_wave()?,
+                        lease: Some(Lease {
+                            pid: std::process::id(),
+                            token: next(events),
+                        }),
+                    }])
+                })
+                .unwrap()
+                .events;
+            let plan = Invoice::required(&events).unwrap();
+            let job = &plan.pending[0];
+            let value = plan.seed.expected(job.task);
+            let repo = engine.repo().unwrap();
+            repo.prepare_offline(job, &|| Ok(())).unwrap();
+            let parent = repo.head(job).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let interrupted = repo.commit(&plan, job, value, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == cut {
+                    Err(InvoiceError::LeaseLost)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(interrupted, Err(InvoiceError::LeaseLost)));
+            let recovered = engine.repo().unwrap();
+            assert_eq!(recovered.head(job).unwrap(), parent);
+            assert!(recovered.commit(&plan, job, value + 1, &|| Ok(())).is_err());
+            recovered.commit(&plan, job, value, &|| Ok(())).unwrap();
+            let proof = recovered.review(&plan, job).unwrap();
+            assert!(proof.passed().unwrap());
+            assert_eq!(recovered.parent(proof.sha).unwrap(), parent);
+            assert_eq!(engine.snapshot().unwrap().unwrap().turns, 1);
+        }
+    }
+
+    #[test]
     fn sudden_exit_before_dispatch_requires_both_fences_for_late_cancel() {
         for cancel_first in [false, true] {
             let state = tempfile::tempdir().unwrap();

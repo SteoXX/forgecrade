@@ -689,13 +689,49 @@ impl Repository {
         let parent = self.head(job)?;
         self.verify_input(job, parent)?;
         let path = self.checkout(job);
-        verified(clean(&path)? && value <= 999)?;
+        verified(value <= 999)?;
         let name = file(plan, job.task);
         let output = path.join(name);
         let bytes = format!("{value}\n");
         guard()?;
         let message = format!("{} {}", plan.seed.run, job.name());
-        if job.attempt == 2 {
+        if !clean(&path)? {
+            // A confirmed answer may already be on disk or in the index.
+            // Only the exact authorized bytes on the verified input are reusable.
+            verified(
+                plan.seed.runtime.is_some()
+                    && plan.seed.expected(job.task) == value
+                    && get_file(&output, 4)? == bytes.as_bytes(),
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                verified(fs::symlink_metadata(&output)?.permissions().mode() & 0o111 == 0)?;
+            }
+            let status = read(
+                &path,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+            )?;
+            let (unstaged, staged) = if job.attempt == 1 {
+                ("??", "A ")
+            } else {
+                (" M", "M ")
+            };
+            if status.bytes == format!("{staged} {name}\n").as_bytes() {
+                let blob = object_id("blob", bytes.as_bytes());
+                let index = read(&path, &["ls-files", "--stage", "--", name])?;
+                verified(index.bytes == format!("100644 {blob} 0\t{name}\n").as_bytes())?;
+                guard()?;
+                self.shell(&path, &["commit", "-qm", &message])?;
+                return Ok(());
+            }
+            verified(status.bytes == format!("{unstaged} {name}\n").as_bytes())?;
+        } else if job.attempt == 2 {
             let prior = object(&self.path, &format!("{parent}:{name}"), "blob")?.1;
             verified(get_file(&output, 4)? == prior)?;
             guard()?;
