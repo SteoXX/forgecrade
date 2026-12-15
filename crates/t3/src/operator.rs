@@ -388,21 +388,27 @@ mod linux {
             }
         };
         let result = tokio::time::timeout(OBSERVATION_BUDGET, observed).await;
-        let shutdown = first.into_transport().shutdown().await;
+        first
+            .into_transport()
+            .shutdown()
+            .await
+            .map_err(adapter_failure(Stage::Shutdown))?;
         let binding = result
             .map_err(|_| rejected(Stage::Dispatch, "deadline-exceeded"))?
             .map_err(adapter_failure(Stage::Dispatch))?;
-        shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
 
         let reopened = open(Stage::Restart).await?;
         let deny_send = &mut || Err(ProviderError::Conflict);
         let recovered = reopened.submit(&input, deny_send, cancel).await;
-        let shutdown = reopened.into_transport().shutdown().await;
+        reopened
+            .into_transport()
+            .shutdown()
+            .await
+            .map_err(adapter_failure(Stage::Shutdown))?;
         if recovered.map_err(adapter_failure(Stage::Recovery))? != M2Snapshot::Completed(binding) {
             return Err(rejected(Stage::Recovery, "snapshot-changed"));
         }
-        shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
         Ok(1)
     }
@@ -451,9 +457,12 @@ mod linux {
         };
         let adapter = open(Stage::Launch).await?;
         let produced = invoice_turns(&adapter, &fixture.seed, &staging, cancel).await;
-        let shutdown = adapter.into_transport().shutdown().await;
+        adapter
+            .into_transport()
+            .shutdown()
+            .await
+            .map_err(adapter_failure(Stage::Shutdown))?;
         let produced = produced?;
-        shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
 
         // Remove each app-side receipt before restart so recovery must read
@@ -482,9 +491,12 @@ mod linux {
             Ok(())
         }
         .await;
-        let shutdown = reopened.into_transport().shutdown().await;
+        reopened
+            .into_transport()
+            .shutdown()
+            .await
+            .map_err(adapter_failure(Stage::Shutdown))?;
         recovered?;
-        shutdown.map_err(adapter_failure(Stage::Shutdown))?;
         fixture.verify_source()?;
         Ok(produced.len())
     }

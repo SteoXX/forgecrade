@@ -29,7 +29,7 @@ const MAX_PEERS: usize = 6;
 
 pub(crate) struct Broker {
     stop: CancellationToken,
-    task: Option<JoinHandle<()>>,
+    task: Option<JoinHandle<Result<(), ProviderError>>>,
 }
 
 impl Broker {
@@ -48,11 +48,14 @@ impl Broker {
             let _lifetime = (owner, socket_area, prepared);
             let budget = Arc::new(Semaphore::new(MAX_PEERS));
             let mut workers = JoinSet::new();
+            let mut confirmed = true;
             loop {
                 tokio::select! {
                     biased;
                     () = run.cancelled() => break,
-                    _ = workers.join_next(), if !workers.is_empty() => {}
+                    Some(result) = workers.join_next(), if !workers.is_empty() => {
+                        confirmed &= matches!(result, Ok(Ok(())));
+                    }
                     result = listener.accept() => {
                         let Ok((stream, _)) = result else { break; };
                         if let Ok(permit) = Arc::clone(&budget).try_acquire_owned() {
@@ -61,7 +64,11 @@ impl Broker {
                             let cancel = run.clone();
                             workers.spawn(async move {
                                 let _permit = permit;
-                                let _ = exchange(stream, &state, &executable, &cancel).await;
+                                match exchange(stream, &state, &executable, &cancel).await {
+                                    Err(ExchangeError::Unreaped) => Err(ProviderError::Transport),
+                                    // A rejected peer has no outstanding process.
+                                    Ok(()) | Err(ExchangeError::Peer) => Ok(()),
+                                }
                             });
                         }
                     }
@@ -69,7 +76,10 @@ impl Broker {
             }
             run.cancel();
             // The state remains locked until each child namespace is reaped.
-            while workers.join_next().await.is_some() {}
+            while let Some(result) = workers.join_next().await {
+                confirmed &= matches!(result, Ok(Ok(())));
+            }
+            confirmed.then_some(()).ok_or(ProviderError::Transport)
         });
         Ok(Self {
             stop,
@@ -80,7 +90,7 @@ impl Broker {
     pub(crate) async fn shutdown(&mut self) -> Result<(), ProviderError> {
         self.stop.cancel();
         if let Some(task) = self.task.take() {
-            task.await.map_err(|_| ProviderError::Transport)?;
+            task.await.map_err(|_| ProviderError::Transport)??;
         }
         Ok(())
     }
@@ -144,12 +154,23 @@ async fn write(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(
     writer.flush().await.map_err(|_| ProviderError::Transport)
 }
 
+enum ExchangeError {
+    Peer,
+    Unreaped,
+}
+
+impl From<ProviderError> for ExchangeError {
+    fn from(_: ProviderError) -> Self {
+        Self::Peer
+    }
+}
+
 async fn exchange(
     stream: UnixStream,
     state: &Path,
     executable: &Path,
     cancel: &CancellationToken,
-) -> Result<(), ProviderError> {
+) -> Result<(), ExchangeError> {
     let (input, mut outgoing) = stream.into_split();
     let mut incoming = BufReader::new(input);
     let initialization = async {
@@ -171,11 +192,11 @@ async fn exchange(
         Err(ProviderError::Protocol)
     };
     let (checkout, first) = tokio::select! {
-        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        () = cancel.cancelled() => return Err(ExchangeError::Peer),
         result = tokio::time::timeout(Duration::from_secs(12), initialization) => result.map_err(|_| ProviderError::Expired)??,
     };
     let writable = tokio::select! {
-        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        () = cancel.cancelled() => return Err(ExchangeError::Peer),
         result = fixture::writable_checkout(state, &checkout) => result?,
     };
     let mut child = worker(state, executable, &checkout, writable)?;
@@ -186,12 +207,12 @@ async fn exchange(
     // Finish reaping before releasing the runtime ownership held by the broker.
     if child
         .try_wait()
-        .map_err(|_| ProviderError::Transport)?
+        .map_err(|_| ExchangeError::Unreaped)?
         .is_none()
     {
-        child.kill().await.map_err(|_| ProviderError::Transport)?;
+        child.kill().await.map_err(|_| ExchangeError::Unreaped)?;
     }
-    result
+    result.map_err(Into::into)
 }
 
 async fn frames(
@@ -291,6 +312,24 @@ fn worker(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn shutdown_reports_unconfirmed_worker_even_on_cancellation() {
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        let task = tokio::spawn(async move {
+            cancel.cancelled().await;
+            Err(ProviderError::Transport)
+        });
+        let mut broker = Broker {
+            stop,
+            task: Some(task),
+        };
+        assert!(matches!(
+            broker.shutdown().await,
+            Err(ProviderError::Transport)
+        ));
+    }
 
     #[tokio::test]
     async fn malformed_and_unscoped_requests_close_the_stream_and_broker_releases_owner() {
