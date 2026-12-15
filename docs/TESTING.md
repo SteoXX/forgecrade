@@ -54,6 +54,7 @@ install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t
 install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_t3 -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-invoice --locked --lib review_reopens_original -- --ignored
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked offline_invoice_ -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact

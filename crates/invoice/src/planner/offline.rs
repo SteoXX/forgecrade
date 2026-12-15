@@ -460,3 +460,71 @@ impl OfflineInvoice {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+    async fn review_reopens_original_peer_after_receipt_loss_without_a_second_wave() {
+        let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("pinned bundle");
+        let cancel = CancellationToken::new();
+        let check = OfflineCheck::prepare(bundle.into(), &cancel).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let rt = Handle::current();
+            let profile = OfflineInvoice::create(check, Limits::default(), cancel).unwrap();
+            let plan = profile.drive(&rt).unwrap();
+            let gate = plan.gate.clone().unwrap();
+            let sha = gate.candidate_sha.unwrap();
+            let before = profile.invoice.audit().unwrap();
+            let diff = profile.diff().unwrap().unwrap();
+            let state = profile.state.path();
+            let hash = sha.to_string();
+            let object = state
+                .join("repo/.git/objects")
+                .join(&hash[..2])
+                .join(&hash[2..]);
+            let hidden = state.join("withheld-object");
+            std::fs::rename(&object, &hidden).unwrap();
+            assert!(profile.diff().is_err());
+            std::fs::rename(hidden, object).unwrap();
+            assert_eq!(profile.diff().unwrap(), Some(diff));
+            assert_eq!(profile.invoice.audit().unwrap(), before);
+
+            // Lose only the adapter copy. The validated SQLite turn and original
+            // provider snapshot are retained across the runtime restart.
+            let receipts = state.join("t3-receipts");
+            let lost = receipts.join(format!("{}-review.receipt", plan.seed.run));
+            std::fs::remove_file(&lost).unwrap();
+            let delivered = profile
+                .decide(
+                    &rt,
+                    Decision {
+                        gate,
+                        choice: Choice::Approve,
+                    },
+                )
+                .unwrap();
+            assert_eq!(delivered.integrated_sha, Some(sha));
+            assert_eq!(delivered.turns, 4);
+            assert_eq!(delivered.reviews, plan.reviews);
+            assert_eq!(delivered.candidate, plan.candidate);
+            assert!(!lost.exists());
+            let intents = std::fs::read_dir(receipts)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "intent")
+                })
+                .count();
+            assert_eq!(intents, 4);
+        })
+        .await
+        .unwrap();
+    }
+}
