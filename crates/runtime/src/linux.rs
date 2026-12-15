@@ -37,14 +37,14 @@ async fn write_input(stage: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     file.flush().await
 }
 
-fn sandbox(stage: &Path, build: bool) -> Command {
+fn sandbox(stage: &Path, build: bool, report_status: bool) -> Command {
     let mut child = Command::new("/usr/bin/bwrap");
+    child.current_dir(stage).env_clear();
+    if report_status {
+        child.args(["--json-status-fd", "2"]);
+    }
     child
-        .current_dir(stage)
-        .env_clear()
         .args([
-            "--json-status-fd",
-            "2",
             "--die-with-parent",
             "--unshare-all",
             "--unshare-user",
@@ -140,7 +140,7 @@ async fn execute(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<NodeResult, NodeError> {
-    let output = process::run(child, deadline, cancel)
+    let output = process::run(child, &[], deadline, cancel)
         .await
         .map_err(|err| match err {
             RunError::Spawn => NodeError::Unavailable,
@@ -203,14 +203,14 @@ pub(crate) async fn run_node(
     };
     // A native --version invocation proves the external executable and dynamic
     // loader are usable inside the exact sandbox. No project code runs here.
-    let mut version = sandbox(&stage_path, build);
+    let mut version = sandbox(&stage_path, build, true);
     version.args([NODE, "--version"]);
     let version = execute(version, deadline, cancel).await?;
     if version.exit != 0 || !version.stdout.starts_with(b"v") {
         return Err(NodeError::Unavailable);
     }
 
-    let mut child = sandbox(&stage_path, build);
+    let mut child = sandbox(&stage_path, build, true);
     child.arg(NODE);
     if test {
         child.arg("--test");
@@ -253,9 +253,88 @@ pub(crate) async fn probe() -> bool {
     let Ok(path) = tokio::fs::canonicalize(stage.path()).await else {
         return false;
     };
-    let mut native = sandbox(&path, false);
+    let mut native = sandbox(&path, false, true);
     native.args(["/usr/bin/cat", "/proc/self/mountinfo", "/proc/net/dev"]);
     execute(native, deadline, &cancel)
         .await
         .is_ok_and(|output| output.exit == 0 && probe_output(&output.stdout))
+}
+
+pub(crate) async fn run_coda(
+    files: &[(&str, &[u8])],
+    invocation: crate::coda::CodaInvocation<'_>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<crate::coda::CodaOutput, crate::coda::CodaError> {
+    use crate::coda::{CodaError, CodaInvocation, CodaOutput};
+
+    let stage = prepare_stage(deadline, cancel).await?;
+    let staging = async {
+        for directory in ["src", "test"] {
+            tokio::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(stage.path().join(directory))
+                .await?;
+        }
+        for (name, bytes) in files {
+            write_input(stage.path(), name, bytes).await?;
+        }
+        tokio::fs::canonicalize(stage.path()).await
+    };
+    let path = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CodaError::Interrupted),
+        result = tokio::time::timeout_at(deadline, staging) => {
+            result.map_err(|_| CodaError::Interrupted)?.map_err(|_| CodaError::Unavailable)?
+        }
+    };
+    let mut version = sandbox(&path, false, true);
+    version.args([NODE, "--version"]);
+    let version = execute(version, deadline, cancel).await?;
+    if version.exit != 0 || !version.stdout.starts_with(b"v") {
+        return Err(CodaError::Unavailable);
+    }
+    // Coda checks stderr alongside stdout and the exit code. Keep stderr for
+    // the oracle after a separate namespace and loader preflight with the
+    // same fixed arguments.
+    let mut child = sandbox(&path, false, false);
+    child.arg(NODE);
+    let input = match invocation {
+        CodaInvocation::Unit => {
+            child.args([
+                "--test",
+                "--test-reporter=tap",
+                "test/select.test.mjs",
+                "test/summary.test.mjs",
+            ]);
+            &[]
+        }
+        CodaInvocation::CliTests => {
+            child.args(["--test", "--test-reporter=tap", "test/cli.test.mjs"]);
+            &[]
+        }
+        CodaInvocation::Cli { args, stdin } => {
+            child.arg("cli.mjs").args(args.iter().copied());
+            stdin
+        }
+    };
+    let report = process::run(child, input, deadline, cancel)
+        .await
+        .map_err(|err| match err {
+            RunError::Spawn => CodaError::Unavailable,
+            RunError::Stopped => CodaError::Interrupted,
+        })?;
+    if report.stderr.starts_with(b"bwrap:") || report.stderr.starts_with(b"prlimit:") {
+        return Err(CodaError::Unavailable);
+    }
+    let exit = report
+        .status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .ok_or(CodaError::Interrupted)?;
+    Ok(CodaOutput {
+        exit,
+        stdout: report.stdout,
+        stderr: report.stderr,
+    })
 }

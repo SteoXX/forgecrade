@@ -4,8 +4,8 @@
 
 use std::io;
 use std::process::{ExitStatus, Stdio};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
@@ -34,10 +34,21 @@ async fn capture(reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+async fn send_input(pipe: Option<ChildStdin>, input: &[u8]) -> io::Result<()> {
+    let Some(mut pipe) = pipe else {
+        return Ok(());
+    };
+    match pipe.write_all(input).await {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 /// The command must launch the PID-namespace owner. A kill then tears down the
 /// whole namespace through Bubblewrap's parent-death signal.
 pub(crate) async fn run(
     mut command: Command,
+    input: &[u8],
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Output, RunError> {
@@ -46,21 +57,26 @@ pub(crate) async fn run(
     }
     let mut child = command
         .kill_on_drop(true)
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| RunError::Spawn)?;
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or(RunError::Stopped)?;
     let stderr = child.stderr.take().ok_or(RunError::Stopped)?;
     let output = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
         () = sleep_until(deadline) => None,
-        result = async { tokio::try_join!(child.wait(), capture(stdout), capture(stderr)) } =>
+        result = async { tokio::try_join!(child.wait(), capture(stdout), capture(stderr), send_input(stdin, input)) } =>
             result.ok(),
     };
-    if let Some((status, stdout, stderr)) = output {
+    if let Some((status, stdout, stderr, ())) = output {
         return Ok(Output {
             status,
             stdout,

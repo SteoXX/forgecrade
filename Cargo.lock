@@ -274,6 +274,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-minutes"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-domain",
+ "forgecrade-git",
+ "forgecrade-runtime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "forgecrade-persistence"
 version = "1.0.0-rc.1"
 dependencies = [

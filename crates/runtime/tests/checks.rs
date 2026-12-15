@@ -162,3 +162,65 @@ async fn sleeping_descendant_keeps_neither_timeout_nor_cancellation_open() {
     assert_eq!(cancelled.outcome, CheckOutcome::Interrupted);
     assert!(cancelled.duration_ms < 2000, "{cancelled:?}");
 }
+
+#[tokio::test]
+async fn coda_rejects_nonfixture_paths_and_unbounded_arguments() {
+    use forgecrade_runtime::{CodaError, CodaInvocation, run_coda};
+    let budget = Duration::from_secs(5);
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        run_coda(
+            &[("../cli.mjs", b"")],
+            CodaInvocation::Unit,
+            budget,
+            cancel.clone()
+        )
+        .await,
+        Err(CodaError::InvalidInput)
+    ));
+    assert!(matches!(
+        run_coda(
+            &[("cli.mjs", b"")],
+            CodaInvocation::Cli {
+                args: &["\0"],
+                stdin: &[]
+            },
+            budget,
+            cancel,
+        )
+        .await,
+        Err(CodaError::InvalidInput)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux, Bubblewrap user namespaces, prlimit and system Node"]
+#[cfg(target_os = "linux")]
+async fn coda_cli_keeps_argv_input_and_stderr_separate() {
+    use forgecrade_runtime::{CodaInvocation, run_coda};
+    assert!(forgecrade_runtime::probe_check_support().await);
+    let files: &[(&str, &[u8])] = &[(
+        "cli.mjs",
+        br#"
+        import {readFileSync} from 'node:fs'
+        process.stdout.write(JSON.stringify({
+            args: process.argv.slice(2), values: JSON.parse(readFileSync(0, 'utf8')),
+        }))
+        process.stderr.write('usage\n')
+        process.exitCode = 2
+    "#,
+    )];
+    let result = run_coda(
+        files,
+        CodaInvocation::Cli {
+            args: &["--status", "Gio Lee"],
+            stdin: b"[1,2]",
+        },
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(result, Ok(output) if output.exit == 2
+        && output.stdout == br#"{"args":["--status","Gio Lee"],"values":[1,2]}"#
+        && output.stderr == b"usage\n"));
+}

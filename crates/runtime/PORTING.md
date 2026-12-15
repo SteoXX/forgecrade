@@ -40,3 +40,10 @@ Minutes copre tutti i 6.000 risultati attesi e calcola i valori in Rust.
   runner respinge la scrittura in una directory della root effimera mentre il
   runner legacy la consentiva all'interno del namespace. Questo esercizio non
   scrive sul filesystem host e non riguarda le build su `/output`.
+
+Il runner condiviso per Coda riceve solo i blob ammessi dal profilo e distingue
+comandi unitari, suite CLI e un singolo vettore su stdin. I valori passati dopo
+l'entry point non possono diventare opzioni Node. Stdout e stderr restano
+separati e limitati per consentire il confronto nell'oracolo. Il test Linux
+`coda_cli_keeps_argv_input_and_stderr_separate` verifica il confine con un
+processo effettivo.
