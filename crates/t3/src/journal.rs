@@ -53,6 +53,20 @@ impl crate::RoleProof {
         journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
     }
 
+    /// Restore a missing terminal record for a previously dispatched,
+    /// versioned intent. Call only after independent owner-side verification
+    /// of the completed turn against its reservation and provider snapshot.
+    ///
+    /// # Errors
+    /// Refuses missing dispatch evidence, cancellation or any divergent file.
+    pub fn attest_completion(&self, root: &Path) -> Result<(), ProviderError> {
+        self.receipt.validate(&self.intent)?;
+        let journal = Journal::open(root)?;
+        let _guard = journal.lock()?;
+        journal.verify_dispatch(&self.intent)?;
+        journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
+    }
+
     /// Read an exact retained pair without creating a directory or acquiring dispatch rights.
     ///
     /// # Errors

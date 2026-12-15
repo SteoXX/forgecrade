@@ -446,7 +446,17 @@ impl OfflineInvoice {
             .block_on(self.check.invoice_adapter(&self.invoice.workspace, cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
         let result = (|| {
-            let verify = |role: &str, turn: &Turn, output: &str| {
+            let verify = |role: &str, turn: &Turn, output: &str, parents: &[Oid]| {
+                let claim: JobClaim =
+                    read_record(&self.invoice.workspace.join(format!("{role}.claim")))?;
+                if claim.version != 1
+                    || claim.role != role
+                    || claim.run != self.run
+                    || claim.input != turn.input_sha
+                    || claim.parents != parents
+                {
+                    return Err(InvoiceError::Conflict);
+                }
                 let intent = TurnIntent::new(
                     &format!("{}-{role}", self.run),
                     &turn.input_sha.to_string(),
@@ -471,6 +481,15 @@ impl OfflineInvoice {
                 {
                     return Err(InvoiceError::Conflict);
                 }
+                if self._temporary.is_none() {
+                    self.invoice.authority()?;
+                    if self.invoice.binding()?.seed != plan.seed || self.snapshot()? != *plan {
+                        return Err(InvoiceError::Conflict);
+                    }
+                    forgecrade_t3::RoleProof { intent, receipt }
+                        .attest_completion(&self.invoice.workspace)
+                        .map_err(|_| InvoiceError::Conflict)?;
+                }
                 Ok(())
             };
             for review in &plan.reviews {
@@ -478,6 +497,7 @@ impl OfflineInvoice {
                     &review.job().name(),
                     review.turn.as_ref().ok_or(InvoiceError::Conflict)?,
                     &review.task.expected().to_string(),
+                    &review.parents,
                 )?;
             }
             let candidate = plan
@@ -489,6 +509,7 @@ impl OfflineInvoice {
                 "review",
                 &candidate.turn,
                 &format!("APPROVE {}", candidate.sha),
+                &[],
             )
         })();
         rt.block_on(peer.into_transport().shutdown())

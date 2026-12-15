@@ -1859,7 +1859,47 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
         gate: gate.gate.clone().unwrap(),
         choice: Choice::Approve,
     };
+    let receipts = root.join("invoice/t3-receipts");
+    let records = |ext: &str| -> std::io::Result<Vec<std::path::PathBuf>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&receipts)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == ext) {
+                files.push(path);
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+    let intents = records("intent")?;
+    let originals = records("receipt")?;
+    assert_eq!((intents.len(), originals.len()), (4, 4));
+    let bytes = originals
+        .iter()
+        .map(fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for path in &originals {
+        fs::remove_file(path)?;
+    }
+    assert!(client.archive_capture().await.is_err());
+    assert!(records("receipt")?.is_empty());
     let done = client.invoice_decide(decision).await?.unwrap();
+    assert_eq!(records("intent")?, intents);
+    assert_eq!(records("receipt")?, originals);
+    assert_eq!(
+        originals
+            .iter()
+            .map(fs::read)
+            .collect::<std::io::Result<Vec<_>>>()?,
+        bytes
+    );
+    let backup = client.archive_capture().await?;
+    let copy = client.archive_restore(backup.digest).await?;
+    assert_eq!(copy.receipts, 4);
+    assert!(matches!(
+        Client::open_at(root.join("restored").join(copy.folder)).await,
+        Err(AppError::HistoricalState)
+    ));
     assert_eq!(done.integrated_sha, gate.candidate.map(|c| c.sha));
     assert_eq!(done.turns, 4);
     assert_eq!(done.reviews, gate.reviews);
