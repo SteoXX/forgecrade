@@ -366,7 +366,10 @@ impl Invoice {
     // Serialize the short forwarding boundary, never the running turn. An
     // acknowledgement of pause/cancel and the one-use right have one order.
     fn dispatch_fence(&self) -> Result<std::fs::File> {
-        let file = std::fs::File::open(&self.workspace)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.workspace.join(".dispatch.lock"))?;
         let until = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             match file.try_lock() {
@@ -380,11 +383,11 @@ impl Invoice {
         }
     }
 
-    fn check_dispatch(&self, run: Uuid, token: u64) -> Result<()> {
+    fn check_owner(&self, run: Uuid, token: u64, granted: bool) -> Result<()> {
         let plan = self.snapshot()?.ok_or(InvoiceError::LeaseLost)?;
         self.lease(&plan, token)?;
         if plan.seed.run != run
-            || plan.paused
+            || (plan.paused && !granted)
             || plan.lease.is_none_or(|l| l.pid != std::process::id())
             || plan.limit_reason(self.now()?, 0).is_some()
         {
@@ -393,14 +396,14 @@ impl Invoice {
         Ok(())
     }
 
-    fn heartbeat(&self, run: Uuid, token: u64) -> Result<()> {
-        self.check_dispatch(run, token)?;
+    fn heartbeat(&self, run: Uuid, token: u64, granted: bool) -> Result<()> {
+        self.check_owner(run, token, granted)?;
         self.update(|current, _| {
             let plan = current.ok_or(InvoiceError::LeaseLost)?;
             self.lease(plan, token)?;
             let lease = plan.lease.ok_or(InvoiceError::LeaseLost)?;
             let at = self.now()?;
-            if plan.paused
+            if (plan.paused && !granted)
                 || plan.seed.run != run
                 || lease.pid != std::process::id()
                 || plan.lease_expired(at)
@@ -422,7 +425,7 @@ impl Invoice {
             wait();
         }
         let fence = self.dispatch_fence()?;
-        self.check_dispatch(run, token)?;
+        self.check_owner(run, token, false)?;
         Ok(fence)
     }
 
@@ -1005,6 +1008,24 @@ impl OfflineInvoice {
                     {
                         return Err(InvoiceError::Conflict);
                     }
+                    if claim.version == 3 {
+                        let intent = claim
+                            .request
+                            .as_ref()
+                            .ok_or(InvoiceError::Conflict)?
+                            .intent();
+                        if peers
+                            .for_role(&role)
+                            .invoice_grant(intent)
+                            .map_err(|_| InvoiceError::Conflict)?
+                            .is_none()
+                        {
+                            repo.prepare_offline(job, &guard)?;
+                            if repo.head(job)? != claim.input {
+                                return Err(InvoiceError::Conflict);
+                            }
+                        }
+                    }
                     claim.input
                 } else {
                     repo.prepare_offline(job, &guard)?;
@@ -1195,13 +1216,6 @@ impl OfflineInvoice {
             if claim.version != 3 {
                 return Err(InvoiceError::Conflict);
             }
-            if let Some(job) = plan.pending.iter().find(|job| job.name() == role) {
-                let repo = invoice.repo()?;
-                repo.prepare_offline(job, &|| invoice.live_lease(plan, token))?;
-                if repo.head(job)? != input {
-                    return Err(InvoiceError::Conflict);
-                }
-            }
             Some(plan.role_request(role, input)?)
         };
         if let Some(record) = &request {
@@ -1214,11 +1228,15 @@ impl OfflineInvoice {
         let cancel = &child;
         let receipt: TurnReceipt = std::thread::scope(|scope| {
             let (done, wait) = std::sync::mpsc::channel::<()>();
+            let active_intent = &intent;
             let monitor = std::thread::Builder::new().spawn_scoped(scope, move || {
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                     wait.recv_timeout(Duration::from_secs(1))
                 {
-                    if invoice.heartbeat(self.run, token).is_err() {
+                    let granted = peer
+                        .invoice_grant(active_intent)
+                        .is_ok_and(|r| r.is_some_and(|r| r.lease().token() == token));
+                    if invoice.heartbeat(self.run, token, granted).is_err() {
                         cancel.cancel();
                         break;
                     }
@@ -1251,7 +1269,7 @@ impl OfflineInvoice {
                         Observation::Pending | Observation::Uncertain => {}
                     }
                     invoice
-                        .check_dispatch(self.run, token)
+                        .check_owner(self.run, token, true)
                         .map_err(|_| ProviderError::Cancelled)?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     result = peer.observe(&intent, cancel).await?;
@@ -1418,9 +1436,9 @@ mod tests {
         let token = reserved.lease.unwrap().token;
         let request = reserved.role_request("net-1", seed.base_sha).unwrap();
         now.store(15_000, Ordering::SeqCst);
-        assert!(invoice.heartbeat(seed.run, token + 1).is_err());
-        assert!(invoice.heartbeat(Uuid::new_v4(), token).is_err());
-        invoice.heartbeat(seed.run, token).unwrap();
+        assert!(invoice.heartbeat(seed.run, token + 1, false).is_err());
+        assert!(invoice.heartbeat(Uuid::new_v4(), token, false).is_err());
+        invoice.heartbeat(seed.run, token, false).unwrap();
         let renewed = journal::load(&invoice.database).unwrap();
         let completed = crate::completion_authority(&renewed, &request, 19_000).unwrap();
         assert_eq!(completed.lease().expires_at(), 20_000);
@@ -1431,12 +1449,12 @@ mod tests {
         invoice
             .control_offline(Control::new(seed.run, crate::ControlAction::Pause))
             .unwrap();
-        assert!(invoice.heartbeat(seed.run, token).is_err());
+        assert!(invoice.heartbeat(seed.run, token, false).is_err());
         invoice
             .control_offline(Control::new(seed.run, crate::ControlAction::Resume))
             .unwrap();
         now.store(20_000, Ordering::SeqCst);
-        assert!(invoice.heartbeat(seed.run, token).is_err());
+        assert!(invoice.heartbeat(seed.run, token, false).is_err());
     }
 
     #[test]
@@ -1909,6 +1927,73 @@ async fn global_deadline_after_grant_keeps_charges_and_stops_the_slow_peer() {
         assert!(stopped.lease.is_none() && stopped.gate.is_none());
         assert_eq!(engine.snapshot().unwrap(), Some(stopped));
         assert!(!area.join("total-1.claim").exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires confined T3 0.1.16 and adjacent sidecar"]
+async fn pause_after_both_grants_drains_before_resume() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+    tokio::task::spawn_blocking(move || {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let offset = Arc::new(AtomicU64::new(0));
+        let clock = offset.clone();
+        let area = dir.path().join("invoice");
+        let engine = Invoice::with_clock(&dir.path().join("db"), &area, move || {
+            Ok(system_time()? + clock.load(Ordering::SeqCst))
+        })
+        .unwrap();
+        let profile = OfflineInvoice::authorize_inputs(
+            engine.clone(),
+            bundle.into(),
+            Limits::default(),
+            Some(crate::InvoiceInputs { net: 21, tax: 4 }),
+            &rt,
+        )
+        .unwrap();
+        let run = profile.run;
+        let task = std::thread::spawn(move || profile.drive(&rt));
+        let until = std::time::Instant::now() + Duration::from_secs(90);
+        for role in ["tax-1", "net-1"] {
+            let path = area
+                .join("t3-receipts")
+                .join(format!("{run}-{role}.invoice"));
+            while !read_record::<serde_json::Value>(&path).is_ok_and(|v| v["granted"] == true) {
+                assert!(std::time::Instant::now() < until && !task.is_finished());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let paused = engine
+            .control_offline(Control::new(run, crate::ControlAction::Pause))
+            .unwrap();
+        assert_eq!(paused.turns, 2);
+        let held = task.join().unwrap().unwrap();
+        assert!(held.paused && recoverable(&held));
+        let receipts = area.join("t3-receipts");
+        let originals = ["net-1", "tax-1"].map(|role| {
+            let path = receipts.join(format!("{run}-{role}.receipt"));
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        });
+        assert!(!area.join("total-1.claim").exists());
+        engine
+            .control_offline(Control::new(run, crate::ControlAction::Resume))
+            .unwrap();
+        let rt = Handle::current();
+        let done = OfflineInvoice::reopen(engine, &rt)
+            .unwrap()
+            .resume(&rt)
+            .unwrap();
+        assert_eq!(done.status, Status::AwaitingApproval);
+        assert_eq!(done.turns, 4);
+        for (path, bytes) in originals {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     })
     .await
     .unwrap();

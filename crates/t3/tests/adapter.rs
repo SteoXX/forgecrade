@@ -145,6 +145,64 @@ mod cases {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn held_reply_leaves_admission_free_for_controls_and_another_job() {
+        struct Slow(Peer, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+        impl T3Transport for Slow {
+            async fn execute(
+                &self,
+                command: ProviderCommand<'_>,
+                cancel: &CancellationToken,
+            ) -> Result<Vec<u8>, ProviderError> {
+                if matches!(command, ProviderCommand::Start { .. }) {
+                    self.1.notify_one();
+                    self.2.notified().await;
+                }
+                self.0.execute(command, cancel).await
+            }
+        }
+        let fixture = Fixture::new();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let root = &fixture.peer.home;
+        let adapter = T3Adapter::new(
+            Slow(fixture.peer.clone(), ready.clone(), release.clone()),
+            root,
+            root.join("worktrees"),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let token = forgecrade_t3::RoleRequest::invoice(
+            fixture.intent.clone(),
+            lease().unwrap(),
+            &"seed",
+            4,
+            2,
+            None,
+        )
+        .unwrap();
+        let lock = root.join("dispatch");
+        let sender = fs::File::create(&lock).unwrap();
+        let operation = adapter.start_invoice(token, &fixture.cancel, move || {
+            sender.try_lock().unwrap();
+            Ok(sender)
+        });
+        let controller = async {
+            ready.notified().await;
+            for _ in 0..2 {
+                let other = fs::File::open(&lock).unwrap();
+                other
+                    .try_lock()
+                    .expect("an accepted command cannot monopolize admission");
+            }
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(operation, controller);
+        assert!(matches!(result, Ok(Observation::Completed(_))));
+        assert_eq!(fixture.peer.state.lock().unwrap().starts, 1);
+    }
+
     fn now() -> u64 {
         u64::try_from(
             SystemTime::now()

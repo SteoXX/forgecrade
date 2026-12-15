@@ -381,8 +381,8 @@ impl<T: T3Transport> T3Adapter<T> {
         self.journal.granted(intent)
     }
 
-    /// Prepare without authority, then claim and forward under the same
-    /// application fence used by durable pause and cancellation.
+    /// Serialize only the one-use grant with durable pause and cancellation.
+    /// The caller can stop an accepted operation throughout its response wait.
     ///
     /// # Errors
     /// A consumed right is observation-only, even if the CLI reply was lost.
@@ -404,14 +404,14 @@ impl<T: T3Transport> T3Adapter<T> {
         }
         let message = serde_json::to_string(&request).map_err(|_| ProviderError::Protocol)?;
         let lease = request.lease();
-        let fence = self
-            .disk(move |journal| {
-                journal.prepare_invoice(&request)?;
-                let permission = acquire()?;
-                journal.grant_invoice(request)?;
-                Ok(permission)
-            })
-            .await?;
+        self.disk(move |journal| {
+            journal.prepare_invoice(&request)?;
+            // The durable grant is the linearization point. Waiting on the
+            // transport with this fence held would block stop and other jobs.
+            let _permission = acquire()?;
+            journal.grant_invoice(request)
+        })
+        .await?;
         let _ = self
             .call(
                 ProviderCommand::Start {
@@ -422,7 +422,6 @@ impl<T: T3Transport> T3Adapter<T> {
                 cancel,
             )
             .await;
-        drop(fence);
         self.observe(&intent, cancel).await
     }
 }

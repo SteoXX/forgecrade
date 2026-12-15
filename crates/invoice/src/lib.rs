@@ -110,7 +110,7 @@ fn completion_authority(
             && *t == token
         {
             let active = replay(&events[..=i])?;
-            if active.paused || *at > completed {
+            if *at > completed {
                 return Err(InvoiceError::LeaseLost);
             }
             let renewed = active.role_request(original.intent().role(), input)?;
