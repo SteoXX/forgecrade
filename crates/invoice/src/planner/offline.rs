@@ -1737,7 +1737,7 @@ mod tests {
     #[test]
     fn expired_resume_is_terminal_even_across_reopen_without_tools() {
         use std::sync::atomic::{AtomicU64, Ordering};
-        for restart in [true, false] {
+        for (restart, reserved) in [(true, true), (true, false), (false, true), (false, false)] {
             let state = tempfile::tempdir().unwrap();
             let clock = Arc::new(AtomicU64::new(system_time().unwrap()));
             let open = || {
@@ -1753,7 +1753,32 @@ mod tests {
             engine
                 .bind_initial(&seed, state.path().join("absent"))
                 .unwrap();
-            engine.recover_authorization().unwrap();
+            if reserved {
+                engine.install_seed(&seed, false).unwrap();
+                engine
+                    .update(|current, events| {
+                        let token = next(events);
+                        let at = engine.now()?;
+                        Ok(vec![
+                            PlanEvent::Reserved {
+                                at,
+                                jobs: current.unwrap().next_wave()?,
+                                lease: Some(Lease {
+                                    token,
+                                    pid: std::process::id(),
+                                }),
+                            },
+                            PlanEvent::Unconfirmed { at, token },
+                            PlanEvent::Controlled {
+                                at,
+                                command: Control::new(seed.run, crate::ControlAction::Pause),
+                            },
+                        ])
+                    })
+                    .unwrap();
+            } else {
+                engine.recover_authorization().unwrap();
+            }
             let resume = Control::new(seed.run, crate::ControlAction::Resume);
             if restart {
                 engine.control_offline(resume).unwrap();
@@ -1766,7 +1791,8 @@ mod tests {
             let done = open().snapshot().unwrap().unwrap();
             assert_eq!(done.status, Status::BudgetExhausted);
             assert_eq!(done.limit, Some(crate::BudgetLimit::Duration));
-            assert_eq!(done.turns, 0);
+            assert_eq!(done.turns, if reserved { 2 } else { 0 });
+            assert!(done.lease.is_none() && !done.paused);
             assert_eq!(open().control_offline(resume).unwrap(), done);
             assert!(!open().pending_resume().unwrap());
         }
