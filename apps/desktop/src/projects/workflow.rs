@@ -2,8 +2,9 @@
 
 use dioxus::prelude::*;
 use forgecrade_application::{
-    ApprovalPhase, AttemptRecord, Choice, Client, Command, Confirmation, PlanningIssue, ProjectId,
-    RunId, Sha, WorkGate, WorkHold, WorkMode, WorkPlan, WorkTask, WorkVerdict, Workflow, work_ref,
+    ApprovalPhase, AttemptRecord, CandidateReview, Choice, Client, Command, Confirmation,
+    PlanningIssue, ProjectId, RunId, Sha, WorkGate, WorkHold, WorkMode, WorkPlan, WorkTask,
+    WorkVerdict, Workflow, work_ref,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use super::{ProjectMode, ShaLine};
 pub(crate) struct DiffRequest {
     pub(crate) project: ProjectId,
     pub(crate) run: RunId,
-    pub(crate) reply: tokio::sync::oneshot::Sender<Option<String>>,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Option<CandidateReview>>,
 }
 use crate::visual::{Badge, Glyph, Icon};
 
@@ -154,7 +155,13 @@ fn Candidate(
     let remaining = clock().map_or(0, |time| {
         gate.expires_at.saturating_sub(time).div_ceil(1000)
     });
-    let valid = matches!(*diff.read(), DiffState::Ready(_));
+    let valid = matches!(
+        *diff.read(),
+        DiffState::Ready(CandidateReview {
+            can_publish: true,
+            ..
+        })
+    );
     rsx! {
         div { class: "candidate",
             p { class: "muted",
@@ -174,7 +181,7 @@ fn Candidate(
                         ProjectMode::Standard => {
                             let client = standard.and_then(|source| source.peek().clone());
                             match client {
-                                Some(client) => client.candidate_diff(project, run).await.ok().flatten(),
+                                Some(client) => client.candidate_review(project, run).await.ok().flatten(),
                                 None => None,
                             }
                         }
@@ -187,10 +194,13 @@ fn Candidate(
                 DiffState::Closed => rsx! {},
                 DiffState::Checking => rsx! { p { role: "status", "Verifica dell'evidenza Git…" } },
                 DiffState::Unavailable => rsx! { p { class: "notice warning", role: "alert", "Diff non verificabile. L'approvazione resta sospesa." } },
-                DiffState::Ready(text) => rsx! {
+                DiffState::Ready(review) => rsx! {
+                    if !review.can_publish {
+                        p { role: "status", class: "notice warning", "Worktree storico in sola lettura. La pubblicazione non è autorizzata." }
+                    }
                     details { open: true,
                         summary { "Modifiche del candidato verificato" }
-                        pre { class: "diff evidence", "{text}" }
+                        pre { class: "diff evidence", "{review.diff}" }
                     }
                 },
             }
@@ -231,7 +241,7 @@ enum DiffState {
     Closed,
     Checking,
     Unavailable,
-    Ready(String),
+    Ready(CandidateReview),
 }
 
 #[component]

@@ -389,6 +389,12 @@ async fn restart_observes_attributed_delivery_without_republishing() -> Result<(
         .reconcile(scope.root, scope.project, scope.run)
         .await?;
     assert_eq!(historical, gated);
+    let review = worker
+        .candidate_review(scope.root, scope.project, scope.run)
+        .await?
+        .ok_or(TextError::State)?;
+    assert!(!review.can_publish);
+    assert!(!review.diff.is_empty());
     assert!(matches!(
         worker.preflight(scope, &decision),
         Err(TextError::Unavailable)

@@ -270,6 +270,16 @@ impl Pilot {
         Ok(self.client.candidate_diff(project, run).await?)
     }
 
+    /// Verify the pilot checkout before exposing separate review and publication capabilities.
+    pub async fn candidate_review(
+        &self,
+        project: ProjectId,
+        run: RunId,
+    ) -> Result<Option<forgecrade_application::CandidateReview>> {
+        self.verify().await?;
+        Ok(self.client.candidate_review(project, run).await?)
+    }
+
     /// Run one fixed synthetic request to its decision gate. An existing request
     /// is returned as-is and does not create another plan.
     ///

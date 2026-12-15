@@ -13,6 +13,15 @@ use forgecrade_runtime::QaPhase;
 
 pub use coordinator::TextWorkflow;
 
+/// Verified diff and the separate write authority of its checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateReview {
+    /// Diff of the exact candidate against the project's base.
+    pub diff: String,
+    /// False for historical, observation-only checkouts.
+    pub can_publish: bool,
+}
+
 /// A local Text operation failed before it could be verified.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

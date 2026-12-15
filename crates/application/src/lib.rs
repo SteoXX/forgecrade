@@ -32,6 +32,7 @@ pub use forgecrade_persistence::{
 };
 use forgecrade_persistence::{Store, StoreError};
 use forgecrade_platform::Instance;
+pub use forgecrade_text::CandidateReview;
 use forgecrade_text::TextWorkflow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -371,6 +372,19 @@ impl Client {
                 .ok_or(AppError::Stale)
         })
         .await
+    }
+
+    /// Read the verified diff and the publication capability of its exact checkout.
+    pub async fn candidate_review(
+        &self,
+        project: ProjectId,
+        run: RunId,
+    ) -> Result<Option<CandidateReview>, AppError> {
+        let root = self.selected_root(project).await?;
+        self.text
+            .candidate_review(root, project, run)
+            .await
+            .map_err(|_| AppError::Uncertain)
     }
 
     /// Recheck the candidate and gate before displaying the diff.

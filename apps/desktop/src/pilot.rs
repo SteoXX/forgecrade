@@ -92,7 +92,7 @@ pub(crate) fn PilotFixture(mut activity: Signal<bool>) -> Element {
             spawn(async move {
                 let diff = current
                     .pilot
-                    .candidate_diff(request.project, request.run)
+                    .candidate_review(request.project, request.run)
                     .await
                     .ok()
                     .flatten();

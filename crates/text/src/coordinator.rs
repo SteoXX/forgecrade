@@ -358,6 +358,19 @@ impl TextWorkflow {
         project: ProjectId,
         run: RunId,
     ) -> Result<Option<String>> {
+        Ok(self
+            .candidate_review(root, project, run)
+            .await?
+            .map(|review| review.diff))
+    }
+
+    /// Verify the candidate and distinguish observation from publication authority.
+    pub async fn candidate_review(
+        &self,
+        root: Digest,
+        project: ProjectId,
+        run: RunId,
+    ) -> Result<Option<crate::CandidateReview>> {
         let scope = Scope { root, project, run };
         self.blocking(move |this| {
             let view = this.read(scope)?;
@@ -375,7 +388,10 @@ impl TextWorkflow {
             if now()? >= gate.expires_at || phase(scope, &current)? != ApprovalPhase::Gate(gate) {
                 return Ok(None);
             }
-            Ok(Some(diff))
+            Ok(Some(crate::CandidateReview {
+                diff,
+                can_publish: work.owned().is_ok(),
+            }))
         })
         .await
     }
