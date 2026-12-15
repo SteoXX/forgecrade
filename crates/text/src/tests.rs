@@ -169,6 +169,46 @@ fn prepare_fixture(catalog: bool) -> Result<Fixture> {
 }
 
 #[tokio::test]
+async fn running_t3_history_stays_unchanged_on_reopen_and_stop() -> Result<()> {
+    let Fixture {
+        _temp,
+        worker,
+        scope,
+        mut launch,
+        ..
+    } = prepare()?;
+    if let ProjectAction::Launch { mode, .. } = &mut launch {
+        *mode = WorkMode::T3;
+    }
+    let before = worker.append(scope, &launch)?.into_value();
+    assert_eq!(phase(scope, &before)?, ApprovalPhase::Running);
+    let stop = ProjectAction::RequestStop {
+        scope: CommandScope {
+            key: OperationId::new(),
+            project: scope.project,
+            version: before.version,
+        },
+        run: scope.run,
+    };
+    assert!(matches!(
+        worker
+            .apply(scope.root, stop, CancellationToken::new())
+            .await,
+        Err(TextError::Unavailable)
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            worker
+                .reconcile(scope.root, scope.project, scope.run)
+                .await?,
+            before
+        );
+    }
+    assert!(!worker.workspace()?.join(scope.run.as_str()).exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn orphaned_reservation_is_held_without_redispatch_and_replay_stays_idempotent() -> Result<()>
 {
     let Fixture {
