@@ -680,10 +680,60 @@ pub enum AuditReason {
     Limit(BudgetLimit),
 }
 
-/// A read-only audit entry with its original journal order.
+/// Correlation only. The process identifier is deliberately excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditLease {
+    pub token: u64,
+}
+
+/// The candidate verdict excludes the provider session and worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct AuditVerdict {
+    pub sha: Oid,
+    pub pass: bool,
+    pub tests: String,
+}
+
+/// A read-only audit entry with its original journal order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<Oid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<Scenario>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Graph>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Runtime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<Job>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<AuditLease>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Vec<Review>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<AuditVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<Source>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_sha: Option<Oid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<Oid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<DashboardCommand>,
     pub sequence: u64,
     pub at: u64,
     pub kind: EventKind,
@@ -735,7 +785,24 @@ impl PlanEvent {
             Self::Invalidated { at } => (*at, K::Invalidated, None),
             Self::Integrated { at, .. } => (*at, K::Integrated, None),
         };
-        AuditEntry {
+        let mut entry = AuditEntry {
+            run: None,
+            base_sha: None,
+            scenario: None,
+            graph: None,
+            runtime: None,
+            limits: None,
+            jobs: None,
+            lease: None,
+            token: None,
+            reviews: None,
+            review: None,
+            gate_id: None,
+            expires_at: None,
+            sources: None,
+            candidate_sha: None,
+            sha: None,
+            dashboard: None,
             at,
             kind,
             sequence,
@@ -761,7 +828,63 @@ impl PlanEvent {
                 _ => None,
             },
             detail,
+        };
+        match self {
+            Self::Planned(seed) => {
+                entry.run = Some(seed.run);
+                entry.base_sha = Some(seed.base_sha);
+                entry.scenario = Some(seed.scenario);
+                entry.graph = Some(seed.graph.clone());
+                entry.runtime = seed.runtime;
+                entry.limits = seed.limits;
+            }
+            Self::Reserved { jobs, lease, .. } => {
+                entry.jobs = Some(jobs.clone());
+                entry.lease = lease.map(|l| AuditLease { token: l.token });
+            }
+            Self::DashboardRequested { command, .. } => entry.dashboard = Some(*command),
+            Self::CandidateReserved { lease, .. } | Self::Reclaimed { lease, .. } => {
+                entry.lease = Some(AuditLease { token: lease.token })
+            }
+            Self::Unconfirmed { token, .. }
+            | Self::Heartbeat { token, .. }
+            | Self::Stopped { token, .. } => entry.token = Some(*token),
+            Self::Reviewed { reviews, .. } => {
+                entry.reviews = Some(
+                    reviews
+                        .iter()
+                        .cloned()
+                        .map(|mut review| {
+                            review.turn = None;
+                            review
+                        })
+                        .collect(),
+                )
+            }
+            Self::CandidateReviewed { review, .. } => {
+                entry.review = Some(AuditVerdict {
+                    sha: review.sha,
+                    pass: review.pass,
+                    tests: review.tests.clone(),
+                })
+            }
+            Self::Requested { gate, .. } => {
+                entry.run = Some(gate.run);
+                entry.gate_id = Some(gate.id);
+                entry.base_sha = Some(gate.base_sha);
+                entry.expires_at = Some(gate.expires_at);
+                entry.sources = Some(gate.sources.clone());
+                entry.candidate_sha = gate.candidate_sha;
+            }
+            Self::Integrated { sha, .. } => entry.sha = Some(*sha),
+            Self::Controlled { .. }
+            | Self::Limited { .. }
+            | Self::CandidatePaused { .. }
+            | Self::Decided { .. }
+            | Self::Conflict { .. }
+            | Self::Invalidated { .. } => {}
         }
+        entry
     }
 
     fn at(&self) -> u64 {

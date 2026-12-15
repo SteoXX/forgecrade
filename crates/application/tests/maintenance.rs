@@ -478,6 +478,28 @@ fn planner_audit_preserves_choices_and_excludes_gate_payloads() -> TestResult {
         );
         let audit = invoke(&root, &["plan-audit"], None, 0)?;
         let events = audit.as_array().ok_or("missing audit events")?;
+        assert_eq!(events[0]["run"], plan["seed"]["run"]);
+        assert_eq!(events[0]["baseSha"], plan["seed"]["baseSha"]);
+        assert!(events.iter().any(|e| e["jobs"].is_array()
+            && e["lease"]["token"].is_number()
+            && e["lease"].get("pid").is_none()));
+        assert!(
+            events.iter().any(
+                |e| e["reviews"][0]["sha"].is_string() && e["reviews"][0].get("turn").is_none()
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["gateId"] == plan["gate"]["id"]
+                    && e["sources"] == plan["gate"]["sources"])
+        );
+        if choice == "approve" {
+            assert_eq!(
+                events.last().ok_or("integrated")?["sha"],
+                outcome["integratedSha"]
+            );
+        }
         assert_eq!(
             events
                 .iter()
