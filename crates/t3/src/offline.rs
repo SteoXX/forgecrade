@@ -171,6 +171,8 @@ impl OfflineT3Session {
                 "/lib64",
             ])
             .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+            // An instrumented sidecar must never emit its profile into the checkout.
+            .args(["--setenv", "LLVM_PROFILE_FILE", "/tmp/sidecar-%p.profraw"])
             .args([
                 "--setenv",
                 "HOME",
