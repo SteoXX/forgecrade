@@ -14,18 +14,18 @@ pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
     let problem = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut clock = use_signal(now);
-    let refresh = use_callback(move |()| {
+    let refresh = use_callback(move |seed: bool| {
         let handle = client.peek().clone();
         if let Some(handle) = handle {
             loading.set(true);
-            spawn(refresh_archive(handle, snapshot, problem, loading));
+            spawn(refresh_archive(handle, snapshot, problem, loading, seed));
         }
     });
     let _ = use_future(move || async move {
         loop {
             let handle = client.peek().clone();
             if let Some(handle) = handle {
-                refresh_archive(handle, snapshot, problem, loading).await;
+                refresh_archive(handle, snapshot, problem, loading, false).await;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -61,13 +61,18 @@ pub(crate) fn Archive(client: Signal<Option<Client>>) -> Element {
                 }
                 div { class: "actions",
                     span { class: "connection muted", role: "status", "{state_text}" }
-                    IconButton { glyph: Glyph::Refresh, label: "Aggiorna", disabled: loading(), on_click: move |_| refresh.call(()) }
+                    IconButton { glyph: Glyph::Refresh, label: "Aggiorna", disabled: loading(), on_click: move |_| refresh.call(false) }
                 }
             }
             if let Some(message) = problem.read().as_ref() {
                 p { role: "alert", class: "notice warning", "{message}" }
             }
             if let Some(view) = archive_data.as_ref() {
+                if view.runs.is_empty() {
+                    button { class: "btn outline", r#type: "button", disabled: loading(),
+                        onclick: move |_| refresh.call(true), "Inizializza fixture Atlas"
+                    }
+                }
                 div { class: "panel fixture-board",
                     aside { aria_label: "Run della fixture",
                         div { class: "eyebrow muted", "Run registrate · {view.runs.len()}" }
@@ -136,8 +141,14 @@ async fn refresh_archive(
     mut snapshot: Signal<Option<FixtureProjection>>,
     mut problem: Signal<Option<String>>,
     mut loading: Signal<bool>,
+    seed: bool,
 ) {
-    match client.atlas().await {
+    let result = if seed {
+        client.atlas().await
+    } else {
+        client.atlas_workspace().await
+    };
+    match result {
         Ok(value) => {
             snapshot.set(Some(value));
             problem.set(None);
