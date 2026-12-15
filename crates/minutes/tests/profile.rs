@@ -37,6 +37,8 @@ async fn existing_lease_and_cancel_prevent_execution() -> Result<(), Box<dyn std
         minutes.start(project, Default::default()).await,
         Err(MinutesError::Busy)
     ));
+    // A concurrent Git child can retain a duplicate until exec. End the test lease explicitly.
+    lock.unlock()?;
     drop(lock);
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
