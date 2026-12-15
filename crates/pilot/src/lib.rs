@@ -4,6 +4,7 @@
 mod audit;
 mod benchmark;
 mod catalog;
+mod operator;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -32,6 +33,8 @@ pub const BASE: &str = "c9b654a8df01c7da6187ff3d49b3f9a807c4833f";
 pub const REQUESTS: usize = 8;
 const MODULE: &[u8] = b"export function format(value) { return value }\n";
 const SUITE: &[u8] = b"// Add regression tests here.\n";
+const CHECK_REQUEST: &str = "Verifica la base di prova.";
+const CHECK_CRITERIA: &str = "Il controllo locale termina con successo.";
 
 type Result<T> = std::result::Result<T, PilotError>;
 
@@ -270,7 +273,11 @@ impl Pilot {
             snapshot = self.execute(Command::Register(binding.repo)).await?;
         }
         let mut view = snapshot.selected.ok_or(PilotError::Stale)?;
-        if !view.runs.is_empty() {
+        if view
+            .runs
+            .iter()
+            .any(|run| !operator::is_standalone_trial(run))
+        {
             return self.execute(Command::Refresh).await;
         }
         if view.profile != Profile::Test {

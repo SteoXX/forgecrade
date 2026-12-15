@@ -148,3 +148,168 @@ async fn approval_writes_only_the_exact_private_ref_and_preserves_a_dirty_origin
         1
     );
 }
+
+#[tokio::test]
+async fn idle_drain_does_not_authorize_or_create_a_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let area = tempdir()?;
+    let root = area.path().canonicalize()?.join("pilot");
+    Pilot::initialize(&root)?;
+    let before = Pilot::audit(&root)?;
+    assert_eq!(Pilot::drain(root.clone()).await?, before);
+    assert_eq!(Pilot::audit(&root)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a host with qualified Bubblewrap and Node project-test runtime"]
+async fn standalone_check_is_single_use_and_drain_waits_for_exclusive_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_application::{CheckOutcome, IntakeStatus};
+    use forgecrade_pilot::PilotError;
+    use std::time::Duration;
+
+    assert!(forgecrade_runtime::probe_check_support().await);
+    let area = tempdir()?;
+    let root = area.path().canonicalize()?.join("pilot");
+    Pilot::initialize(&root)?;
+    let pilot = Pilot::open(root.clone()).await?;
+    let mut observer = tokio::spawn(Pilot::drain(root.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut observer)
+            .await
+            .is_err()
+    );
+    let before = Pilot::audit(&root)?;
+    assert!(matches!(
+        Pilot::open(root.clone()).await,
+        Err(PilotError::Application(
+            forgecrade_application::AppError::Locked
+        ))
+    ));
+    assert_eq!(Pilot::audit(&root)?, before);
+    pilot.check().await?;
+    let first = Pilot::audit(&root)?;
+    let [run] = first.runs.as_slice() else {
+        return Err("expected one standalone check".into());
+    };
+    let result = run.standalone.ok_or("missing standalone result")?;
+    assert_eq!(run.status, Status::Intake(IntakeStatus::Passed));
+    assert_eq!(result.outcome, CheckOutcome::Passed);
+    assert_eq!(result.exit, 0);
+    assert_eq!(
+        run.audit
+            .iter()
+            .map(|event| event.event)
+            .collect::<Vec<_>>(),
+        ["start", "authorize", "result"]
+    );
+    assert!(run.recorded_ref.is_none());
+    pilot.check().await?;
+    assert_eq!(Pilot::audit(&root)?, first);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut observer)
+            .await
+            .is_err()
+    );
+
+    drop(pilot);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), observer).await???,
+        first
+    );
+    let pilot = Pilot::open(root.clone()).await?;
+    pilot.run_trial().await?;
+    let with_plan = Pilot::audit(&root)?;
+    assert_eq!(with_plan.runs.len(), 2);
+    assert!(with_plan.runs.contains(run));
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_reconciles_abandoned_authorization_without_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_application::{
+        CheckOutcome, CheckProfile, CommandScope, IntakeRequest, IntakeStatus, OperationId,
+        Priority, ProjectAction,
+    };
+    use forgecrade_git::Repository;
+    use forgecrade_persistence::Store;
+
+    let area = tempdir()?;
+    let root = area.path().canonicalize()?.join("pilot");
+    Pilot::initialize(&root)?;
+    let source = root.join("projects/Pilot");
+    let repo = Repository::inspect(&source)?;
+    let project_root = repo.scope().parse()?;
+    let sha = BASE.parse()?;
+    {
+        let mut store = Store::open(&root.join("state/forgecrade.sqlite"))?;
+        let project = store
+            .register_project(
+                project_root,
+                "Pilot",
+                repo.identity().parse()?,
+                OperationId::new(),
+                1,
+                Some(&source),
+            )?
+            .id;
+        let scope = |version| CommandScope {
+            key: OperationId::new(),
+            project,
+            version,
+        };
+        let request_scope = scope(2);
+        let run = request_scope.key.into();
+        let events = [
+            ProjectAction::Configure {
+                scope: scope(1),
+                profile: Profile::Test,
+            },
+            ProjectAction::Start {
+                scope: request_scope,
+                request: IntakeRequest {
+                    branch: forgecrade_pilot::BRANCH.parse()?,
+                    sha,
+                    profile: Profile::Test,
+                    request: "Verifica la base di prova.".to_owned(),
+                    criteria: "Il controllo locale termina con successo.".to_owned(),
+                    question: String::new(),
+                    priority: Priority::Normal,
+                    seconds: 15,
+                },
+            },
+            ProjectAction::Authorize {
+                scope: scope(3),
+                run,
+                sha,
+                profile: CheckProfile::Test,
+            },
+        ];
+        for (i, event) in (2..).zip(events) {
+            assert!(store.append_project_event(project_root, &event, i)?.added());
+        }
+    }
+
+    assert_eq!(
+        Pilot::audit(&root)?.runs[0].status,
+        Status::Intake(IntakeStatus::Checking)
+    );
+    let drained = Pilot::drain(root.clone()).await?;
+    let [run] = drained.runs.as_slice() else {
+        return Err("expected one recovered authorization".into());
+    };
+    let result = run.standalone.ok_or("missing interrupted result")?;
+    assert_eq!(result.outcome, CheckOutcome::Interrupted);
+    assert_eq!(result.exit, -1);
+    assert_eq!(
+        run.audit
+            .iter()
+            .map(|event| event.event)
+            .collect::<Vec<_>>(),
+        ["start", "authorize", "result"]
+    );
+    assert_eq!(Pilot::drain(root).await?, drained);
+    Ok(())
+}

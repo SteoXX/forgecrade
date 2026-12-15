@@ -20,6 +20,22 @@ target/release/forgecrade-pilot snapshot "$root/pilot"
 target/release/forgecrade-pilot restore "$root/pilot" "$manifest_digest"
 ```
 
+Il controllo autonomo di rilascio usa solo la base sintetica fissata. Una
+ripetizione dello stesso incarico rilegge l'esito già registrato. Dopo la
+decisione sul piano è possibile eseguirlo con questi comandi.
+
+```sh
+target/release/forgecrade-pilot check "$root/pilot"
+target/release/forgecrade-pilot drain "$root/pilot"
+```
+
+Durante un controllo in corso, SIGINT e SIGTERM lasciano terminare la scrittura
+dell'esito prima di rilasciare il lock. `drain` attende fino a 30 secondi e
+restituisce l'audit redatto. A proprietario assente riconcilia la ricevuta
+della prenotazione o registra l'interruzione secondo il journal. Il comando
+non autorizza nuovi controlli. Durante l'attesa, `audit` resta disponibile
+in sola lettura.
+
 Il ripristino autentica il manifest, ricostruisce un archivio storico privato e lascia inalterato lo stato attivo. Gli archivi e il database sono riservati all'operatore. I percorsi moderni separano `state` da `projects`. La lettura di un registro legacy con identità valida resta possibile via `audit`; l'avvio operativo sul layout precedente richiede una migrazione separata.
 
 `benchmark` misura tre esecuzioni per Atlas, Invoice e Invoice limitato in directory temporanee nuove. `scale` misura separatamente la creazione e la verifica Git in batch del baseline storico del catalogo, con 1.029 file, 32.768 righe e 1.032 oggetti raggiungibili. I tempi riguardano il controllo dell'inventario iniziale. La qualifica del DAG e il confronto M14 usano il comando dedicato descritto sotto.
