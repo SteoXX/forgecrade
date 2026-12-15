@@ -20,7 +20,7 @@ Il workspace comprende 16 librerie e l'applicazione in `apps/desktop`. Le respon
 2. La sessione apre SQLite sotto lock del sistema operativo. Le operazioni sincrone usano il pool bloccante. La prenotazione di un lavoro esterno termina prima della chiamata. Le attese di I/O per i controlli e il calcolo del piano lasciano disponibile la sessione per lo stop.
 3. Il profilo fissa il commit sorgente e il perimetro di scrittura. Il runner verifica le capacità e applica limiti di concorrenza, tempo e output. Un controllo indisponibile resta tale. Per T3, `ProviderAdapter` separa i comandi e le osservazioni dal processo esterno. Le prove offline usano un peer sintetico confinato.
 4. Per un esito incerto si verifica la ricevuta con le identità della prenotazione. Una risposta duplicata non aggiunge una seconda transizione. In assenza di prova coerente il tentativo resta sospeso. Un gate valuta l'azione precisa, il candidato, la versione e la scadenza. La consegna sul checkout registrato usa una ref privata e preserva indice e branch di lavoro.
-5. Le operazioni di manutenzione condividono il lock con il desktop. La lettura ispettiva usa copie private. Un ripristino crea un nuovo storico consultabile. La sua esistenza non riattiva worker, approvazioni o sessioni.
+5. Le operazioni di manutenzione condividono il lock con il desktop. La lettura ispettiva usa copie private. La verifica di un singolo file SQLite elimina la copia temporanea al termine. Il ripristino da archivio crea un nuovo storico consultabile. La sua esistenza non riattiva worker, approvazioni o sessioni.
 
 ## Confini di fiducia
 

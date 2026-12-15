@@ -66,9 +66,7 @@ di interfaccia hanno confini distinti.
 
 L'approvazione, il controllo autonomo, lo stop e il ripristino hanno
 rispettato gli invarianti del Pilot per le richieste sintetiche eseguite.
-La CLI Rust offre due percorsi con richieste prefissate. Rimane aperto
-l'equivalente della superficie Dashboard Pilot per la composizione e
-l'esecuzione interattiva di richieste diverse entro il budget di otto.
+La CLI Rust offre due percorsi con richieste prefissate. Il desktop offre anche la composizione interattiva in **Fixture → Pilot**. In GTK si sono verificati creazione senza registrazione implicita, rifiuto della seconda creazione senza sovrascrittura, selezione di una fixture esistente, richiesta personalizzata, diff e una sola consegna privata dopo la conferma nativa. Il budget iniziale visualizzato è di otto richieste. Il layout operativo storico resta in sola lettura. Vedi le [misure successive del percorso ottimizzato](PERFORMANCE.md).
 
 ## Ripetere la prova
 

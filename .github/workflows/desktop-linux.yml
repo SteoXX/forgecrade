@@ -68,11 +68,14 @@ jobs:
       - name: Run positive Linux sandbox tests
         if: github.event_name == 'workflow_dispatch' && inputs.sandbox_tests
         run: |
+          overlay_source=$(mktemp -d)
+          trap 'rmdir "$overlay_source"' EXIT
           if ! /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
               --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
               --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
+              --overlay-src "$overlay_source" --tmp-overlay /probe \
               -- /usr/bin/prlimit --cpu=10 -- /usr/bin/node --version; then
-            printf '%s\n' 'Runner unavailable for this qualification. Unprivileged Bubblewrap, prlimit and system Node are required.' >&2
+            printf '%s\n' 'Runner unavailable for this qualification. Unprivileged Bubblewrap with --tmp-overlay, prlimit and system Node are required.' >&2
             exit 1
           fi
           cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot -p forgecrade-observer --tests --all-features --locked -- --ignored

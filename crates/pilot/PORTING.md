@@ -10,6 +10,8 @@ target/release/forgecrade-pilot run "$root/pilot"
 target/release/forgecrade-pilot audit "$root/pilot"
 ```
 
+Nel desktop Linux seleziona **Fixture → Pilot → Crea fixture Pilot** e scegli la cartella padre. Il programma crea `ForgeCrade-Pilot` solo se assente. Per riaprire lo stato scegli **Apri cartella Pilot** sulla directory della fixture. La registrazione resta esplicita. Il profilo fissa il checkout e il ramo. Inserisci una richiesta, esamina piano, risultati e diff, poi decidi sullo SHA esatto. La chiusura del Pilot lascia intatto lo stato.
+
 `init` rifiuta una directory già esistente. `run` conduce una richiesta sintetica fissa fino alla decisione o rilegge quella già presente. La procedura registra una proposta del peer e conferma esclusivamente il digest e la trasformazione sintetica attesi. L'audit emette le sequenze, i ruoli, gli SHA, lo stato e le durate disponibili da una copia SQLite isolata. I testi originali, il diff, i percorsi e i token di autorizzazione rimangono nel rispettivo ambito.
 
 Una decisione richiede lo SHA intero pubblicato nell'audit. Riesaminare il candidato prima di scegliere `approve` o `reject`.

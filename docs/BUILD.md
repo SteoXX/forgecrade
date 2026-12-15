@@ -83,7 +83,7 @@ cargo deny check
 cargo doc --workspace --no-deps --locked
 ```
 
-Per riprodurre le versioni della CI, usa cargo-nextest 0.9.154 e cargo-deny 0.22.3. Per la copertura usa cargo-llvm-cov 0.9.4 e aggiungi `llvm-tools-preview` con `rustup component add llvm-tools-preview`. La CI esegue la copertura con avvio manuale. I controlli usano dati sintetici.
+Per controllare le dipendenze inutilizzate installa `cargo install --locked --version 0.10.1 cargo-machete`. Per riprodurre le versioni della CI, usa cargo-nextest 0.9.154 e cargo-deny 0.22.3. Per la copertura usa cargo-llvm-cov 0.9.4 e aggiungi `llvm-tools-preview` con `rustup component add llvm-tools-preview`. La CI esegue la copertura con avvio manuale. I controlli usano dati sintetici.
 
 ```sh
 mkdir -p target/coverage
@@ -91,7 +91,7 @@ cargo llvm-cov --workspace --locked --lcov --output-path target/coverage/lcov.in
 cargo llvm-cov report --summary-only > target/coverage/summary.txt
 ```
 
-Per provare l'esecuzione confinata delle suite runtime, Minutes, Pilot, observer, Testo e Coda, abilita `sandbox_tests` avviando manualmente **Desktop Linux**. Il runner deve già consentire namespace utente non privilegiati per Bubblewrap e avere `prlimit` e `/usr/bin/node`. La pipeline segnala l'assenza dei prerequisiti e non cambia le politiche dell'host. Su un host qualificato puoi ripetere localmente gli stessi test con questo comando.
+Per provare l'esecuzione confinata delle suite runtime, Minutes, Pilot, observer, Testo e Coda, abilita `sandbox_tests` avviando manualmente **Desktop Linux**. Il runner deve già consentire namespace utente non privilegiati per Bubblewrap, supportare `--tmp-overlay` per Observer e avere `prlimit` e `/usr/bin/node`. La pipeline segnala l'assenza dei prerequisiti e non cambia le politiche dell'host. Su un host qualificato puoi ripetere localmente gli stessi test con questo comando.
 
 ```sh
 cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot -p forgecrade-observer --tests --all-features --locked -- --ignored
