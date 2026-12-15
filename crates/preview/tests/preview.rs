@@ -726,16 +726,21 @@ fn execution_authority_and_stop_are_persisted_without_a_restart_side_effect() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deadline_is_recorded_as_one_refusal() {
+    // Let Git validate the real fixture under its normal manifest budget.
+    // Once reserved, the pending peer reaches the deadline on Tokio's clock
+    // independently of the host's Git process startup time.
     let f = Fixture::new();
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&f.manifest).unwrap()).unwrap();
-    manifest["limits"]["planningMs"] = json!(1_500);
-    fs::write(&f.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let mut journal = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
-    let response = plan_preview(&mut journal, &f.root, f.input(), |_| std::future::pending())
-        .await
-        .unwrap();
+    let mut dispatched = false;
+    let response = plan_preview(&mut journal, &f.root, f.input(), |_| {
+        dispatched = true;
+        std::future::pending()
+    })
+    .await
+    .unwrap();
+    assert!(dispatched, "the timeout must occur after reservation");
     assert!(matches!(
         response,
         Response::Refusal {
