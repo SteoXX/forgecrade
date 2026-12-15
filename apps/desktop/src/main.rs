@@ -152,6 +152,7 @@ fn App() -> Element {
     let snapshot = use_signal(|| None::<Snapshot>);
     let mut status = use_signal(LocalStatus::default);
     let mut notice = use_signal(|| None::<&'static str>);
+    let mut close_deferred = use_signal(|| false);
     let invoice_work = use_signal(|| false);
     let invoice_control = use_signal(|| false);
     let demo_modal = use_signal(|| false);
@@ -230,9 +231,7 @@ fn App() -> Element {
             || *t3_work.peek()
             || *archive_work.peek();
         if busy {
-            notice.set(Some(
-                "Attendi l'esito dell'operazione prima di chiudere la finestra.",
-            ));
+            close_deferred.set(true);
             let window = window_for_events.clone();
             spawn(async move {
                 // Dioxus processes the native close event after this callback.
@@ -261,6 +260,9 @@ fn App() -> Element {
             || pilot_work()
             || t3_work()
             || archive_work();
+        if !working && *close_deferred.peek() {
+            close_deferred.set(false);
+        }
         closable_window.set_closable(!working);
     });
     let busy = matches!(*status.read(), LocalStatus::Busy | LocalStatus::Loading);
@@ -391,6 +393,11 @@ fn App() -> Element {
                 class: if active == Screen::Demo { "demo-main" } else { "frame app-main" },
                 tabindex: "-1",
                 onmounted: move |event: MountedEvent| content.set(Some(event.data())),
+                if close_deferred() {
+                    p { class: "notice warning", role: "status",
+                        "Attendi l'esito dell'operazione prima di chiudere la finestra."
+                    }
+                }
                 if let Some(message) = notice() {
                     p { class: "notice warning", role: "status", "{message}" }
                 }
