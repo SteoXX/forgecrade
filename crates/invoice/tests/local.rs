@@ -33,6 +33,10 @@ fn approved_wave_publishes_exactly_one_private_ref_and_replays() {
     assert_eq!(plan.status, Status::AwaitingApproval);
     assert_eq!(plan.turns, 5);
     assert_eq!(plan.reviews.len(), 5);
+    let diff = invoice.diff().unwrap().unwrap();
+    assert!(diff.contains("tax-2"));
+    assert!(diff.contains("+22"));
+    assert!(diff.contains("+122"));
     let response = Decision {
         gate: plan.gate.unwrap(),
         choice: Choice::Approve,

@@ -333,6 +333,35 @@ impl Store {
         read_task(&self.connection)
     }
 
+    /// Checks the task receipt before an application touches external Git state.
+    ///
+    /// The keyed write repeats this verification under its exclusive lock.
+    pub fn replayed_task_command(
+        &mut self,
+        command: &TaskCommand<'_>,
+    ) -> Result<Option<TaskState>, StoreError> {
+        if !task_key(command.key()) {
+            return Err(StoreError::Conflict("invalid task command"));
+        }
+        let hash = sha256(serde_json::to_vec(command)?);
+        let tx = self.connection.transaction()?;
+        let state = read_task(&tx)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT hash FROM task_events WHERE key=?1",
+                [command.key()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let result = match existing {
+            None => None,
+            Some(existing) if existing == hash => Some(state),
+            Some(_) => return Err(StoreError::Conflict("different task request for key")),
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Records a keyed command exactly once.
     ///
     /// The caller checks any external repository evidence before reaching the

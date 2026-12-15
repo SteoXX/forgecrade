@@ -44,7 +44,11 @@ struct Schedule {
 
 fn corpus() -> (ProjectRegistration, impl Iterator<Item = History>) {
     let mut lines = HISTORIES.lines();
-    let header: Header = serde_json::from_str(lines.next().expect("baseline header")).unwrap();
+    let Some(baseline) = lines.next() else {
+        panic!("baseline header missing")
+    };
+    let header: Header = serde_json::from_str(baseline)
+        .unwrap_or_else(|error| panic!("invalid baseline header: {error}"));
     assert_eq!(header.baseline, "204c451cc65299db1721692c6fab1f063d06cfd9");
     (
         ProjectRegistration {
@@ -150,7 +154,7 @@ fn text_transformations_preserve_ecmascript_whitespace_and_unicode() {
 fn operation(suffix: &str) -> OperationId {
     format!("00000000-0000-4000-8000-{suffix:0>12}")
         .parse()
-        .unwrap()
+        .unwrap_or_else(|error| panic!("invalid operation fixture: {error}"))
 }
 
 fn run_events(entry: &ProjectRegistration, mut request: IntakeRequest) -> Vec<ProjectEvent> {

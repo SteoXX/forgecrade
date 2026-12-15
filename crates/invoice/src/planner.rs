@@ -95,6 +95,38 @@ impl Invoice {
         journal::state(&journal::load(&self.database)?)
     }
 
+    /// Reads the combined per-module diff and exact SHA for the active approval.
+    ///
+    /// The diff is recalculated from validated review commits. A paused or expired
+    /// gate, replaced destination, changed checkout or concurrent decision withdraws it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the persisted state or Git evidence cannot be verified.
+    pub fn diff(&self) -> Result<Option<String>> {
+        let Some(plan) = self.snapshot()? else {
+            return Ok(None);
+        };
+        let Some(gate) = &plan.gate else {
+            return Ok(None);
+        };
+        if plan.status != Status::AwaitingApproval || plan.paused || self.now()? >= gate.expires_at
+        {
+            return Ok(None);
+        }
+        Self::local(&plan)?;
+        let diff = self.repo()?.diff(&plan)?;
+        let current = self.snapshot()?;
+        Ok(current
+            .filter(|current| {
+                current.status == Status::AwaitingApproval
+                    && !current.paused
+                    && current.gate.as_ref() == Some(gate)
+            })
+            .filter(|_| self.now().is_ok_and(|at| at < gate.expires_at))
+            .map(|_| diff))
+    }
+
     /// Returns the ordered timeline without raw payloads or process IDs.
     ///
     /// # Errors

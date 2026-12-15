@@ -740,6 +740,56 @@ impl Repository {
         })
     }
 
+    pub(crate) fn diff(&self, plan: &Plan) -> Result<String> {
+        use std::fmt::Write as _;
+        self.verify(plan, true)?;
+        let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;
+        let mut diff = String::new();
+        for source in &gate.sources {
+            let observed = plan
+                .reviews
+                .iter()
+                .find(|review| review.sha == source.sha)
+                .ok_or(InvoiceError::Repository)?;
+            let previous = if source.attempt == 2 {
+                let first = source.parents.first().ok_or(InvoiceError::Repository)?;
+                plan.reviews
+                    .iter()
+                    .find(|review| review.sha == *first)
+                    .ok_or(InvoiceError::Repository)?
+            } else {
+                observed
+            };
+            let parent = oid(&read(
+                &self.path,
+                &["show", "-s", "--format=%P", &previous.sha.to_string()],
+            )?)?;
+            let label = file(plan, source.task);
+            let section = read(
+                &self.path,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--no-color",
+                    &parent.to_string(),
+                    &source.sha.to_string(),
+                    "--",
+                    label,
+                ],
+            )?;
+            let text = std::str::from_utf8(&section.bytes).map_err(|_| InvoiceError::Repository)?;
+            let title = observed.job().name();
+            writeln!(diff, "{title} · {}", source.sha).map_err(|_| InvoiceError::Repository)?;
+            diff.push_str(text);
+            diff.push('\n');
+            verified(diff.len() <= MAX_OUTPUT)?;
+        }
+        self.verify(plan, true)?;
+        Ok(diff)
+    }
+
     fn candidate(
         &self,
         cwd: &Path,
