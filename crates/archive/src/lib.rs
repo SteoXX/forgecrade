@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use forgecrade_domain::Digest;
 use forgecrade_git::{GitError, Repository, capture_archive_pack, restore_archive_pack};
 use forgecrade_invoice::{PlanEvent, validate_history};
-use forgecrade_persistence::{Store, StoreError, restore_snapshot_with_invoice};
+use forgecrade_persistence::{Backup, Store, StoreError, restore_snapshot_with_invoice};
 use history::{ArchiveRecords, Inventory, derive, records_for_capture};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -200,12 +200,9 @@ pub fn capture(root: &Path, store: &mut Store) -> Result<SnapshotSummary> {
     let inventory = Inventory::load(&mut main, invoice_store.as_mut())?;
     let mut records = records_for_capture(&root)?;
     let histories = derive(&inventory, &mut records, Some(&root))?;
-    let mut files = vec![
-        read_bytes(primary.path(), MAX_BYTES)?,
-        serde_json::to_vec(&records)?,
-    ];
+    let mut files = vec![read_owned_backup(&primary)?, serde_json::to_vec(&records)?];
     if let Some(invoice) = invoice {
-        files.push(read_bytes(invoice.path(), MAX_BYTES)?);
+        files.push(read_owned_backup(&invoice)?);
     }
     let mut total_bytes = capture_budget(&files)?;
     for history in &histories.repositories {
@@ -409,6 +406,29 @@ pub(crate) fn digest(bytes: &[u8]) -> Result<Digest> {
         write!(hash, "{byte:02x}").map_err(|_| ArchiveError::Invalid("hash"))?;
     }
     hash.parse().map_err(|_| ArchiveError::Invalid("hash"))
+}
+
+fn read_owned_backup(backup: &Backup) -> Result<Vec<u8>> {
+    // OS temporary locations can have a system alias, such as /var on macOS.
+    // Normalize only the parent of this persistence-owned file. Keep the
+    // regular-file checks and compare the actual bytes to its snapshot receipt.
+    let path = backup.path();
+    let parent = path
+        .parent()
+        .ok_or(ArchiveError::Invalid("backup directory"))?;
+    let name = path
+        .file_name()
+        .ok_or(ArchiveError::Invalid("backup filename"))?;
+    let canonical = fs::canonicalize(parent)?.join(name);
+    let bytes = read_bytes(&canonical, MAX_BYTES)?;
+    let receipt = file_receipt(&bytes)?;
+    let expected = backup.summary();
+    if receipt.bytes != expected.bytes || receipt.sha256.as_str() != expected.sha256 {
+        return Err(ArchiveError::Invalid(
+            "owned SQLite backup receipt mismatch",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn capture_budget(files: &[Vec<u8>]) -> Result<u64> {

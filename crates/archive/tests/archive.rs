@@ -48,12 +48,16 @@ fn captures_task_git_objects_and_sqlite_and_restores_without_checkout() -> TestR
     assert!(directory.join("HISTORY.json").is_file());
     assert!(directory.join("toy/repo.git/objects").is_dir());
     assert!(!directory.join("toy/repo.git/README.md").exists());
+    // Set the bare repository as the process working directory through the OS.
+    // Git for Windows need not interpret a verbatim Windows path as an argument.
     let tip = Command::new("git")
-        .arg("--git-dir")
-        .arg(directory.join("toy/repo.git"))
-        .args(["rev-parse", "refs/heads/main"])
+        .current_dir(directory.join("toy/repo.git"))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["rev-parse", "--verify", "refs/heads/main^{commit}"])
         .output()?;
-    assert!(tip.status.success());
+    assert!(tip.status.success(), "git rev-parse exited {}", tip.status);
     assert_eq!(String::from_utf8(tip.stdout)?.trim(), base);
     assert_eq!(isolated.repository().head("main")?, head_before);
     assert_eq!(store.task_state()?.events.len(), 1);
@@ -182,5 +186,35 @@ fn keeps_native_minutes_ledger_with_its_git_history() -> TestResult {
     let bytes = fs::read(directory.join("records.json"))?;
     let recovered: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(recovered["nativeMinutes"]["journal"], info);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn captures_when_the_system_temporary_directory_uses_an_alias() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let source = tempfile::tempdir()?;
+    let root = fs::canonicalize(source.path())?;
+    let actual = root.join("system-temp");
+    let alias = root.join("temporary-path-alias");
+    fs::create_dir(&actual)?;
+    symlink(&actual, &alias)?;
+
+    // The test subprocess receives the alias as its system temporary directory.
+    // The private state root within it is canonicalized as in Client::open_at.
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "captures_task_git_objects_and_sqlite_and_restores_without_checkout",
+        ])
+        .env("TMPDIR", &alias)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "archive under aliased temporary directory failed: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     Ok(())
 }
