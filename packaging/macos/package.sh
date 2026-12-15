@@ -51,7 +51,7 @@ if [[ -d $root/apps/desktop/assets/licenses ]]; then
 fi
 
 # Keep the minimum OS aligned with the actual deployment target. For a merged
-# bundle, record the largest minimum across the two executables and slices.
+# bundle, record the largest minimum across the three executables and slices.
 minimum_os=$(
     {
         xcrun vtool -show-build "$binary" &&
@@ -60,7 +60,7 @@ minimum_os=$(
     } |
         awk '
             $1 == "minos" || $1 == "version" {
-                $2 ~ /^[0-9]+(\.[0-9]+)+$/ || next
+                if ($2 !~ /^[0-9]+(\.[0-9]+)+$/) next
                 split($2, component, ".")
                 key = (component[1] + 0) * 1000000 + (component[2] + 0) * 1000 + (component[3] + 0)
                 if (key > maximum) {
