@@ -1328,3 +1328,90 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
     assert!(git(&source, &["status", "--porcelain"]).is_empty());
     assert!(git(&source, &["for-each-ref", "refs/forgecrade"]).is_empty());
 }
+
+async fn reserved_t3(dir: &TempDir, at: Option<u64>) -> (PathBuf, ProjectView, ProjectAction) {
+    let (root, view) = interrupted_request(dir).await;
+    let mut store = forgecrade_persistence::Store::open(&root.join("forgecrade.sqlite")).unwrap();
+    let entry = store.projects().unwrap().remove(0);
+    let run = &view.runs[0];
+    let id = AttemptId::new();
+    let mut request = ProjectAction::Suggest {
+        scope: scope(&view),
+        run: run.id,
+        sha: run.sha,
+        files: SuggestionFiles,
+        mode: WorkMode::T3,
+        reservation: None,
+    };
+    let version = PlanningVersion::Two;
+    let context = planner_context(&entry, run, &request, version).unwrap();
+    if let ProjectAction::Suggest { reservation, .. } = &mut request {
+        *reservation = Some(Reservation::new(id, 123, context, version));
+    }
+    let at = at.unwrap_or_else(now_ms);
+    let pending = store
+        .append_project_event(entry.root.unwrap(), &request, at)
+        .unwrap()
+        .into_value();
+    (
+        root,
+        pending,
+        ProjectAction::Suggested {
+            project: entry.id,
+            run: run.id,
+            observation: SuggestionObservation {
+                id,
+                token: 123,
+                context,
+                verified_at: Some(at),
+                result: SuggestionResult::Issue {
+                    issue: PlanningIssue::Quota,
+                },
+            },
+        },
+    )
+}
+
+#[tokio::test]
+async fn cancelled_t3_accepts_only_its_late_receipt_across_two_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, pending, receipt) = reserved_t3(&dir, None).await;
+    let client = Client::open_at(root.clone()).await.unwrap();
+    client.execute(Command::Select(pending.id)).await.unwrap();
+    let run = &pending.runs[0];
+    let attempt = run.planning.as_ref().unwrap().id;
+    let cancelled = client
+        .execute_for(&pending, Command::CancelPlanner(run.id, attempt))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    drop(client);
+    let events = planning_journal(&root);
+    let path = root.join(format!("forgecrade.sqlite.suggest-{attempt}.json"));
+    let mut other = receipt.clone();
+    if let ProjectAction::Suggested { observation, .. } = &mut other {
+        observation.token += 1;
+    }
+    fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(matches!(
+        Client::open_at(root.clone()).await,
+        Err(AppError::Uncertain)
+    ));
+    assert!(path.exists());
+    fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    for _ in 0..2 {
+        let client = Client::open_at(root.clone()).await.unwrap();
+        assert_eq!(
+            client
+                .execute(Command::Select(pending.id))
+                .await
+                .unwrap()
+                .selected
+                .as_ref(),
+            Some(&cancelled)
+        );
+        assert!(!path.exists());
+        assert_eq!(events, planning_journal(&root));
+    }
+}
