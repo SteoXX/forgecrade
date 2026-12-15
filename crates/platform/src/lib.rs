@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Private, machine-local state, deliberately separate from a checkout or legacy data.
 pub fn data_root() -> io::Result<PathBuf> {
     ProjectDirs::from("io", "ForgeCrade", "ForgeCrade")
-        .map(|dirs| dirs.data_local_dir().to_owned())
+        .map(|dirs| dirs.data_local_dir().join("state"))
         .ok_or_else(|| io::Error::other("missing user data directory"))
 }
 
@@ -53,6 +53,7 @@ impl Instance {
     /// Acquire before opening journals or reconciling reservations.
     pub fn acquire(root: &Path) -> io::Result<Self> {
         prepare(root)?;
+        let root = root.canonicalize()?;
         let path = root.join("desktop.lock");
         if path.is_symlink() {
             return Err(io::Error::other("invalid instance lock"));
@@ -64,10 +65,7 @@ impl Instance {
             .write(true)
             .open(path)?;
         lock.try_lock().map_err(io::Error::from)?;
-        Ok(Self {
-            _lock: lock,
-            root: root.into(),
-        })
+        Ok(Self { _lock: lock, root })
     }
 
     /// The private application state directory.

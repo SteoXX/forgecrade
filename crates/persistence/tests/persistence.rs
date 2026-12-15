@@ -369,3 +369,36 @@ fn failed_audit_insert_does_not_consume_command_receipt() -> TestResult {
     assert_eq!(recorded.version, 1);
     Ok(())
 }
+
+#[test]
+fn attaches_legacy_project_directory_only_once_after_matching_original_scope() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.sqlite");
+    legacy(&path, 5)?;
+    let mut store = Store::open(&path)?;
+    let root = "b".repeat(64).parse::<Digest>()?;
+    let identity = "c".repeat(64).parse::<Digest>()?;
+    let mismatch = "d".repeat(64).parse::<Digest>()?;
+    let entry = store
+        .projects_in(root)?
+        .pop()
+        .ok_or("missing legacy project")?;
+    let directory = dir.path().join("Raccolta di prova");
+    assert_eq!(store.project_directory(entry.id)?, None);
+    assert!(matches!(
+        store.attach_project_directory(entry.id, mismatch, identity, &directory),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.attach_project_directory(entry.id, root, mismatch, &directory),
+        Err(StoreError::Conflict(_))
+    ));
+    store.attach_project_directory(entry.id, root, identity, &directory)?;
+    assert!(matches!(
+        store.attach_project_directory(entry.id, root, identity, &dir.path().join("other")),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.project_directory(entry.id)?, Some(directory));
+    assert_eq!(store.read_project(root, entry.id)?.version, 3);
+    Ok(())
+}

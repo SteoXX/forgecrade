@@ -184,6 +184,42 @@ impl Store {
         })
     }
 
+    /// Attaches a verified native directory to an unbound legacy registration.
+    ///
+    /// The caller verifies the repository identity, root and name. The original
+    /// identity and root are checked again under the write lock. Existing
+    /// bindings cannot be replaced.
+    pub fn attach_project_directory(
+        &mut self,
+        id: ProjectId,
+        root: Digest,
+        identity: Digest,
+        directory: &Path,
+    ) -> Result<(), StoreError> {
+        let (platform, path) = encode_path(directory)?;
+        project_write(&mut self.connection, |tx| {
+            let attached = tx.execute(
+                "INSERT INTO forgecrade_desktop_project_directory(project,platform,path)
+                 SELECT id,?4,?5 FROM project_registry
+                 WHERE id=?1 AND root=?2 AND identity=?3
+                 ON CONFLICT DO NOTHING",
+                params![
+                    id.to_string(),
+                    root.to_string(),
+                    identity.to_string(),
+                    platform,
+                    path
+                ],
+            )?;
+            if attached != 1 {
+                return Err(StoreError::Conflict(
+                    "project path already bound or identity differs",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// Reads the bound native path for a project on this operating system.
     ///
     /// A legacy registration or a snapshot imported from another platform can
