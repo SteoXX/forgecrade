@@ -196,3 +196,36 @@ fn changed_predecessor_and_symbolic_destination_prevent_publication() {
         "refs/heads/main"
     );
 }
+
+#[test]
+fn gate_controls_preserve_candidate_and_cancel_without_delivery() {
+    let root = tempdir().unwrap();
+    let invoice = fixture(root.path()).unwrap();
+    let plan = invoice.run(Scenario::Standard, None).unwrap();
+    assert_eq!(plan.status, Status::AwaitingApproval);
+    let control = |action| {
+        invoice
+            .control(Control::new(plan.seed.run, action))
+            .unwrap()
+    };
+    assert!(control(ControlAction::Pause).paused);
+    let resumed = control(ControlAction::Resume);
+    assert!(!resumed.paused);
+    assert_eq!(resumed.gate, plan.gate);
+    assert_eq!(control(ControlAction::Cancel).status, Status::Cancelled);
+    assert!(
+        git(
+            &root.path().join("invoice/repo"),
+            &["for-each-ref", Destination::REF]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let details: Vec<_> = invoice
+        .audit()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| event.detail)
+        .collect();
+    assert!(details.ends_with(&["pause".into(), "resume".into(), "cancel".into()]));
+}

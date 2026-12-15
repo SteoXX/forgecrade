@@ -308,7 +308,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
     let (label, tone) = plan_status(plan);
     let controls_available = matches!(
         plan.status,
-        Status::Running | Status::Reserved | Status::Cancelling
+        Status::Running | Status::Reserved | Status::Cancelling | Status::AwaitingApproval
     );
     let run = plan.seed.run;
     let scenario = plan.seed.scenario;
@@ -422,10 +422,11 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                 if plan.status != Status::Cancelling && supported {
                     {
                         let paused = plan.paused;
+                        let continue_run = paused && plan.status != Status::AwaitingApproval;
                         rsx! { button { r#type: "button", class: "btn outline", disabled: control_pending || (paused && pending),
                             onclick: move |_| {
                                 let control = Control::new(run, pause_action);
-                                submit.call(if paused { Action::Resume(control, scenario) } else { Action::Control(control) });
+                                submit.call(if continue_run { Action::Resume(control, scenario) } else { Action::Control(control) });
                             },
                             "{pause_label}"
                         } }
@@ -451,7 +452,7 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
         if let Some(gate) = &plan.gate {
             Gate {
                 gate: gate.clone(),
-                enabled: !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
+                enabled: !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
                 approve_enabled: clear_to_approve,
                 time,
                 submit,
