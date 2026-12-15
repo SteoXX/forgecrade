@@ -8,14 +8,30 @@ fi
 
 test_root=$(mktemp -d)
 app_pid=
-trap '
+cleanup() {
     if [[ -n $app_pid ]]; then
         kill "$app_pid" 2>/dev/null || true
         wait "$app_pid" 2>/dev/null || true
     fi
-    rm -rf -- "$test_root"
-' EXIT
+    # WebKit's out-of-process helpers may finish a cache write after the
+    # foreground PID exits. Give them a bounded interval to terminate, then
+    # require the entire private profile to have been removed.
+    cd /
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        sleep 0.1
+        if rm -rf -- "$test_root" 2>/dev/null; then
+            sleep 0.1
+            if [[ ! -e $test_root ]]; then
+                return 0
+            fi
+        fi
+    done
+    printf 'Failed to remove the isolated desktop profile after shutdown\n' >&2
+    return 1
+}
+trap cleanup EXIT
 dpkg-deb --extract "$1" "$test_root/pkg"
+unset FORGECRADE_DATA_DIR
 export HOME=$test_root/home
 export XDG_DATA_HOME=$test_root/data
 export XDG_CONFIG_HOME=$test_root/config
