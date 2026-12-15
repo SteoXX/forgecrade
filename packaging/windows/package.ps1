@@ -45,7 +45,7 @@ if ($inno) {
     }
 }
 
-$legacyLicenses = Join-Path $root 'public/licenses'
+$legacyLicenses = Join-Path $root 'assets/licenses'
 $desktopLicenses = Join-Path $root 'apps/desktop/assets/licenses'
 $compilerArgs = @(
     "/DAppVersion=$Version"

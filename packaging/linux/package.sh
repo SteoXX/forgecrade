@@ -41,11 +41,11 @@ package_files=( "$pkg/usr/bin/forgecrade" )
 for tool in "${tool_names[@]}"; do
     package_files+=( "$pkg/usr/bin/$tool" )
 done
-install -Dm644 "$root/public/mark.svg" "$pkg/usr/share/icons/hicolor/scalable/apps/forgecrade.svg"
+install -Dm644 "$root/assets/mark.svg" "$pkg/usr/share/icons/hicolor/scalable/apps/forgecrade.svg"
 install -Dm644 "$root/packaging/linux/forgecrade.desktop" "$pkg/usr/share/applications/forgecrade.desktop"
 desktop-file-validate "$pkg/usr/share/applications/forgecrade.desktop"
 install -d "$doc/licenses/legacy" "$pkg/DEBIAN"
-cp -R "$root/public/licenses/." "$doc/licenses/legacy/"
+cp -R "$root/assets/licenses/." "$doc/licenses/legacy/"
 if [[ -d $root/apps/desktop/assets/licenses ]]; then
     install -d "$doc/licenses/desktop"
     cp -R "$root/apps/desktop/assets/licenses/." "$doc/licenses/desktop/"
@@ -96,6 +96,6 @@ cmp -- "$binary" "$stage/check/usr/bin/forgecrade"
 for tool in "${tool_names[@]}"; do
     cmp -- "$binary_directory/$tool" "$stage/check/usr/bin/$tool"
 done
-cmp -- "$root/public/mark.svg" "$stage/check/usr/share/icons/hicolor/scalable/apps/forgecrade.svg"
+cmp -- "$root/assets/mark.svg" "$stage/check/usr/share/icons/hicolor/scalable/apps/forgecrade.svg"
 diff -r -- "$doc/licenses" "$stage/check/usr/share/doc/forgecrade/licenses"
 (cd -- "$output" && sha256sum -- "$(basename -- "$artifact")" > "$(basename -- "$artifact").sha256")

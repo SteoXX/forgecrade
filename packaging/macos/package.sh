@@ -44,7 +44,7 @@ install -m755 "$binary" "$bundle/Contents/MacOS/forgecrade"
 install -m755 "$preview" "$bundle/Contents/MacOS/forgecrade-preview"
 install -m755 "$maintenance" "$bundle/Contents/MacOS/forgecrade-maintenance"
 install -m644 "$root/packaging/macos/ForgeCrade.icns" "$resources/ForgeCrade.icns"
-cp -R "$root/public/licenses/." "$resources/licenses/legacy/"
+cp -R "$root/assets/licenses/." "$resources/licenses/legacy/"
 if [[ -d $root/apps/desktop/assets/licenses ]]; then
     install -d "$resources/licenses/desktop"
     cp -R "$root/apps/desktop/assets/licenses/." "$resources/licenses/desktop/"
