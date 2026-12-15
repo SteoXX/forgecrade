@@ -220,10 +220,13 @@ impl Session {
                     });
                 }
             }
-            view = Some(
-                self.store
-                    .read_project(entry.root.ok_or(AppError::Git)?, id)?,
-            );
+            let root = entry.root.ok_or(AppError::Git)?;
+            let mut selected_view = self.store.read_project(root, id)?;
+            if suggestions::reconcile(&mut self.store, &self.database, root, &selected_view, false)?
+            {
+                selected_view = self.store.read_project(root, id)?;
+            }
+            view = Some(selected_view);
         }
         self.selected = selected;
         Ok(Snapshot {

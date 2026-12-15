@@ -560,7 +560,23 @@ async fn observe(
             continue;
         };
         let mut events = client.subscribe();
-        while events.changed().await.is_ok() {
+        loop {
+            let pending = snapshot
+                .peek()
+                .as_ref()
+                .and_then(|s| s.selected.as_ref())
+                .is_some_and(|v| {
+                    v.runs.iter().any(|r| {
+                        r.status == forgecrade_application::IntakeStatus::Planning
+                            && r.planning
+                                .as_ref()
+                                .is_some_and(|p| p.mode == forgecrade_application::WorkMode::T3)
+                    })
+                });
+            tokio::select! {
+                result=events.changed()=>if result.is_err(){break;},
+                ()=tokio::time::sleep(std::time::Duration::from_secs(1)),if pending=>{}
+            }
             let revision = *epoch.peek();
             if let Ok(updated) = client.execute(Command::Refresh).await
                 && snapshot.peek().as_ref().is_some_and(|current| {

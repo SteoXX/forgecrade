@@ -233,59 +233,81 @@ fn receipt_path(database: &std::path::Path, id: AttemptId) -> PathBuf {
 pub(super) fn recover(store: &mut Store, database: &std::path::Path) -> Result<(), AppError> {
     for entry in store.projects()? {
         let root = entry.root.ok_or(AppError::Storage)?;
-        for run in store.read_project(root, entry.id)?.runs {
-            let Some(p) = run.planning.as_ref() else {
-                continue;
-            };
-            let path = receipt_path(database, p.id);
-            let receipt = receipts::read::<ProjectAction>(&path, 16384)?;
-            match receipt {
-                Some(
-                    ref event @ ProjectAction::Suggested {
-                        project,
-                        run: id,
-                        ref observation,
-                    },
-                ) if project == entry.id
-                    && id == run.id
-                    && p.id == observation.id
-                    && p.token == observation.token
-                    && p.context == observation.context =>
-                {
-                    // A contended acknowledgement can leave a receipt behind before the
-                    // operator cancels. The stored issue survives a later profile reset.
-                    if p.issue == Some(PlanningIssue::Cancelled) {
-                        let current = now()?;
-                        if (p.version == PlanningVersion::Two) != observation.verified_at.is_some()
-                            || observation
-                                .verified_at
-                                .is_some_and(|at| at < p.started_at || at > current)
-                        {
-                            return Err(AppError::Uncertain);
-                        }
-                        std::fs::remove_file(&path).map_err(|_| AppError::Storage)?;
-                    } else {
-                        receipts::acknowledge(store, root, &path, event)?;
-                    }
-                }
-                Some(_) => return Err(AppError::Uncertain),
-                None if run.status == IntakeStatus::Planning && p.mode == WorkMode::Local => {
-                    let at = now()?;
-                    let result = SuggestionResult::Issue {
-                        issue: PlanningIssue::Unconfirmed,
-                    };
-                    let event = ProjectAction::Suggested {
-                        project: entry.id,
-                        run: run.id,
-                        observation: observed(p, result, at),
-                    };
-                    store.append_project_event(root, &event, at)?;
-                }
-                None => (),
-            }
-        }
+        let view = store.read_project(root, entry.id)?;
+        reconcile(store, database, root, &view, true)?;
     }
     Ok(())
+}
+
+pub(super) fn reconcile(
+    store: &mut Store,
+    database: &std::path::Path,
+    root: Digest,
+    view: &ProjectView,
+    startup: bool,
+) -> Result<bool, AppError> {
+    let mut changed = false;
+    for run in &view.runs {
+        let Some(p) = run.planning.as_ref() else {
+            continue;
+        };
+        let expired = run.status == IntakeStatus::Planning
+            && p.mode == WorkMode::T3
+            && now()? >= p.expires_at;
+        if !startup && !expired {
+            continue;
+        }
+        changed = true;
+        let path = receipt_path(database, p.id);
+        let receipt = receipts::read::<ProjectAction>(&path, 16384)?;
+        match receipt {
+            Some(
+                ref event @ ProjectAction::Suggested {
+                    project,
+                    run: id,
+                    ref observation,
+                },
+            ) if project == view.id
+                && id == run.id
+                && p.id == observation.id
+                && p.token == observation.token
+                && p.context == observation.context =>
+            {
+                // A contended acknowledgement can leave a receipt behind before the
+                // operator cancels. The stored issue survives a later profile reset.
+                if p.issue == Some(PlanningIssue::Cancelled) {
+                    let current = now()?;
+                    if (p.version == PlanningVersion::Two) != observation.verified_at.is_some()
+                        || observation
+                            .verified_at
+                            .is_some_and(|at| at < p.started_at || at > current)
+                    {
+                        return Err(AppError::Uncertain);
+                    }
+                    std::fs::remove_file(&path).map_err(|_| AppError::Storage)?;
+                } else {
+                    receipts::acknowledge(store, root, &path, event)?;
+                }
+            }
+            Some(_) => return Err(AppError::Uncertain),
+            None if expired
+                || (run.status == IntakeStatus::Planning && p.mode == WorkMode::Local) =>
+            {
+                let at = now()?;
+                let result = SuggestionResult::Issue {
+                    issue: PlanningIssue::Unconfirmed,
+                };
+                let event = ProjectAction::Suggested {
+                    project: view.id,
+                    run: run.id,
+                    observation: observed(p, result, at),
+                };
+                store.append_project_event(root, &event, at)?;
+            }
+            None => (),
+        }
+    }
+    Ok(changed)
 }
 
 impl Client {
@@ -427,26 +449,26 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    fn pending(session: &mut Session, at: u64) -> (Digest, ProjectId, RunId, Reservation) {
+    fn pending(
+        session: &mut Session,
+        at: u64,
+    ) -> Result<(Digest, ProjectId, RunId, Reservation), Box<dyn std::error::Error>> {
         let root = Digest::from_bytes([7; 32]);
-        let entry = session
-            .store
-            .register_project(
-                root,
-                "Testo",
-                Digest::from_bytes([9; 32]),
-                OperationId::new(),
-                1,
-                None,
-            )
-            .unwrap();
+        let entry = session.store.register_project(
+            root,
+            "Testo",
+            Digest::from_bytes([9; 32]),
+            OperationId::new(),
+            1,
+            None,
+        )?;
         let project = entry.id;
         let scope = |version| CommandScope {
             project,
             key: OperationId::new(),
             version,
         };
-        let sha = "a".repeat(40).parse().unwrap();
+        let sha = "a".repeat(40).parse()?;
         let configure = ProjectAction::Configure {
             scope: scope(1),
             profile: Profile::Test,
@@ -454,7 +476,7 @@ mod tests {
         let start = ProjectAction::Start {
             scope: scope(2),
             request: IntakeRequest {
-                branch: "main".to_owned().try_into().unwrap(),
+                branch: "main".to_owned().try_into()?,
                 sha,
                 profile: Profile::Test,
                 request: "Per le etichette della biblioteca togli gli spazi esterni.".into(),
@@ -465,11 +487,8 @@ mod tests {
             },
         };
         let store = &mut session.store;
-        store.append_project_event(root, &configure, 2).unwrap();
-        let view = store
-            .append_project_event(root, &start, 3)
-            .unwrap()
-            .into_value();
+        store.append_project_event(root, &configure, 2)?;
+        let view = store.append_project_event(root, &start, 3)?.into_value();
         let run = &view.runs[0];
         let version = PlanningVersion::Two;
         let mut action = ProjectAction::Suggest {
@@ -480,22 +499,25 @@ mod tests {
             mode: WorkMode::T3,
             reservation: None,
         };
-        let context = planner_context(&entry, run, &action, version).unwrap();
+        let context = planner_context(&entry, run, &action, version)?;
         let lease = Reservation::new(AttemptId::new(), 123, context, version);
         if let ProjectAction::Suggest { reservation, .. } = &mut action {
             *reservation = Some(lease);
         }
-        store.append_project_event(root, &action, at).unwrap();
-        (root, project, run.id, lease)
+        store.append_project_event(root, &action, at)?;
+        Ok((root, project, run.id, lease))
     }
 
     #[tokio::test]
-    async fn cancellation_and_claim_are_durably_ordered_before_peer_send() {
+    async fn cancellation_and_claim_are_durably_ordered_before_peer_send()
+    -> Result<(), Box<dyn std::error::Error>> {
         for cancel_first in [true, false] {
-            let temp = tempfile::tempdir().unwrap();
-            let client = Client::open_at(temp.path().join("state")).await.unwrap();
-            let (root, project, run, lease) =
-                pending(&mut client.session.lock().unwrap(), now().unwrap());
+            let temp = tempfile::tempdir()?;
+            let client = Client::open_at(temp.path().join("state")).await?;
+            let (root, project, run, lease) = pending(
+                &mut client.session.lock().unwrap_or_else(|e| panic!("{e}")),
+                now()?,
+            )?;
             let session = client.session.clone();
             let barrier = Arc::new(Barrier::new(2));
             let peer = barrier.clone();
@@ -503,8 +525,14 @@ mod tests {
                 if cancel_first {
                     peer.wait();
                 }
-                let sent =
-                    claim_dispatch(&mut session.lock().unwrap(), root, project, run, lease).is_ok();
+                let sent = claim_dispatch(
+                    &mut session.lock().unwrap_or_else(|e| panic!("{e}")),
+                    root,
+                    project,
+                    run,
+                    lease,
+                )
+                .is_ok();
                 if !cancel_first {
                     peer.wait();
                 }
@@ -525,17 +553,16 @@ mod tests {
             client
                 .session
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| panic!("{e}"))
                 .store
-                .append_project_event(root, &cancel, now().unwrap())
-                .unwrap();
+                .append_project_event(root, &cancel, now()?)?;
             if cancel_first {
                 barrier.wait();
             }
-            assert_eq!(send.join().unwrap(), !cancel_first);
+            assert_eq!(send.join().map_err(|_| "peer panicked")?, !cancel_first);
             assert!(
                 claim_dispatch(
-                    &mut client.session.lock().unwrap(),
+                    &mut client.session.lock().unwrap_or_else(|e| panic!("{e}")),
                     root,
                     project,
                     run,
@@ -551,5 +578,38 @@ mod tests {
                 !cancel_first
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_session_expires_missing_receipt_once() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("state");
+        let client = Client::open_at(path.clone()).await?;
+        let (_, project, _, lease) = pending(
+            &mut client.session.lock().unwrap_or_else(|e| panic!("{e}")),
+            now()? - PLANNER_MS,
+        )?;
+        for action in [Command::Select(project), Command::Refresh] {
+            let view = client.execute(action).await?.selected.ok_or("selection")?;
+            assert_eq!(view.version, 5);
+            assert_eq!(
+                view.runs[0].planning.as_ref().ok_or("planning")?.issue,
+                Some(PlanningIssue::Unconfirmed)
+            );
+        }
+        drop(client);
+        let reopened = Client::open_at(path.clone()).await?;
+        assert_eq!(
+            reopened
+                .execute(Command::Select(project))
+                .await?
+                .selected
+                .ok_or("selection")?
+                .version,
+            5
+        );
+        assert!(!path.join(format!("t3-claim-{}.json", lease.id)).exists());
+        Ok(())
     }
 }
