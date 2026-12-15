@@ -62,6 +62,12 @@ async fn pilot_persists_gate_across_reopen_and_exports_only_redacted_audit() {
     assert_eq!(view.id, same.id);
     assert_eq!(view.version, same.version);
     assert_eq!(same.runs[0].workflow.as_ref().unwrap().gate(), Some(gate));
+    let diff = reopened
+        .candidate_diff(same.id, same.runs[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(diff.contains("index.mjs") && diff.contains("index.test.mjs"));
     let wrong = "1".repeat(40).parse().unwrap();
     assert!(reopened.decide(wrong, Choice::Approve).await.is_err());
     let result = reopened
@@ -69,6 +75,13 @@ async fn pilot_persists_gate_across_reopen_and_exports_only_redacted_audit() {
         .await
         .unwrap();
     assert_eq!(result.selected.unwrap().runs.len(), 1);
+    assert!(
+        reopened
+            .candidate_diff(same.id, same.runs[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let rejected = Pilot::audit(&root).unwrap();
     assert_eq!(rejected.runs[0].decision, Some(Choice::Reject));
     assert!(rejected.runs[0].recorded_ref.is_none());

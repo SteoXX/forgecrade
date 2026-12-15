@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use forgecrade_application::{
     AppError, ApprovalPhase, Branch, Choice, Client, Command, IntakeRequest, IntakeStatus,
-    Priority, Profile, ProjectView, Sha, Snapshot, TextOperation, TextSelection, WorkFile,
+    Priority, Profile, ProjectId, ProjectView, RunId, Sha, Snapshot, TextOperation, TextSelection,
+    WorkFile,
 };
 use forgecrade_git::{GitError, IsolatedRepository, Repository};
 use forgecrade_persistence::{Store, StoreError};
@@ -257,6 +258,16 @@ impl Pilot {
         let snapshot = self.client.execute_for(&current, command).await?;
         validate_snapshot(&snapshot)?;
         Ok(snapshot)
+    }
+
+    /// Return the verified diff while the selected Pilot request awaits a decision.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an altered Pilot identity, a different project or unverifiable Git evidence.
+    pub async fn candidate_diff(&self, project: ProjectId, run: RunId) -> Result<Option<String>> {
+        self.verify().await?;
+        Ok(self.client.candidate_diff(project, run).await?)
     }
 
     /// Run one fixed synthetic request to its decision gate. An existing request
