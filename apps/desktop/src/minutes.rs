@@ -21,7 +21,11 @@ enum Action {
 }
 
 #[component]
-pub(crate) fn Minutes(client: Signal<Option<Client>>, working: Signal<bool>) -> Element {
+pub(crate) fn Minutes(
+    checks_available: bool,
+    client: Signal<Option<Client>>,
+    working: Signal<bool>,
+) -> Element {
     let mut view = use_signal(|| None::<MinutesView>);
     let mut failure = use_signal(|| None::<String>);
     let mut clock = use_signal(now);
@@ -101,9 +105,12 @@ pub(crate) fn Minutes(client: Signal<Option<Client>>, working: Signal<bool>) -> 
                         ShaLine { value: project.base.to_string(), label: "Revisione di base" }
                         if data.status == MinutesStatus::Registered {
                             button { class: "btn accent action-start", r#type: "button",
-                                disabled: busy,
+                                disabled: busy || !checks_available,
                                 onclick: move |_| submit.call(Action::Start(project)),
                                 "Avvia Minutes con peer locale"
+                            }
+                            if !checks_available {
+                                p { role: "status", class: "notice warning", "Avvio non disponibile. I controlli isolati richiesti da Minutes non sono disponibili su questo sistema." }
                             }
                         }
                     }

@@ -425,7 +425,7 @@ fn App() -> Element {
                 }
                 if fixtures_seen() {
                     div { hidden: active != Screen::Invoice,
-                        Fixtures { client, invoice_work, invoice_control, minutes_work, task_work, t3_work, pilot_work }
+                        Fixtures { client, checks_available: snapshot.read().as_ref().is_some_and(|state| state.checks_available), invoice_work, invoice_control, minutes_work, task_work, t3_work, pilot_work }
                     }
                 }
                 if workspace_seen() {
@@ -545,6 +545,7 @@ enum FixturePage {
 
 #[component]
 fn Fixtures(
+    checks_available: bool,
     client: Signal<Option<Client>>,
     invoice_work: Signal<bool>,
     invoice_control: Signal<bool>,
@@ -604,7 +605,7 @@ fn Fixtures(
             div { hidden: page != FixturePage::Archive, archive::Archive { client } }
         }
         if show_minutes() {
-            div { hidden: page != FixturePage::Minutes, minutes::Minutes { client, working: minutes_work } }
+            div { hidden: page != FixturePage::Minutes, minutes::Minutes { client, checks_available, working: minutes_work } }
         }
     }
 }
