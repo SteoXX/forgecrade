@@ -194,10 +194,7 @@ impl OfflineT3Session {
             &provider_socket,
             Arc::clone(&socket),
             state.to_owned(),
-            crate::broker::ConfinedLauncher::staged(
-                files,
-                crate::broker::LocalEndpoint::SyntheticAppServer,
-            ),
+            crate::broker::ConfinedLauncher::staged(files),
             Arc::clone(&owner),
             grant,
         )?;
@@ -1096,6 +1093,7 @@ pub async fn fixture_sidecar(
             .to_str()
             .filter(|s| crate::types::sha_valid(s))
             .ok_or(ProviderError::Scope)?;
+        crate::broker::request_relay(tokio::io::stdin(), tokio::io::stdout()).await?;
         return super::fixture::planner_server(limit, role, sha).await;
     }
     if args == [OsString::from("peer")] {
@@ -1110,6 +1108,7 @@ pub async fn fixture_sidecar(
             std::env::var_os("FORGECRADE_OFFLINE_ROOT").ok_or(ProviderError::Unavailable)?,
         );
         check_directory(&root)?;
+        crate::broker::request_relay(tokio::io::stdin(), tokio::io::stdout()).await?;
         return super::fixture::run(root).await;
     }
     let root = sandbox_root()?;

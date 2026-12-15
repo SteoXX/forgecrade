@@ -134,7 +134,48 @@ impl VerifiedBundle {
 /// Both the mount source and its ownership across asynchronous runtime reaping.
 pub(crate) struct PreparedFiles(Arc<tempfile::TempDir>);
 
+/// A separately staged app-server image. The private directory lives through
+/// child reaping, independently of the outer T3 session.
+#[derive(Clone)]
+pub(crate) struct AppServerImage(Arc<tempfile::TempDir>);
+
+impl AppServerImage {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.0.path().join("app-server")
+    }
+}
+
+struct QualifiedExecutable {
+    source: File,
+    digest: String,
+}
+
+impl QualifiedExecutable {
+    fn install(self, root: &Path, cancel: &CancellationToken) -> Result<(), BundleError> {
+        let actual = copy_verified(
+            self.source,
+            &root.join("app-server"),
+            128 * 1024 * 1024,
+            0o500,
+            cancel,
+        )?;
+        if actual != self.digest {
+            return Err(BundleError::Digest);
+        }
+        Ok(())
+    }
+}
+
 impl PreparedFiles {
+    #[cfg(test)]
+    pub(crate) fn without_executable(directory: Arc<tempfile::TempDir>) -> Self {
+        Self(directory)
+    }
+
+    pub(crate) fn app_server(&self) -> AppServerImage {
+        AppServerImage(Arc::clone(&self.0))
+    }
+
     pub(crate) async fn stage(
         bundle: PathBuf,
         sidecar: PathBuf,
@@ -167,7 +208,7 @@ impl PreparedFiles {
         {
             return Err(BundleError::Sidecar);
         }
-        copy_verified(
+        let digest = copy_verified(
             source,
             &private.path().join("forgecrade-t3-sidecar"),
             128 * 1024 * 1024,
@@ -179,6 +220,14 @@ impl PreparedFiles {
             BundleError::Capacity => BundleError::Capacity,
             _ => BundleError::Sidecar,
         })?;
+        // The only qualified build here is the packaged local substitute.
+        // Its independently opened source must match the pinned staging copy.
+        QualifiedExecutable {
+            source: open_component(&from, Path::new(file_name))
+                .map_err(|_| BundleError::Sidecar)?,
+            digest,
+        }
+        .install(private.path(), cancel)?;
         Ok(Self(Arc::new(private)))
     }
 

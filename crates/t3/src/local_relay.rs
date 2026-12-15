@@ -94,6 +94,40 @@ pub(crate) async fn relay_to(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn confined_stdio_peer_requests_exact_destination_before_rpc() {
+        for target in [EgressHost::Auth, EgressHost::ChatGpt] {
+            let (mut client, incoming) = UnixStream::pair().unwrap();
+            let (peer, mut server) = UnixStream::pair().unwrap();
+            let cancel = CancellationToken::new();
+            let relay = tokio::spawn(relay_to(
+                incoming,
+                target,
+                move || Ok(peer),
+                Window::Transport(std::time::Duration::from_secs(3)),
+                cancel.clone(),
+            ));
+            let (reader, writer) = client.split();
+            let connected = crate::broker::request_relay(reader, writer).await;
+            if target == EgressHost::Auth {
+                assert!(connected.is_err());
+                assert!(matches!(relay.await.unwrap(), Err(ProviderError::Scope)));
+                assert!(server.read_u8().await.is_err());
+            } else {
+                connected.unwrap();
+                server.write_all(b"rpc").await.unwrap();
+                let mut rpc = [0; 3];
+                client.read_exact(&mut rpc).await.unwrap();
+                assert_eq!(&rpc, b"rpc");
+                cancel.cancel();
+                assert!(matches!(
+                    relay.await.unwrap(),
+                    Err(ProviderError::Cancelled)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn destination_is_created_only_after_authority_and_lease_checks() {
         for expired in [true, false] {
             let (mut client, incoming) = UnixStream::pair().unwrap();

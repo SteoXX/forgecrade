@@ -22,6 +22,24 @@ use crate::{
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(8);
 
+// Keep the T3 request through process qualification and preflight. Only the
+// persisted evidence discriminator differs: a historical live T3 event has no
+// native process grant and must never acquire one by replay.
+fn journal_request(action: &ProjectAction) -> std::borrow::Cow<'_, ProjectAction> {
+    let mut record = std::borrow::Cow::Borrowed(action);
+    if matches!(
+        action,
+        ProjectAction::Launch {
+            mode: WorkMode::T3,
+            ..
+        }
+    ) && let ProjectAction::Launch { mode, .. } = record.to_mut()
+    {
+        *mode = WorkMode::Offline;
+    }
+    record
+}
+
 /// Owns the cooperative lifecycle of Text work in a private application state directory.
 #[derive(Debug, Clone)]
 pub struct TextWorkflow {
@@ -175,21 +193,15 @@ impl TextWorkflow {
         bundle: Option<PathBuf>,
         cancel: CancellationToken,
     ) -> Result<ProjectView> {
-        let mut action = action;
-        match (&mut action, bundle.as_ref()) {
+        match (&action, bundle.as_ref()) {
             (
                 ProjectAction::Launch {
-                    mode: mode @ (WorkMode::T3 | WorkMode::Offline),
+                    mode: WorkMode::T3 | WorkMode::Offline,
                     confirmation: Some(_),
                     ..
                 },
                 Some(_),
-            ) => {
-                // A new T3 request is bound to the confined substitute only. Persist
-                // its native evidence format so a historic live journal can never
-                // be mistaken for this grant. Preparation precedes the append.
-                *mode = WorkMode::Offline;
-            }
+            ) => {}
             (
                 ProjectAction::Launch {
                     mode: WorkMode::T3 | WorkMode::Offline,
@@ -243,7 +255,7 @@ impl TextWorkflow {
 
         let (action, prior, owner) = self
             .blocking(move |this| {
-                let prior = this.replayed(scope, &action)?;
+                let prior = this.replayed(scope, &journal_request(&action))?;
                 let owner = if prior.is_none() {
                     Some(Arc::new(this.acquire()?))
                 } else {
@@ -276,7 +288,7 @@ impl TextWorkflow {
         control.check()?;
         let approved = match &action {
             ProjectAction::Launch {
-                mode: WorkMode::Local | WorkMode::Offline,
+                mode: WorkMode::Local | WorkMode::Offline | WorkMode::T3,
                 ..
             } => None,
             ProjectAction::Decide { gate, .. } => Some(*gate),
@@ -302,7 +314,7 @@ impl TextWorkflow {
                 if token.is_cancelled() {
                     return Err(TextError::Stopped);
                 }
-                this.append(scope, &action)
+                this.append(scope, &journal_request(&action))
             })
             .await?;
         if let Append::Replayed(view) = appended {
@@ -486,10 +498,9 @@ impl TextWorkflow {
             } => {
                 let binding = plan.binding.as_ref().ok_or(TextError::State)?;
                 crate::git::verify_planner(&self.state, run)?;
-                if *mode == WorkMode::T3
-                    || (*mode == WorkMode::Offline
-                        && (!binding.selection.supports_offline_roles()
-                            || binding.source != PlanSource::Standard))
+                if matches!(mode, WorkMode::T3 | WorkMode::Offline)
+                    && (!binding.selection.supports_offline_roles()
+                        || binding.source != PlanSource::Standard)
                 {
                     return Err(TextError::Unavailable);
                 }

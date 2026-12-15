@@ -27,42 +27,54 @@ use crate::{
 };
 
 const PRIVATE_SOCKET: &str = "/broker/codex.sock";
-const SIDECAR: &str = "/runtime/forgecrade-t3-sidecar";
+const APP_SERVER: &str = "/runtime/app-server";
 const MAX_PEERS: usize = 6;
 
-/// The executable and local destination are selected together by the trusted
-/// launcher. No checkout, request or environment variable can supply a path.
+/// Trusted process and transport contract. Only the packaging boundary can
+/// provide a staged image. Role data can supply neither a program nor a socket.
 #[derive(Clone)]
 pub(crate) struct ConfinedLauncher {
-    executable: PathBuf,
-    _prepared: Arc<tempfile::TempDir>,
-    endpoint: LocalEndpoint,
+    image: crate::bundle::AppServerImage,
+    transport: ConnectStdio,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum LocalEndpoint {
-    SyntheticAppServer,
-}
-
-impl LocalEndpoint {
-    fn open(self) -> Result<(UnixStream, UnixStream), ProviderError> {
-        match self {
-            Self::SyntheticAppServer => UnixStream::pair().map_err(|_| ProviderError::Transport),
-        }
-    }
+struct ConnectStdio {
+    authority: crate::bridge::EgressHost,
+    destination: fn() -> std::io::Result<(UnixStream, UnixStream)>,
 }
 
 impl ConfinedLauncher {
-    pub(crate) fn staged(files: &crate::bundle::PreparedFiles, endpoint: LocalEndpoint) -> Self {
+    pub(crate) fn staged(files: &crate::bundle::PreparedFiles) -> Self {
         Self {
-            executable: files.sidecar_path(),
-            _prepared: files.ownership(),
-            endpoint,
+            image: files.app_server(),
+            transport: ConnectStdio {
+                authority: crate::bridge::EgressHost::ChatGpt,
+                destination: UnixStream::pair,
+            },
         }
     }
     fn launch(&self, checkout: &Path, profile: Launch<'_>) -> Result<Child, ProviderError> {
-        worker(&self.executable, checkout, profile)
+        worker(&self.image.path(), checkout, profile)
     }
+}
+
+/// Called in the isolated executable before any RPC. Read exactly the reply
+/// header so even a coalesced first RPC remains available to the server.
+pub(crate) async fn request_relay(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<(), ProviderError> {
+    write(&mut output, b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n").await?;
+    let mut reply = [0; 39];
+    input
+        .read_exact(&mut reply)
+        .await
+        .map_err(|_| ProviderError::Transport)?;
+    if &reply != b"HTTP/1.1 200 Connection Established\r\n\r\n" {
+        return Err(ProviderError::Scope);
+    }
+    Ok(())
 }
 
 pub(crate) struct Broker {
@@ -266,7 +278,7 @@ async fn exchange(
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
         () = expiry => Err(ProviderError::Expired),
-        result = frames(&mut child, &mut incoming, &mut outgoing, first,relay,launcher.endpoint, cancel.clone()) => result,
+        result = frames(&mut child, &mut incoming, &mut outgoing, first,relay,launcher.transport, cancel.clone()) => result,
     };
     // Finish reaping before releasing the runtime ownership held by the broker.
     if child
@@ -285,7 +297,7 @@ async fn frames(
     output: &mut (impl AsyncWrite + Unpin),
     first: Vec<u8>,
     relay: Option<Relay>,
-    endpoint: LocalEndpoint,
+    transport: ConnectStdio,
     cancel: CancellationToken,
 ) -> Result<(), ProviderError> {
     let mut peer_in = child.stdin.take().ok_or(ProviderError::Transport)?;
@@ -297,13 +309,13 @@ async fn frames(
     );
     // The pinned substitute is the only destination. Both ends are private
     // socket pairs, with neither a network listener nor a hostname resolver.
-    let (mut client, incoming) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
+    let (client, incoming) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let tunnel = crate::local_relay::relay_to(
         incoming,
-        crate::bridge::EgressHost::ChatGpt,
+        transport.authority,
         move || {
-            let (peer, server) = endpoint.open()?;
+            let (peer, server) = (transport.destination)().map_err(|_| ProviderError::Transport)?;
             sender.send(server).map_err(|_| ProviderError::Transport)?;
             Ok(peer)
         },
@@ -311,21 +323,12 @@ async fn frames(
         cancel,
     );
     let channel = async {
-        write(&mut client, b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n").await?;
-        let mut reply = [0; 39];
-        client
-            .read_exact(&mut reply)
-            .await
-            .map_err(|_| ProviderError::Transport)?;
-        if &reply != b"HTTP/1.1 200 Connection Established\r\n\r\n" {
-            return Err(ProviderError::Scope);
-        }
-        let (reader, writer) = client.into_split();
+        let server = receiver.await.map_err(|_| ProviderError::Transport)?;
+        let (reader, writer) = server.into_split();
         forward(input, output, first, relay, writer, reader).await
     };
     let pipes = async {
-        let server = receiver.await.map_err(|_| ProviderError::Transport)?;
-        let (mut request, mut response) = server.into_split();
+        let (mut request, mut response) = client.into_split();
         let to_child = async {
             tokio::io::copy(&mut request, &mut peer_in)
                 .await
@@ -441,7 +444,7 @@ fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Chi
         ])
         .arg("--ro-bind")
         .arg(executable)
-        .arg(SIDECAR);
+        .arg(APP_SERVER);
     let (state, writable) = match profile {
         Launch::Planner(binding) => {
             // Only the two committed files are visible. No journal, Git database,
@@ -465,7 +468,7 @@ fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Chi
                 .arg(checkout)
                 .args([
                     "--",
-                    SIDECAR,
+                    APP_SERVER,
                     "app-server",
                     "--stdio",
                     &binding.role,
@@ -490,7 +493,7 @@ fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Chi
     child
         .arg("--chdir")
         .arg(checkout)
-        .args(["--", SIDECAR, "peer"])
+        .args(["--", APP_SERVER, "peer"])
         .spawn()
         .map_err(|_| ProviderError::Unavailable)
 }
@@ -523,18 +526,14 @@ mod tests {
         let socket = Arc::new(tempfile::tempdir().unwrap());
         let addr = socket.path().join("broker.sock");
         let state = socket.path().join("unused");
-        let not_executable = state.join("must-not-run");
+        let files = crate::bundle::PreparedFiles::without_executable(Arc::clone(&socket));
         let lock_path = socket.path().join("lock");
         let lock = Arc::new(crate::offline::runtime_lock(&lock_path).unwrap());
         let mut broker = Broker::start(
             &addr,
             Arc::clone(&socket),
             state,
-            ConfinedLauncher {
-                executable: not_executable,
-                endpoint: LocalEndpoint::SyntheticAppServer,
-                _prepared: Arc::clone(&socket),
-            },
+            ConfinedLauncher::staged(&files),
             lock,
             None,
         )
