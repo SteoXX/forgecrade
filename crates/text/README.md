@@ -55,11 +55,13 @@ della regressione sulla base. Il trasferimento rispetta la stessa approvazione
 durabile del profilo Testo e ricontrolla il grafo sul repository di destinazione.
 
 ```sh
-FORGECRADE_REQUIRE_TEXT_SANDBOX=1 cargo test -p forgecrade-text --locked catalog_qualification
+FORGECRADE_REQUIRE_TEXT_SANDBOX=1 cargo test -p forgecrade-text --locked catalog_
 ```
 
-La prova riproduce l'assenza di un oggetto della libreria dopo l'effetto Git e
-prima della conferma. Dopo il ripristino dell'oggetto, la riconciliazione
+Le prove sottraggono un oggetto della libreria prima della pubblicazione e,
+su una copia separata, dopo l'effetto Git e prima della conferma. Nel primo
+caso il riferimento privato resta assente. Nel secondo caso, dopo il
+ripristino dell'oggetto, la riconciliazione
 osserva la ref attribuita una sola volta e conserva la bozza dell'operatore.
 Il confronto fra bracci, l'interfaccia browser storica e il provider reale
 non sono inclusi nella prova Rust del banco sintetico.

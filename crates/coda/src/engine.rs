@@ -797,7 +797,7 @@ impl Engine {
         for check in ids {
             let lock = ownership::host_qa(&self.authority.cancel).await;
             self.authority.guard().await?;
-            let _lease = lock?;
+            let lease = lock?;
             self.verify_evidence(evidence).await?;
             let id = check.id()?;
             self.authority
@@ -827,8 +827,11 @@ impl Engine {
                 &sha,
                 *check,
                 &snapshot,
-                Duration::from_millis(timeout_ms),
-                self.authority.cancel.clone(),
+                oracle::QaRun {
+                    budget: Duration::from_millis(timeout_ms),
+                    cancel: self.authority.cancel.clone(),
+                    lease: &lease,
+                },
                 || {
                     let engine = Arc::clone(self);
                     let evidence = evidence.clone();
@@ -938,7 +941,7 @@ pub async fn stop(state: &Path, key: &PreviewKey) -> Result<ExecutionResult> {
     let path = state.to_owned();
     let key = key.clone();
     blocking(move || {
-        let mut journal = PreviewJournal::open(&path, JournalMode::Execute, None)?;
+        let mut journal = PreviewJournal::open(&path, JournalMode::Confirm, None)?;
         journal.stop_execution(&key, now()?)
     })
     .await

@@ -74,6 +74,29 @@ pub async fn run_coda(
     budget: Duration,
     cancel: CancellationToken,
 ) -> Result<CodaOutput, CodaError> {
+    run_impl(files, invocation, budget, cancel, None).await
+}
+
+/// Run a Coda check while the sandbox itself retains the already held host QA lease.
+/// Bubblewrap owns a duplicate until the PID namespace finishes, including after
+/// the coordinator is killed. The caller must acquire the lock before invoking this.
+pub async fn run_coda_leased(
+    files: &[(&str, &[u8])],
+    invocation: CodaInvocation<'_>,
+    budget: Duration,
+    cancel: CancellationToken,
+    lease: &std::fs::File,
+) -> Result<CodaOutput, CodaError> {
+    run_impl(files, invocation, budget, cancel, Some(lease)).await
+}
+
+async fn run_impl(
+    files: &[(&str, &[u8])],
+    invocation: CodaInvocation<'_>,
+    budget: Duration,
+    cancel: CancellationToken,
+    lease: Option<&std::fs::File>,
+) -> Result<CodaOutput, CodaError> {
     let mut paths = BTreeSet::new();
     if files.is_empty()
         || files.len() > FILES.len()
@@ -94,8 +117,11 @@ pub async fn run_coda(
     }
 
     #[cfg(target_os = "linux")]
-    return crate::linux::run_coda(files, invocation, deadline, &cancel).await;
+    return crate::linux::run_coda(files, invocation, deadline, &cancel, lease).await;
 
     #[cfg(not(target_os = "linux"))]
-    Err(CodaError::Unavailable)
+    {
+        let _ = lease;
+        Err(CodaError::Unavailable)
+    }
 }

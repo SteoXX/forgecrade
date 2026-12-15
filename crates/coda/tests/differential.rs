@@ -279,3 +279,16 @@ async fn stop_during_real_qa_lock_wait_never_launches_a_check() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_on_preview_without_authorization_leaves_the_sqlite_file_unchanged() -> TestResult {
+    let fixture = Fixture::prepare(CodaCase::Q1).await?;
+    let database = fixture.state.join("preview.sqlite");
+    let before = fs::read(&database)?;
+    assert_eq!(
+        forgecrade_coda::stop(&fixture.state, &fixture.key).await,
+        Err(Refusal::ExecutionUnavailable)
+    );
+    assert_eq!(fs::read(database)?, before);
+    Ok(())
+}

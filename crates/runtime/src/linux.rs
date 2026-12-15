@@ -38,8 +38,16 @@ async fn write_input(stage: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 }
 
 fn sandbox(stage: &Path, build: bool, report_status: bool) -> Command {
+    sandbox_options(stage, build, report_status, false)
+}
+
+fn sandbox_options(stage: &Path, build: bool, report_status: bool, keep_lease: bool) -> Command {
     let mut child = Command::new("/usr/bin/bwrap");
     child.current_dir(stage).env_clear();
+    if keep_lease {
+        // PID 1 keeps the descriptor. Bubblewrap closes it before executing the payload.
+        child.args(["--sync-fd", "0"]);
+    }
     if report_status {
         child.args(["--json-status-fd", "2"]);
     }
@@ -265,11 +273,16 @@ pub(crate) async fn run_coda(
     invocation: crate::coda::CodaInvocation<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
+    lease: Option<&std::fs::File>,
 ) -> Result<crate::coda::CodaOutput, crate::coda::CodaError> {
     use crate::coda::{CodaError, CodaInvocation, CodaOutput};
 
     let stage = prepare_stage(deadline, cancel).await?;
     let staging = async {
+        if let (Some(_), CodaInvocation::Cli { stdin, .. }) = (lease, invocation) {
+            write_input(stage.path(), ".forgecrade-coda-input", stdin).await?;
+        }
+
         for directory in ["src", "test"] {
             tokio::fs::DirBuilder::new()
                 .mode(0o700)
@@ -297,11 +310,11 @@ pub(crate) async fn run_coda(
     // Coda checks stderr alongside stdout and the exit code. Keep stderr for
     // the oracle after a separate namespace and loader preflight with the
     // same fixed arguments.
-    let mut child = sandbox(&path, false, false);
-    child.arg(NODE);
+    let mut child = sandbox_options(&path, false, false, lease.is_some());
     let input = match invocation {
         CodaInvocation::Unit => {
             child.args([
+                NODE,
                 "--test",
                 "--test-reporter=tap",
                 "test/select.test.mjs",
@@ -310,20 +323,36 @@ pub(crate) async fn run_coda(
             &[]
         }
         CodaInvocation::CliTests => {
-            child.args(["--test", "--test-reporter=tap", "test/cli.test.mjs"]);
+            child.args([NODE, "--test", "--test-reporter=tap", "test/cli.test.mjs"]);
+            &[]
+        }
+        CodaInvocation::Cli { args, .. } if lease.is_some() => {
+            // The sync descriptor occupied stdin through namespace setup. Give Node
+            // exactly the staged vector via a fixed redirect. Arguments remain
+            // separate positional parameters and never become shell syntax.
+            child.args([
+                "/usr/bin/sh",
+                "-c",
+                "exec /usr/bin/node \"$@\" </check/.forgecrade-coda-input",
+                "forgecrade-coda",
+                "cli.mjs",
+            ]);
+            child.args(args.iter().copied());
             &[]
         }
         CodaInvocation::Cli { args, stdin } => {
-            child.arg("cli.mjs").args(args.iter().copied());
+            child.args([NODE, "cli.mjs"]).args(args.iter().copied());
             stdin
         }
     };
-    let report = process::run(child, input, deadline, cancel)
-        .await
-        .map_err(|err| match err {
-            RunError::Spawn => CodaError::Unavailable,
-            RunError::Stopped => CodaError::Interrupted,
-        })?;
+    let report = match lease {
+        Some(lease) => process::run_leased(child, lease, deadline, cancel).await,
+        None => process::run(child, input, deadline, cancel).await,
+    }
+    .map_err(|err| match err {
+        RunError::Spawn => CodaError::Unavailable,
+        RunError::Stopped => CodaError::Interrupted,
+    })?;
     if report.stderr.starts_with(b"bwrap:") || report.stderr.starts_with(b"prlimit:") {
         return Err(CodaError::Unavailable);
     }

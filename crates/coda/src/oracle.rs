@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use forgecrade_git::Repository;
 use forgecrade_preview::{Check, CheckStatus, Digest, GitSha, PreviewId, Refusal, Version};
-use forgecrade_runtime::{CodaError, CodaInvocation, CodaOutput, run_coda};
+use forgecrade_runtime::{CodaError, CodaInvocation, CodaOutput, run_coda_leased};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -192,7 +193,7 @@ pub async fn sealed_check(
     sha: &GitSha,
     cancel: CancellationToken,
 ) -> Result<Check, Refusal> {
-    let _qa = ownership::host_qa(&cancel).await?;
+    let lease = ownership::host_qa(&cancel).await?;
     let path = path.to_owned();
     let candidate = sha.clone();
     let repo = tokio::task::spawn_blocking(move || {
@@ -210,8 +211,11 @@ pub async fn sealed_check(
         sha,
         CheckId::Sealed,
         &snapshot,
-        SUITE_TIMEOUT,
-        cancel,
+        QaRun {
+            budget: SUITE_TIMEOUT,
+            cancel,
+            lease: &lease,
+        },
         || async { Ok(()) },
     )
     .await
@@ -246,13 +250,18 @@ fn verify_fixture_ancestry(repo: &Repository, candidate: GitSha) -> Result<(), R
     }
 }
 
+pub(crate) struct QaRun<'a> {
+    pub(crate) budget: Duration,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) lease: &'a File,
+}
+
 pub(crate) async fn check<E, G, F>(
     case: CodaCase,
     sha: &GitSha,
     id: CheckId,
     snapshot: &Snapshot,
-    budget: Duration,
-    cancel: CancellationToken,
+    qa: QaRun<'_>,
     mut guard: G,
 ) -> Result<Check, E>
 where
@@ -274,12 +283,20 @@ where
         } else {
             CodaInvocation::CliTests
         };
-        match run_coda(&scoped, command, budget.min(VECTOR_TIMEOUT), cancel.clone()).await {
+        match run_coda_leased(
+            &scoped,
+            command,
+            qa.budget.min(VECTOR_TIMEOUT),
+            qa.cancel.clone(),
+            qa.lease,
+        )
+        .await
+        {
             Ok(output) => visible(&output),
-            Err(error) => Score::runner(error, &cancel),
+            Err(error) => Score::runner(error, &qa.cancel),
         }
     } else {
-        vectors(case, id, &scoped, budget, &cancel, &mut guard).await?
+        vectors(case, id, &scoped, &qa, &mut guard).await?
     };
     Ok(Check {
         version: Version,
@@ -300,8 +317,7 @@ async fn vectors<E, G, F>(
     case: CodaCase,
     id: CheckId,
     files: &[(&str, &[u8])],
-    budget: Duration,
-    cancel: &CancellationToken,
+    qa: &QaRun<'_>,
     guard: &mut G,
 ) -> Result<Score, E>
 where
@@ -318,24 +334,26 @@ where
         guard().await?;
         let argv = vector.args.iter().map(String::as_str).collect::<Vec<_>>();
         let stdin = serde_json::to_vec(&vector.input).map_err(|_| Refusal::PlanBinding)?;
-        let remaining = budget
+        let remaining = qa
+            .budget
             .min(SUITE_TIMEOUT)
             .saturating_sub(start.elapsed())
             .min(VECTOR_TIMEOUT);
-        let result = run_coda(
+        let result = run_coda_leased(
             files,
             CodaInvocation::Cli {
                 args: &argv,
                 stdin: &stdin,
             },
             remaining,
-            cancel.clone(),
+            qa.cancel.clone(),
+            qa.lease,
         )
         .await;
         match result {
             Ok(output) => passed += u64::from(vector_matches(&output, &vector)),
             Err(error) => {
-                let mut score = Score::runner(error, cancel);
+                let mut score = Score::runner(error, &qa.cancel);
                 score.passed = (index > 0).then_some(passed);
                 score.total = Some(total);
                 return Ok(score);

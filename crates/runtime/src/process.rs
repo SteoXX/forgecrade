@@ -44,24 +44,53 @@ async fn send_input(pipe: Option<ChildStdin>, input: &[u8]) -> io::Result<()> {
     }
 }
 
-/// The command must launch the PID-namespace owner. A kill then tears down the
-/// whole namespace through Bubblewrap's parent-death signal.
+enum Input<'a> {
+    Bytes(&'a [u8]),
+    Lease(&'a std::fs::File),
+}
+
+/// Launches the PID namespace owner with bounded output and optional input.
 pub(crate) async fn run(
-    mut command: Command,
+    command: Command,
     input: &[u8],
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Output, RunError> {
+    run_with_input(command, Input::Bytes(input), deadline, cancel).await
+}
+
+/// Starts Bubblewrap with the QA lease transferred as FD 0.
+pub(crate) async fn run_leased(
+    command: Command,
+    lease: &std::fs::File,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Output, RunError> {
+    run_with_input(command, Input::Lease(lease), deadline, cancel).await
+}
+
+/// The command launches the PID namespace owner. Parent-death signalling
+/// tears down the sandbox when the coordinator or Bubblewrap is killed.
+async fn run_with_input(
+    mut command: Command,
+    input: Input<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Output, RunError> {
     if cancel.is_cancelled() || Instant::now() >= deadline {
         return Err(RunError::Stopped);
     }
+    let (stdio, input) = match input {
+        Input::Bytes([]) => (Stdio::null(), &[][..]),
+        Input::Bytes(bytes) => (Stdio::piped(), bytes),
+        Input::Lease(lease) => (
+            Stdio::from(lease.try_clone().map_err(|_| RunError::Spawn)?),
+            &[][..],
+        ),
+    };
     let mut child = command
         .kill_on_drop(true)
-        .stdin(if input.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
+        .stdin(stdio)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

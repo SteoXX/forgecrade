@@ -485,6 +485,7 @@ async fn catalog_qualification_requires_frozen_library_on_recovery() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn catalog_import_refuses_a_missing_base_object_before_writing_the_private_ref() -> Result<()> {
     use forgecrade_git::{Attribution, CheckoutSnapshot, Delivery, Edit, Repository};
@@ -497,7 +498,7 @@ fn catalog_import_refuses_a_missing_base_object_before_writing_the_private_ref()
         ..
     } = prepare_fixture(true)?;
     let source_repo = Repository::inspect(&source)?;
-    let working = IsolatedRepository::create(&_temp.path().join("private"))?;
+    let working = IsolatedRepository::create(&_temp.path().canonicalize()?.join("private"))?;
     working.reproduce_catalog(&source_repo)?;
     let attempt = uuid::Uuid::new_v4();
     let base = forgecrade_git::CATALOG_BASE;
