@@ -406,6 +406,18 @@ impl Repository {
 
     pub(crate) fn check_config(&self, deadline: Instant) -> Result<(), GitError> {
         let config = self.metadata.join("config");
+        #[cfg(target_os = "linux")]
+        {
+            let metadata = regular(&config, 64 * 1024)?;
+            if crate::identity::default_worktree_config(&config, &metadata) {
+                return if Instant::now() >= deadline {
+                    Err(GitError::Timeout)
+                } else {
+                    Ok(())
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         regular(&config, 64 * 1024)?;
         let options = output_before(
             self.git

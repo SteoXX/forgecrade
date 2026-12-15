@@ -347,3 +347,37 @@ fn text_publishes_to_exclusive_ref_preserving_the_original_checkout_and_index() 
     );
     Ok(())
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn config_is_checked_again_after_changes_in_the_existing_repository() -> TestResult {
+    let (_temp, path, sha) = project()?;
+    let repo = Repository::inspect(&path)?;
+    let config = path.join(".git/config");
+    let original = fs::read(&config)?;
+    assert_eq!(repo.head("main")?, sha);
+
+    // A benign non-default config is still accepted by Git's parser.
+    let mut benign = original.clone();
+    benign.extend_from_slice(b"\n[user]\n\tname = Synthetic\n");
+    fs::write(&config, benign)?;
+    assert_eq!(repo.head("main")?, sha);
+
+    // Replacing the default config with a different value of exactly the
+    // same length must still revalidate protected keys.
+    fs::write(&config, &original)?;
+    assert_eq!(repo.head("main")?, sha);
+    let mut same_size = b"[CoRe]\n\tWoRkTrEe = .\n#".to_vec();
+    same_size.resize(original.len() - 1, b' ');
+    same_size.push(b'\n');
+    fs::write(&config, same_size)?;
+    assert!(matches!(repo.head("main"), Err(GitError::Unverified)));
+
+    let mut includes = original.clone();
+    includes.extend_from_slice(b"[include]\n\tpath = missing-fixture-config\n");
+    fs::write(&config, includes)?;
+    assert!(matches!(repo.head("main"), Err(GitError::Unverified)));
+    fs::write(&config, original)?;
+    assert_eq!(repo.head("main")?, sha);
+    Ok(())
+}

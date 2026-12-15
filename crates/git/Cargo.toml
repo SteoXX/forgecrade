@@ -19,5 +19,8 @@ tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 file-id = "0.2.3"

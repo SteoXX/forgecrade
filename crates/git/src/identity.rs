@@ -82,6 +82,63 @@ pub(crate) fn regular(path: &Path, max: u64) -> Result<Metadata, GitError> {
     Ok(metadata)
 }
 
+/// Recognize the complete bytes emitted by Git for the Linux Pilot's SHA-1
+/// worktree repository. Any other contents go through Git's normal parser.
+/// Re-read on each validation and require an unchanged, ordinary config file.
+#[cfg(target_os = "linux")]
+pub(crate) fn default_worktree_config(path: &Path, before: &Metadata) -> bool {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    const DEFAULT: &[u8] = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
+
+    fn unchanged(left: &Metadata, right: &Metadata) -> bool {
+        left.is_file()
+            && right.is_file()
+            && left.nlink() == 1
+            && right.nlink() == 1
+            && left.dev() == right.dev()
+            && left.ino() == right.ino()
+            && left.len() == right.len()
+            && left.mode() == right.mode()
+            && left.uid() == right.uid()
+            && left.gid() == right.gid()
+            && left.mtime() == right.mtime()
+            && left.mtime_nsec() == right.mtime_nsec()
+            && left.ctime() == right.ctime()
+            && left.ctime_nsec() == right.ctime_nsec()
+    }
+
+    if before.len() != DEFAULT.len() as u64 {
+        return false;
+    }
+    // A replacement symlink or FIFO between validation and open must never
+    // cause a direct read of another object or block the application thread.
+    let Ok(descriptor) = open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let mut file = File::from(descriptor);
+    if !file
+        .metadata()
+        .is_ok_and(|opened| unchanged(before, &opened))
+    {
+        return false;
+    }
+    let mut bytes = [0; DEFAULT.len()];
+    let mut trailing = [0];
+    file.read_exact(&mut bytes).is_ok()
+        && bytes == DEFAULT
+        && matches!(file.read(&mut trailing), Ok(0))
+        && file.metadata().is_ok_and(|after| unchanged(before, &after))
+        && regular(path, DEFAULT.len() as u64).is_ok_and(|after| unchanged(before, &after))
+}
+
 pub(crate) fn reject_existing(path: &Path) -> Result<(), GitError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(GitError::Unverified),
@@ -130,4 +187,41 @@ fn id(path: &Path) -> Result<(String, String), GitError> {
 pub(crate) fn create_dir(path: &Path) -> Result<(), GitError> {
     forgecrade_platform::private_directory().create(path)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn default_config_probe_refuses_a_replaced_or_shared_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config");
+        fs::write(
+            &path,
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n",
+        )?;
+        let observed = regular(&path, 64 * 1024)?;
+        assert!(default_worktree_config(&path, &observed));
+
+        let alternate = temp.path().join("original");
+        fs::hard_link(&path, &alternate)?;
+        assert!(!default_worktree_config(&path, &observed));
+        fs::remove_file(&path)?;
+        symlink(&alternate, &path)?;
+        assert!(!default_worktree_config(&path, &observed));
+
+        fs::remove_file(&path)?;
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+        assert!(!default_worktree_config(&path, &observed));
+        Ok(())
+    }
 }
