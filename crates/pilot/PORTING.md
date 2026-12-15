@@ -22,7 +22,7 @@ target/release/forgecrade-pilot restore "$root/pilot" "$manifest_digest"
 
 Il ripristino autentica il manifest, ricostruisce un archivio storico privato e lascia inalterato lo stato attivo. Gli archivi e il database sono riservati all'operatore. I percorsi moderni separano `state` da `projects`. La lettura di un registro legacy con identità valida resta possibile via `audit`; l'avvio operativo sul layout precedente richiede una migrazione separata.
 
-`benchmark` misura tre esecuzioni per Atlas, Invoice e Invoice limitato in directory temporanee nuove. `scale` misura separatamente la creazione e la verifica Git in batch del baseline storico del catalogo, con 1.029 file, 32.768 righe e 1.032 oggetti raggiungibili. I tempi riguardano il controllo dell'inventario iniziale. La qualifica del DAG catalogo, della suite finale e del suo confronto M14 richiede le relative prove separate.
+`benchmark` misura tre esecuzioni per Atlas, Invoice e Invoice limitato in directory temporanee nuove. `scale` misura separatamente la creazione e la verifica Git in batch del baseline storico del catalogo, con 1.029 file, 32.768 righe e 1.032 oggetti raggiungibili. I tempi riguardano il controllo dell'inventario iniziale. La qualifica del DAG e il confronto M14 usano il comando dedicato descritto sotto.
 
 ```sh
 cargo test -p forgecrade-pilot --locked
@@ -30,3 +30,31 @@ cargo test -p forgecrade-pilot --locked -- --ignored
 ```
 
 La seconda suite richiede un host Linux in grado di avviare i test confinati. Verifica la conservazione del gate attraverso la riapertura, il rifiuto di uno SHA diverso, la creazione singola della ref approvata, la conservazione dell'indice e delle modifiche locali, e la ricostruzione dell'archivio. I casi ignorati dalla suite generale vanno riportati come tali finché non sono stati eseguiti su un host qualificato.
+
+## Confronto sintetico M14
+
+```sh
+cargo run -p forgecrade-pilot --release --locked -- scale --offline
+cargo test -p forgecrade-pilot --locked --test catalog_cli -- --ignored
+```
+
+Entrambi i bracci creano una copia privata temporanea della stessa base
+Catalog, con una bozza nel checkout e una nota fuori indice. Il comando
+richiede un host Linux con sandbox qualificata. Il braccio `forge-peer` ammette due tentativi concorrenti e richiede QA e
+review. Nel braccio `peer-single` un solo autore
+sintetico modifica gli stessi due file. Ogni candidato viene verificato con
+l'oracolo M14 da 1.024 pagine e 12 controlli, più il test di regressione sul
+candidato e sulla base. Le directory effimere vengono ripulite.
+
+Le due righe JSON riportano base, candidato, digest della suite e qualità.
+Il braccio Forge misura la preparazione del candidato fino al gate, la
+decisione e la riapertura del coordinatore dopo aver scartato l'esito al
+confine del client. Osserva la consegna già registrata e verifica una sola ref
+attribuita. Il braccio singolo misura il tempo dall'avvio dell'autore fino
+all'oracolo e conserva il candidato solo nella propria ref di tentativo.
+
+`reservationOverlapMs` misura gli intervalli fra prenotazioni durevoli e
+relativi esiti. Le scritture Git sono serializzate per integrità. `gateMs`
+comprende anche la qualifica integrata nel gate del profilo Rust. I tempi
+descrivono questi percorsi su uno specifico host. Il comando non avvia servizi
+web, provider reali o inferenze e il confronto non misura il loro costo.

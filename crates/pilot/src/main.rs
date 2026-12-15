@@ -48,8 +48,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         (Some("benchmark"), [_]) => print(benchmark().await?)?,
         (Some("scale"), [_]) => print(scale().await?)?,
+        (Some("scale"), [_, flag]) if flag == "--offline" => {
+            let comparison = forgecrade_pilot::scale_offline().await?;
+            print(comparison.forge)?;
+            print(comparison.solo)?;
+        }
         (Some("seed-catalog"), [_, path]) => print(forgecrade_pilot::seed_catalog(Path::new(path))?)?,
-        _ => return Err("Usage: forgecrade-pilot init|audit|run <directory>, decide <directory> <sha> <approve|reject>, snapshot <directory>, restore <directory> <digest>, benchmark, scale or seed-catalog <empty-directory>".into()),
+        _ => return Err("Usage: forgecrade-pilot init|audit|run <directory>, decide <directory> <sha> <approve|reject>, snapshot <directory>, restore <directory> <digest>, benchmark, scale [--offline] or seed-catalog <empty-directory>".into()),
     }
     Ok(())
 }

@@ -3,6 +3,7 @@
 
 mod audit;
 mod benchmark;
+mod catalog;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -19,6 +20,9 @@ use tokio::sync::Semaphore;
 
 pub use audit::{AttemptAudit, Audit, Event, Limits, Reason, RunAudit, Status};
 pub use benchmark::{BenchmarkCase, BenchmarkReport, ScaleReport, benchmark, scale, seed_catalog};
+pub use catalog::{
+    CatalogComparison, CatalogEvidence, ForgeCatalogArm, SoloCatalogArm, scale_offline,
+};
 
 /// Fixed seed branch of the isolated Pilot profile.
 pub const BRANCH: &str = "pilot-base";
@@ -59,6 +63,8 @@ pub enum PilotError {
     Invoice(#[from] forgecrade_invoice::InvoiceError),
     #[error(transparent)]
     Task(#[from] forgecrade_task::TaskError),
+    #[error(transparent)]
+    Text(#[from] forgecrade_text::TextError),
     #[error(transparent)]
     Archive(#[from] forgecrade_archive::ArchiveError),
     #[error("the Pilot filesystem operation failed")]
