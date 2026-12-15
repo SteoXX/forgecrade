@@ -264,6 +264,9 @@ impl Minutes {
         }
         let repo = self.repo(&history)?;
         verify_draft(&repo, &history)?;
+        if cancel.is_cancelled() {
+            return Err(MinutesError::Interrupted);
+        }
         let implementer = Uuid::new_v4();
         let reviewer = Uuid::new_v4();
         history.events.push(Event::Started {
