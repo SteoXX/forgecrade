@@ -118,10 +118,10 @@ impl Client {
         let _owner = (!control_only)
             .then(|| Instance::acquire(root))
             .transpose()
-            .map_err(|_| AppError::Locked)?;
-        let root = root.canonicalize().map_err(|_| AppError::Locked)?;
-        let _controls = forgecrade_platform::FileLease::invoice_controls(&root, false)
-            .map_err(|_| AppError::Locked)?;
+            .map_err(state_error)?;
+        let root = root.canonicalize().map_err(state_error)?;
+        let _controls =
+            forgecrade_platform::FileLease::invoice_controls(&root, false).map_err(state_error)?;
         let primary = receipts::database(&root)?;
         if control_only && !primary.is_file() {
             return Err(AppError::Stale);

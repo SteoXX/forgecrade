@@ -536,3 +536,23 @@ async fn control_only_cli_shares_a_reserved_wave_with_an_open_desktop() -> TestR
     assert!(!root.join("invoice/repo").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn incomplete_and_legacy_history_never_open_operational_state() -> TestResult {
+    use forgecrade_application::{AppError, Client};
+    for marker in [forgecrade_platform::HISTORY_FENCE, "HISTORY.json"] {
+        let arena = tempfile::tempdir()?;
+        let root = private_state(&arena)?;
+        std::fs::write(root.join(marker), b"1")?;
+        assert!(matches!(
+            Client::open_at(root.clone()).await,
+            Err(AppError::HistoricalState)
+        ));
+        assert_eq!(
+            invoke(&root, &["plan"], None, 2)?["reason"],
+            "historical_state"
+        );
+        assert_eq!(root.read_dir()?.count(), 1);
+    }
+    Ok(())
+}

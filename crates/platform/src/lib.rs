@@ -46,7 +46,33 @@ pub fn private_directory() -> fs::DirBuilder {
     fs::DirBuilder::new()
 }
 
+/// Durable fence installed before any archived entry is materialized.
+pub const HISTORY_FENCE: &str = ".forgecrade-history";
+
+/// A restored workspace can never acquire operational authority.
+#[derive(Debug)]
+pub struct HistoricalState;
+impl std::fmt::Display for HistoricalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Historical state is read only")
+    }
+}
+impl std::error::Error for HistoricalState {}
+
+/// Reject completed legacy restores and interrupted copies before opening locks.
+pub fn require_operational(root: &Path) -> io::Result<()> {
+    for name in [HISTORY_FENCE, "HISTORY.json"] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => return Err(io::Error::other(HistoricalState)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn prepare(root: &Path) -> io::Result<()> {
+    require_operational(root)?;
     if !root.is_absolute() {
         return Err(io::Error::other(
             "expected an absolute application directory",
@@ -63,6 +89,7 @@ pub fn validate_state_directory(root: &Path) -> io::Result<()> {
             "expected an absolute application directory",
         ));
     }
+    require_operational(root)?;
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() {
         return Err(io::Error::other("invalid application directory"));

@@ -26,7 +26,7 @@ impl Client {
     pub async fn archive_capture(&self) -> Result<SnapshotSummary, AppError> {
         self.blocking(|s| {
             let _controls = forgecrade_platform::FileLease::invoice_controls(s.owner.root(), true)
-                .map_err(|_| AppError::Locked)?;
+                .map_err(state_error)?;
             Ok(historical::capture(s.owner.root(), &mut s.store)?)
         })
         .await
@@ -40,9 +40,9 @@ impl Client {
 
     /// Verify a scratch database without activating the current state or consuming receipts.
     pub fn backup_check_at(root: &Path) -> Result<BackupSummary, AppError> {
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let owner = Instance::acquire(root).map_err(state_error)?;
         let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
-            .map_err(|_| AppError::Locked)?;
+            .map_err(state_error)?;
         let scratch = scratch_directory()?;
         let path = copy_primary(owner.root(), scratch.path())?
             .unwrap_or_else(|| scratch.path().join(PRIMARY));
@@ -58,7 +58,7 @@ impl Client {
 
     /// Read and validate Invoice history in a verified scratch copy only.
     pub fn invoice_audit_at(root: &Path) -> Result<Vec<invoice::AuditEntry>, AppError> {
-        forgecrade_platform::validate_state_directory(root).map_err(|_| AppError::Locked)?;
+        forgecrade_platform::validate_state_directory(root).map_err(state_error)?;
         let scratch = scratch_directory()?;
         let primary =
             copy_primary(root, scratch.path())?.unwrap_or_else(|| scratch.path().join(PRIMARY));
@@ -72,9 +72,9 @@ impl Client {
 
     /// Capture state through a verified journal copy with the desktop session closed.
     pub fn archive_capture_at(root: &Path) -> Result<SnapshotSummary, AppError> {
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let owner = Instance::acquire(root).map_err(state_error)?;
         let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
-            .map_err(|_| AppError::Locked)?;
+            .map_err(state_error)?;
         let scratch = scratch_directory()?;
         let path = copy_primary(owner.root(), scratch.path())?
             .unwrap_or_else(|| scratch.path().join(PRIMARY));
@@ -84,9 +84,9 @@ impl Client {
 
     /// Restore archived history without opening the active database.
     pub fn archive_restore_at(root: &Path, digest: Digest) -> Result<RestoreReport, AppError> {
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let owner = Instance::acquire(root).map_err(state_error)?;
         let _controls = forgecrade_platform::FileLease::invoice_controls(owner.root(), true)
-            .map_err(|_| AppError::Locked)?;
+            .map_err(state_error)?;
         Ok(historical::restore(owner.root(), digest, None)?)
     }
 }
@@ -95,7 +95,7 @@ pub(super) fn inspect_store<T>(
     root: &Path,
     inspect: impl FnOnce(Option<&mut Store>) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    forgecrade_platform::validate_state_directory(root).map_err(|_| AppError::Locked)?;
+    forgecrade_platform::validate_state_directory(root).map_err(state_error)?;
     let scratch = scratch_directory()?;
     match copy_primary(root, scratch.path())? {
         Some(path) => inspect(Some(&mut Store::open(&path)?)),

@@ -33,6 +33,7 @@ Usage
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Refusal {
+    HistoricalState,
     FullArchiveRequired,
     InvalidInput,
     OutsideFixture,
@@ -48,6 +49,7 @@ impl From<AppError> for Refusal {
     fn from(error: AppError) -> Self {
         match error {
             AppError::FullArchiveRequired => Self::FullArchiveRequired,
+            AppError::HistoricalState => Self::HistoricalState,
             AppError::Locked => Self::StateUnavailable,
             AppError::Storage => Self::Storage,
             AppError::Stale => Self::StaleDecision,

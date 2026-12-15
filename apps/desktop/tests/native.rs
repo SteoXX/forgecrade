@@ -953,7 +953,21 @@ fn native_inert_restore() -> TestResult<()> {
     assert_eq!(copies.len(), 1);
     let copy = copies[0].path();
     assert!(copy.join("HISTORY.json").is_file());
-    assert!(runtime.block_on(Client::open_at(copy)).is_err());
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700))?;
+    assert!(copy.join(forgecrade_platform::HISTORY_FENCE).is_file());
+    let names = || -> io::Result<std::collections::BTreeSet<_>> {
+        fs::read_dir(&copy)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect()
+    };
+    let files = names()?;
+    assert!(matches!(
+        runtime.block_on(Client::open_at(copy.clone())),
+        Err(forgecrade_application::AppError::HistoricalState)
+    ));
+    assert_eq!(names()?, files);
+    assert!(!copy.join("desktop.lock").exists());
     let client = runtime.block_on(Client::open_at(state))?;
     assert_eq!(runtime.block_on(client.atlas_workspace())?, before);
     Ok(())

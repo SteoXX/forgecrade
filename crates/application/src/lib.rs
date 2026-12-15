@@ -130,6 +130,9 @@ pub struct Snapshot {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AppError {
+    /// Historical or partially materialized state is never an operational profile.
+    #[error("Copia storica in sola lettura. Usa il profilo originale per le operazioni.")]
+    HistoricalState,
     /// Exclusive ownership or the private data directory is unavailable.
     #[error("Archivio privato non disponibile. Verifica i permessi o chiudi l’altra istanza.")]
     Locked,
@@ -188,6 +191,17 @@ fn now() -> Result<u64, AppError> {
         .ok_or(AppError::Storage)
 }
 
+fn state_error(error: std::io::Error) -> AppError {
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<forgecrade_platform::HistoricalState>())
+    {
+        AppError::HistoricalState
+    } else {
+        AppError::Locked
+    }
+}
+
 struct Session {
     owner: Instance,
     database: PathBuf,
@@ -238,13 +252,13 @@ impl Client {
 
     /// Open native private storage without searching the user's project directories.
     pub async fn open() -> Result<Self, AppError> {
-        Self::open_at(forgecrade_platform::data_root().map_err(|_| AppError::Locked)?).await
+        Self::open_at(forgecrade_platform::data_root().map_err(state_error)?).await
     }
 
     /// Open one specific application root, also used for isolated end-to-end testing.
     pub async fn open_at(root: PathBuf) -> Result<Self, AppError> {
         let (mut session, text, invoice_supported) = tokio::task::spawn_blocking(move || {
-            let owner = Instance::acquire(&root).map_err(|_| AppError::Locked)?;
+            let owner = Instance::acquire(&root).map_err(state_error)?;
             let root = owner.root().to_path_buf();
             let database = receipts::database(&root)?;
             let mut store = Store::open(&database)?;

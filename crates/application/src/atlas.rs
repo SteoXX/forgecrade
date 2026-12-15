@@ -167,7 +167,7 @@ impl Client {
         if decision.project_id != PROJECT {
             return Err(AppError::Stale);
         }
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let owner = Instance::acquire(root).map_err(state_error)?;
         let database = receipts::database(owner.root())?;
         if !archive::regular_present(&database)? {
             return Err(AppError::Stale);
@@ -195,7 +195,7 @@ impl Client {
 
     /// Initialize only the synthetic Atlas bank under the exclusive writer lease.
     pub fn atlas_seed_at(root: &Path) -> Result<FixtureProjection, AppError> {
-        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let owner = Instance::acquire(root).map_err(state_error)?;
         let mut store = Store::open(&receipts::database(owner.root())?)?;
         seed(owner.root(), &mut store)
     }

@@ -154,6 +154,7 @@ impl Manifest {
 /// locks. It refuses to omit unfinished sidecar receipts waiting to reach SQLite.
 pub fn capture(root: &Path, store: &mut Store) -> Result<SnapshotSummary> {
     let root = canonical(root)?;
+    forgecrade_platform::require_operational(&root)?;
     refuse_pending_sidecars(&root)?;
     let _archive = exclusive(&root.join(".archive-owner"))?;
     let _legacy = lock_directory(&root)?;
@@ -262,6 +263,7 @@ pub fn capture(root: &Path, store: &mut Store) -> Result<SnapshotSummary> {
 /// snapshots containing any other root. The live state is never written.
 pub fn restore(root: &Path, id: Digest, scope: Option<Digest>) -> Result<RestoreReport> {
     let root = canonical(root)?;
+    forgecrade_platform::require_operational(&root)?;
     let _lock = exclusive(&root.join(".archive-owner"))?;
     let archives = canonical(&root.join("snapshots"))?;
     let area = canonical(&archives.join(id.as_str()))?;
@@ -298,6 +300,9 @@ pub fn restore(root: &Path, id: Digest, scope: Option<Digest>) -> Result<Restore
     let stage = tempfile::Builder::new()
         .prefix("restore-")
         .tempdir_in(&restored)?;
+    write_new(&stage.path().join(forgecrade_platform::HISTORY_FENCE), b"1")?;
+    sync_dir(stage.path())?;
+    sync_dir(&restored)?;
     let counts = materialize(stage.path(), &manifest, &files, scope)?;
     let report = RestoreReport {
         version: manifest.version,
