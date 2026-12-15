@@ -9,7 +9,7 @@ use forgecrade_t3::{
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-const USAGE: &str = "Usage: forgecrade-t3-check --bundle <directory> [--profile all|m2|invoice]";
+const USAGE: &str = "Usage: forgecrade-t3-check --bundle <directory> [--profile all|m2|invoice] | --stock-bin <directory>";
 
 struct Options {
     bundle: PathBuf,
@@ -62,6 +62,7 @@ impl Report {
 enum Invocation {
     Help,
     Run(Options),
+    Stock(PathBuf),
 }
 
 fn parse<I: Iterator<Item = OsString>>(mut args: I) -> Result<Invocation, Failure> {
@@ -77,6 +78,16 @@ fn parse<I: Iterator<Item = OsString>>(mut args: I) -> Result<Invocation, Failur
                 if bundle.is_none() && profiles.is_none() && args.next().is_none() =>
             {
                 return Ok(Invocation::Help);
+            }
+            Some("--stock-bin") if bundle.is_none() && profiles.is_none() => {
+                let path = args.next().ok_or_else(bad_args)?;
+                if path.is_empty()
+                    || path.as_encoded_bytes().starts_with(b"-")
+                    || args.next().is_some()
+                {
+                    return Err(bad_args());
+                }
+                return Ok(Invocation::Stock(path.into()));
             }
             Some("--bundle") if bundle.is_none() => {
                 let path = args.next().ok_or_else(bad_args)?;
@@ -106,12 +117,12 @@ fn parse<I: Iterator<Item = OsString>>(mut args: I) -> Result<Invocation, Failur
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let options = match parse(std::env::args_os().skip(1)) {
+    let invocation = match parse(std::env::args_os().skip(1)) {
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        Ok(Invocation::Run(options)) => options,
+        Ok(other) => other,
         Err(failure) => return Report::failure(failure).emit(2),
     };
     let cancel = CancellationToken::new();
@@ -121,6 +132,24 @@ async fn main() -> ExitCode {
             interrupt.cancel();
         }
     });
+    let options = match invocation {
+        Invocation::Run(options) => options,
+        Invocation::Stock(bin) => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let result = forgecrade_t3::check_stock_codex(bin, &cancel).await;
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let result: Result<(), forgecrade_t3::ProviderError> = {
+                let _ = bin;
+                Err(forgecrade_t3::ProviderError::Unavailable)
+            };
+            task.abort();
+            let report = serde_json::json!({"version":1,"network":"offline","profile":"stock-stdio","release":"0.177.1","turns":0,
+                "status":if result.is_ok(){"passed"}else{"failed"},"failure":result.as_ref().err().map(ToString::to_string)});
+            println!("{report}");
+            return ExitCode::from(u8::from(result.is_err()));
+        }
+        Invocation::Help => return ExitCode::SUCCESS,
+    };
     let checker = match OfflineCheck::prepare(options.bundle, &cancel).await {
         Ok(checker) => checker,
         Err(error) => {

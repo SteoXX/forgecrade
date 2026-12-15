@@ -12,6 +12,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_arch = "x86_64")]
+#[path = "stock.rs"]
+pub(crate) mod stock;
 use rustix::fs::{CWD, Dir, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;

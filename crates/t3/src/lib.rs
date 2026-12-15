@@ -546,6 +546,8 @@ mod broker;
 mod bundle;
 #[cfg(target_os = "linux")]
 pub use bundle::VerifiedBundle;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use bundle::stock::check_stock_codex;
 #[cfg(target_os = "linux")]
 mod fixture;
 #[cfg(target_os = "linux")]
