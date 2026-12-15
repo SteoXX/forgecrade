@@ -7,6 +7,7 @@ mod archive;
 mod demo;
 mod invoice;
 mod minutes;
+mod pilot;
 mod projects;
 mod t3;
 mod task;
@@ -157,6 +158,7 @@ fn App() -> Element {
     let mut demo_search = use_signal(|| 0u64);
     let minutes_work = use_signal(|| false);
     let task_work = use_signal(|| false);
+    let pilot_work = use_signal(|| false);
     let t3_work = use_signal(|| false);
     let archive_work = use_context_provider(|| Signal::new(false));
     let mut fixtures_seen = use_signal(|| false);
@@ -224,6 +226,7 @@ fn App() -> Element {
             || *invoice_control.peek()
             || *task_work.peek()
             || *minutes_work.peek()
+            || *pilot_work.peek()
             || *t3_work.peek()
             || *archive_work.peek();
         if busy {
@@ -255,6 +258,7 @@ fn App() -> Element {
             || invoice_control()
             || minutes_work()
             || task_work()
+            || pilot_work()
             || t3_work()
             || archive_work();
         closable_window.set_closable(!working);
@@ -414,7 +418,7 @@ fn App() -> Element {
                 }
                 if fixtures_seen() {
                     div { hidden: active != Screen::Invoice,
-                        Fixtures { client, invoice_work, invoice_control, minutes_work, task_work, t3_work }
+                        Fixtures { client, invoice_work, invoice_control, minutes_work, task_work, t3_work, pilot_work }
                     }
                 }
                 if workspace_seen() {
@@ -529,6 +533,7 @@ enum FixturePage {
     Archive,
     Minutes,
     T3,
+    Pilot,
 }
 
 #[component]
@@ -539,10 +544,12 @@ fn Fixtures(
     minutes_work: Signal<bool>,
     task_work: Signal<bool>,
     t3_work: Signal<bool>,
+    pilot_work: Signal<bool>,
 ) -> Element {
     let mut current = use_signal(|| FixturePage::Invoice);
     let mut show_task = use_signal(|| false);
     let mut show_archive = use_signal(|| false);
+    let mut show_pilot = use_signal(|| false);
     let mut show_minutes = use_signal(|| false);
     let page = current();
     rsx! {
@@ -572,9 +579,17 @@ fn Fixtures(
                 onclick: move |_| current.set(FixturePage::T3),
                 Icon { glyph: Glyph::Terminal } "T3 Code"
             }
+            button {
+                r#type: "button", aria_pressed: page == FixturePage::Pilot,
+                onclick: move |_| { show_pilot.set(true); current.set(FixturePage::Pilot); },
+                Icon { glyph: Glyph::Branch } "Pilot"
+            }
         }
         div { hidden: page != FixturePage::Invoice, invoice::Invoice { client, working: invoice_work, control_pending: invoice_control } }
         div { hidden: page != FixturePage::T3, t3::RuntimeCheck { client, working: t3_work } }
+        if show_pilot() {
+            div { hidden: page != FixturePage::Pilot, pilot::PilotFixture { activity: pilot_work } }
+        }
         if show_task() {
             div { hidden: page != FixturePage::Task, task::Task { client, working: task_work } }
         }

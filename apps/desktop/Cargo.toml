@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 forgecrade-application.workspace = true
+forgecrade-pilot.workspace = true
 arboard.workspace = true
 dioxus.workspace = true
 rfd.workspace = true

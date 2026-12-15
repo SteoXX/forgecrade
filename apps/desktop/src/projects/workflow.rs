@@ -7,7 +7,14 @@ use forgecrade_application::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::ShaLine;
+use super::{ProjectMode, ShaLine};
+
+/// One exact project and run lookup bound to the mounted workspace.
+pub(crate) struct DiffRequest {
+    pub(crate) project: ProjectId,
+    pub(crate) run: RunId,
+    pub(crate) reply: tokio::sync::oneshot::Sender<Option<String>>,
+}
 use crate::visual::{Badge, Glyph, Icon};
 
 pub(super) fn proposal(
@@ -71,11 +78,12 @@ pub(super) fn render(
     base: Sha,
     disabled: bool,
     control_enabled: bool,
-    project: ProjectId,
+    source: (ProjectId, ProjectMode),
     on_action: Callback<Command>,
 ) -> Element {
+    let (project, mode) = source;
     let (label, tone) = workflow_label(flow.phase);
-    let mode = match flow.mode {
+    let mode_label = match flow.mode {
         WorkMode::Local => "Worker locali",
         WorkMode::T3 => "T3 Code",
     };
@@ -86,7 +94,7 @@ pub(super) fn render(
                 Badge { label, tone }
             }
             div { class: "actions muted meta",
-                span { "{mode} · {flow.attempts.len()} tentativi prenotati" }
+                span { "{mode_label} · {flow.attempts.len()} tentativi prenotati" }
                 ShaLine { value: base.to_string(), label: "Base" }
             }
             if let Some(reason) = flow.reason() {
@@ -110,6 +118,7 @@ pub(super) fn render(
                         project,
                         run,
                         gate,
+                        mode,
                         disabled: disabled || flow.phase != ApprovalPhase::Gate(gate),
                         on_action,
                     }
@@ -125,10 +134,14 @@ fn Candidate(
     project: ProjectId,
     run: RunId,
     gate: WorkGate,
+    mode: ProjectMode,
     disabled: bool,
     on_action: Callback<Command>,
 ) -> Element {
-    let source = use_context::<Signal<Option<Client>>>();
+    let standard = match mode {
+        ProjectMode::Standard => try_consume_context::<Signal<Option<Client>>>(),
+        ProjectMode::Pilot(_) => None,
+    };
     let mut diff = use_signal(DiffState::default);
     let mut clock = use_signal(now);
     let _ = use_future(move || async move {
@@ -152,14 +165,21 @@ fn Candidate(
                 disabled: matches!(*diff.read(), DiffState::Checking),
                 onclick: move |_| async move {
                     diff.set(DiffState::Checking);
-                    let client = source.peek().clone();
-                    diff.set(match client {
-                        Some(client) => match client.candidate_diff(project, run).await {
-                            Ok(Some(diff)) => DiffState::Ready(diff),
-                            _ => DiffState::Unavailable,
-                        },
-                        None => DiffState::Unavailable,
-                    });
+                    let result = match mode {
+                        ProjectMode::Pilot(reader) => {
+                            let (reply, result) = tokio::sync::oneshot::channel();
+                            reader.call(DiffRequest { project, run, reply });
+                            result.await.ok().flatten()
+                        }
+                        ProjectMode::Standard => {
+                            let client = standard.and_then(|source| source.peek().clone());
+                            match client {
+                                Some(client) => client.candidate_diff(project, run).await.ok().flatten(),
+                                None => None,
+                            }
+                        }
+                    };
+                    diff.set(result.map_or(DiffState::Unavailable, DiffState::Ready));
                 },
                 Icon { glyph: Glyph::File } "Diff del candidato"
             }

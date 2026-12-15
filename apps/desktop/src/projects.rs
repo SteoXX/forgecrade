@@ -14,6 +14,56 @@ use crate::{ProjectScope, Request};
 
 pub(crate) mod workflow;
 
+#[derive(Clone, Copy, PartialEq, Default)]
+enum ProjectMode {
+    #[default]
+    Standard,
+    Pilot(Callback<workflow::DiffRequest>),
+}
+
+impl ProjectMode {
+    fn is_pilot(self) -> bool {
+        matches!(self, Self::Pilot(_))
+    }
+}
+
+/// Renders the shared intake and execution controls for the single verified Pilot project.
+pub(crate) fn render_pilot(
+    state: &Snapshot,
+    send: Callback<Request>,
+    healthy: bool,
+    control_enabled: bool,
+    read_diff: Callback<workflow::DiffRequest>,
+) -> Element {
+    let Some(view) = state.selected.as_ref() else {
+        return rsx! {};
+    };
+    let branches: Vec<_> = state
+        .branches
+        .iter()
+        .filter(|branch| {
+            branch.branch.as_str() == forgecrade_pilot::BRANCH
+                && branch.sha.as_str() == forgecrade_pilot::BASE
+        })
+        .cloned()
+        .collect();
+    let disabled = !healthy || branches.is_empty();
+    rsx! {
+        section { class: "projects", aria_label: "Progetto sintetico Pilot",
+            Project {
+                key: "{view.id}",
+                view: view.clone(),
+                branches,
+                checks_available: state.checks_available,
+                control_enabled,
+                disabled,
+                mode: ProjectMode::Pilot(read_diff),
+                send,
+            }
+        }
+    }
+}
+
 pub(crate) fn render(
     state: &Snapshot,
     send: Callback<Request>,
@@ -130,7 +180,7 @@ fn Restore(send: Callback<Request>, disabled: bool) -> Element {
     let mut invalid = use_signal(|| false);
     rsx! {
         details { class: "restore",
-            summary { "Ripristina una copia storica" }
+            summary { "Verifica una copia SQLite" }
             form {
                 class: "form",
                 onsubmit: move |event: FormEvent| async move {
@@ -151,7 +201,7 @@ fn Restore(send: Callback<Request>, disabled: bool) -> Element {
                         send.call(Request::global(Command::Restore { source: file.path().to_path_buf(), digest }));
                     }
                 },
-                p { class: "muted", "Il ripristino verifica e crea una copia separata. Il registro attivo resta disponibile." }
+                p { class: "muted", "La verifica usa una copia temporanea, poi la elimina. Il registro attivo resta invariato." }
                 label {
                     "Impronta SHA-256 del backup"
                     input {
@@ -165,7 +215,7 @@ fn Restore(send: Callback<Request>, disabled: bool) -> Element {
                 if invalid() {
                     p { class: "warning", role: "alert", "Inserisci 64 cifre esadecimali minuscole." }
                 }
-                button { class: "btn outline", r#type: "submit", disabled, "Ripristina separatamente" }
+                button { class: "btn outline", r#type: "submit", disabled, "Verifica copia" }
             }
         }
     }
@@ -229,6 +279,7 @@ fn Project(
     control_enabled: bool,
     disabled: bool,
     send: Callback<Request>,
+    #[props(default)] mode: ProjectMode,
 ) -> Element {
     let mut draft_profile = use_signal(|| None::<(Profile, Profile)>);
     let mut active_run = use_signal(|| view.runs.first().map(|run| run.id));
@@ -243,6 +294,8 @@ fn Project(
         .unwrap_or(view.profile);
     let show_intake = adding().is_some_and(|count| count >= view.runs.len());
     let run_count = view.runs.len();
+    let request_limit = forgecrade_pilot::REQUESTS;
+    let allow_start = !mode.is_pilot() || run_count < request_limit;
     let current = active_run()
         .and_then(|id| view.runs.iter().find(|run| run.id == id))
         .or_else(|| view.runs.first());
@@ -254,6 +307,9 @@ fn Project(
                 div {
                     div { class: "eyebrow active", Icon { glyph: Glyph::Folder } "Repository locale" }
                     h2 { "{view.name}" }
+                    if mode.is_pilot() {
+                        p { class: "muted", "{run_count} / {request_limit} richieste" }
+                    }
                 }
                 div { class: "actions",
                     if !view.runs.is_empty() {
@@ -274,7 +330,7 @@ fn Project(
                             }
                         }
                         button {
-                            class: "btn outline", r#type: "button", disabled,
+                            class: "btn outline", r#type: "button", disabled: disabled || !allow_start,
                             onclick: move |_| adding.set(Some(run_count)),
                             Icon { glyph: Glyph::Plus } "Nuova richiesta"
                         }
@@ -293,13 +349,17 @@ fn Project(
                             disabled,
                             value: profile_value(profile),
                             onchange: move |event| {
-                                if let Some(choice) = read_profile(&event.value()) {
+                                if let Some(choice) = read_profile(&event.value())
+                                    && (!mode.is_pilot() || choice != Profile::Build)
+                                {
                                     draft_profile.set(Some((view.profile, choice)));
                                 }
                             },
                             option { value: "intake", "Solo raccolta della richiesta" }
                             option { value: "test", "Verifica con test" }
-                            option { value: "build", "Verifica con build" }
+                            if !mode.is_pilot() {
+                                option { value: "build", "Verifica con build" }
+                            }
                         }
                     }
                     button {
@@ -327,7 +387,7 @@ fn Project(
             } else if !checks_available {
                 p { class: "notice warning", "L'isolamento richiesto per eseguire controlli locali non è disponibile. Puoi registrare e consultare le richieste." }
             }
-            if show_intake && branch_available {
+            if show_intake && branch_available && allow_start {
                 Intake {
                     branches,
                     disabled,
@@ -345,6 +405,7 @@ fn Project(
                     checks_available,
                     control_enabled,
                     scope,
+                    mode,
                     on_action: move |command| send.call(Request::project(scope, command)),
                 }
             } else if !branch_available {
@@ -538,6 +599,7 @@ fn Run(
     checks_available: bool,
     control_enabled: bool,
     scope: ProjectScope,
+    mode: ProjectMode,
     on_action: Callback<Command>,
 ) -> Element {
     let id = run.id;
@@ -613,7 +675,7 @@ fn Run(
                 if run.planning.is_none() {
                     Suggest { disabled, run_id: id, on_action }
                 }
-                Compose { disabled, run_id: id, on_action }
+                Compose { disabled, run_id: id, pilot: mode.is_pilot(), on_action }
             }
             if let Some(planning) = &run.planning {
                 if let Some(issue) = planning.issue {
@@ -635,7 +697,7 @@ fn Run(
                 {workflow::proposal(plan, run.workflow.is_none() && checks_available && !disabled && run.status == IntakeStatus::Ready, id, confirmation, on_action)}
             }
             if let Some(flow) = &run.workflow {
-                {workflow::render(flow, id, run.sha, disabled, control_enabled, scope.id, on_action)}
+                {workflow::render(flow, id, run.sha, disabled, control_enabled, (scope.id, mode), on_action)}
             }
         }
     }
@@ -662,7 +724,7 @@ fn Suggest(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Eleme
 }
 
 #[component]
-fn Compose(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Element {
+fn Compose(disabled: bool, run_id: RunId, pilot: bool, on_action: Callback<Command>) -> Element {
     rsx! {
         details { class: "compose",
             summary { "Composizione del piano · Profilo Testo" }
@@ -683,7 +745,7 @@ fn Compose(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Eleme
                     };
                     let files = match field(&fields, "files") {
                         "index" => vec![WorkFile::Index, WorkFile::IndexTest],
-                        "label" => vec![WorkFile::Label, WorkFile::LabelTest],
+                        "label" if !pilot => vec![WorkFile::Label, WorkFile::LabelTest],
                         _ => vec![],
                     };
                     let selection = TextSelection {
@@ -719,7 +781,9 @@ fn Compose(disabled: bool, run_id: RunId, on_action: Callback<Command>) -> Eleme
                         select { name: "files",
                             option { value: "", "Seleziona una coppia" }
                             option { value: "index", "index.mjs e index.test.mjs" }
-                            option { value: "label", "label.mjs e label.test.mjs" }
+                            if !pilot {
+                                option { value: "label", "label.mjs e label.test.mjs" }
+                            }
                         }
                     }
                     small { class: "muted", id: "sample-format", "Fino a 80 caratteri. Usa lettere latine, cifre, spazi e trattini." }
