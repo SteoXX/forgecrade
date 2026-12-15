@@ -10,6 +10,22 @@ const visible = el => el && el.getClientRects().length > 0
 const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
 const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
 setInterval(() => {
+    const authorizeInvoice=button('Avvia Invoice T3 offline')
+    if (authorizeInvoice && !authorizeInvoice.disabled && !seen.has('authorize-invoice')) {
+        authorizeInvoice.focus()
+        report('authorize-invoice')
+    }
+    const invoiceApprove=button('Approva integrazione')
+    if (invoiceApprove && document.body.textContent.includes('Invoice Toy / T3')) {
+        if (!seen.has('invoice-ready')) {
+            button('Diff e test').focus()
+            report('invoice-ready')
+        }
+        if (!invoiceApprove.disabled && !seen.has('invoice-confirm')) {
+            invoiceApprove.focus()
+            report('invoice-confirm')
+        }
+    }
     const queue = button('Inbox ')
     if (/*inbox*/false && queue) {
         if (queue.textContent.includes('Inbox 1') && queue.getAttribute('aria-pressed') !== 'true') queue.click()

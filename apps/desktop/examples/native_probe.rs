@@ -76,6 +76,9 @@ fn Probe() -> Element {
             if matches!(
                 stage.as_str(),
                 "review"
+                    | "authorize-invoice"
+                    | "invoice-ready"
+                    | "invoice-confirm"
                     | "uncertain"
                     | "recovered"
                     | "expired"

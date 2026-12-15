@@ -1214,34 +1214,13 @@ fn submit_offline(
     let dialog = wait_for("T3 selection", || {
         display.visible_window(chooser.child.id(), "^Autorizza un turno offline")
     })?;
-    thread::sleep(Duration::from_millis(400));
-    display.focus_and_key(dialog, "alt+Home")?;
-    thread::sleep(Duration::from_millis(400));
-    display.focus_and_key(dialog, "ctrl+l")?;
-    display.focus_and_key(dialog, "ctrl+a")?;
-    thread::sleep(Duration::from_millis(200));
-    let path = format!("{}/", bundle.to_str().ok_or("bundle encoding")?);
-    assert!(
-        display
-            .xdotool(&["type", "--clearmodifiers", "--delay", "5", "--", &path])?
-            .status
-            .success()
-    );
-    thread::sleep(Duration::from_millis(700));
-    display.focus_and_key(dialog, "Return")?;
-    thread::sleep(Duration::from_millis(650));
-    if display
-        .visible_window(chooser.child.id(), "^Autorizza un turno offline")?
-        .is_some()
-    {
-        display.focus_and_key(dialog, "alt+o")?;
-    }
-    wait_for("chooser closed", || {
-        Ok(display
-            .visible_window(chooser.child.id(), "^Autorizza un turno offline")?
-            .is_none()
-            .then_some(()))
-    })?;
+    select_directory(
+        display,
+        dialog,
+        chooser.child.id(),
+        "^Autorizza un turno offline",
+        bundle,
+    )?;
     let until = Instant::now() + Duration::from_secs(180);
     while !root.join(expected).exists() {
         chooser.running()?;
@@ -1400,5 +1379,106 @@ fn native_invoice_historical_runtime_is_observational() -> TestResult<()> {
     desktop.stop()?;
     assert_eq!(Store::open(&db)?.invoice_events::<PlanEvent>()?, events);
     assert!(!state.join("invoice/repo").exists());
+    Ok(())
+}
+
+fn select_directory(
+    display: &IsolatedDisplay,
+    dialog: u32,
+    pid: u32,
+    title: &str,
+    bundle: &Path,
+) -> TestResult<()> {
+    thread::sleep(Duration::from_millis(400));
+    display.focus_and_key(dialog, "alt+Home")?;
+    thread::sleep(Duration::from_millis(400));
+    display.focus_and_key(dialog, "ctrl+l")?;
+    display.focus_and_key(dialog, "ctrl+a")?;
+    thread::sleep(Duration::from_millis(200));
+    let path = format!("{}/", bundle.to_str().ok_or("bundle encoding")?);
+    assert!(
+        display
+            .xdotool(&["type", "--clearmodifiers", "--delay", "5", "--", &path])?
+            .status
+            .success()
+    );
+    thread::sleep(Duration::from_millis(700));
+    display.focus_and_key(dialog, "Return")?;
+    thread::sleep(Duration::from_millis(650));
+    if display.visible_window(pid, title)?.is_some() {
+        display.focus_and_key(dialog, "alt+o")?;
+    }
+    wait_for("chooser closed", || {
+        Ok(display.visible_window(pid, title)?.is_none().then_some(()))
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned T3 0.1.16, Linux sandbox, private Xvfb and native_probe"]
+fn sandbox_invoice_reopens_networkless_candidate() -> TestResult<()> {
+    use forgecrade_application::invoice::{Invoice, Status};
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
+    let display = IsolatedDisplay::start(root)?;
+    let state = root.join("data/forgecrade/state");
+    let fixture = Invoice::open(&state.join("forgecrade.sqlite"), &state.join("invoice"))?;
+    let mut desktop = Desktop::launch(&display, root, Some("invoice"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    observed(&mut desktop, root, "authorize-invoice")?;
+    display.focus_and_key(window, "Return")?;
+    let consent = wait_for("invoice consent", || {
+        display.visible_window(desktop.child.id(), "^Autorizza Invoice T3 offline")
+    })?;
+    display.focus_and_key(consent, "alt+y")?;
+    let title = "^Seleziona T3 Code 0.1.16 per Invoice";
+    let dialog = wait_for("bundle", || {
+        display.visible_window(desktop.child.id(), title)
+    })?;
+    select_directory(&display, dialog, desktop.child.id(), title, &bundle)?;
+    let until = Instant::now() + Duration::from_secs(180);
+    while !root.join("invoice-ready").exists() {
+        desktop.running()?;
+        if Instant::now() >= until {
+            return Err("invoice gate timeout".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let gate = fixture.snapshot()?.ok_or("gate")?;
+    assert_eq!(gate.status, Status::AwaitingApproval);
+    assert_eq!(gate.turns, 4);
+    let audit = fixture.audit()?;
+    desktop.stop()?;
+    fs::remove_file(root.join("invoice-ready"))?;
+    let mut desktop = Desktop::launch(&display, root, Some("invoice"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    observed(&mut desktop, root, "invoice-ready")?;
+    assert_eq!(fixture.audit()?, audit);
+    display.focus_and_key(window, "Return")?;
+    observed(&mut desktop, root, "invoice-confirm")?;
+    display.focus_and_key(window, "Return")?;
+    let approve = wait_for("invoice approval", || {
+        display.visible_window(desktop.child.id(), "^Integra la fattura")
+    })?;
+    display.focus_and_key(approve, "alt+y")?;
+    let until = Instant::now() + Duration::from_secs(180);
+    loop {
+        desktop.running()?;
+        let current = fixture.snapshot()?.ok_or("missing")?;
+        if current.status == Status::Integrated {
+            assert_eq!(current.turns, 4);
+            assert_eq!(current.reviews, gate.reviews);
+            assert_eq!(current.integrated_sha, gate.candidate.map(|c| c.sha));
+            break;
+        }
+        if Instant::now() >= until {
+            return Err("integration timeout".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    desktop.stop()?;
     Ok(())
 }
