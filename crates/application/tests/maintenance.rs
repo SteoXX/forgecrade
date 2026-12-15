@@ -712,7 +712,18 @@ async fn reopen_continues_only_the_unconsumed_invoice_resume() -> TestResult {
     let resume = Control::new(paused.seed.run, ControlAction::Resume);
     fixture.control(resume)?;
     let client = Client::open_at(root.clone()).await?;
-    let gate = client.invoice_snapshot().await?.ok_or("gate")?;
+    let gate = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let current = client.invoice_snapshot().await.unwrap().unwrap();
+            assert_eq!(current.seed.run, paused.seed.run);
+            if current.status == Status::AwaitingApproval {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(gate.turns, 5);
     assert_eq!(gate.status, Status::AwaitingApproval);
     let events = fixture.audit()?;
     assert_eq!(client.invoice_control(resume).await?, Some(gate.clone()));

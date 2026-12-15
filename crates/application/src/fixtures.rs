@@ -82,17 +82,44 @@ impl Client {
             .await
     }
 
+    pub(super) fn resume_invoice(&self) {
+        let session = Arc::clone(&self.session);
+        let cancel = self.cancellation.child_token();
+        let changes = self.changes.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let engine = {
+                    let state = session.lock().map_err(|_| AppError::Storage)?;
+                    Invoice::open(&state.invoice, &state.owner.root().join("invoice"))
+                        .map_err(|_| AppError::Storage)?
+                };
+                engine
+                    .with_cancellation(cancel)
+                    .resume_pending()
+                    .map_err(|_| AppError::Uncertain)
+            })();
+            if result.is_err() {
+                tracing::warn!("invoice resume requires reconciliation");
+            }
+            changes.send_modify(|n| *n = n.wrapping_add(1));
+        });
+    }
+
     /// Apply a control bound to the fixture run.
     pub async fn invoice_control(&self, command: Control) -> Result<Option<Plan>, AppError> {
-        self.fixture(move |invoice| {
-            let plan = invoice.control(command)?;
-            if command.action == invoice::ControlAction::Resume {
-                invoice.resume_pending()
-            } else {
-                Ok(Some(plan))
-            }
-        })
-        .await
+        let (plan, resume) = self
+            .fixture(move |invoice| {
+                let plan = invoice.control(command)?;
+                Ok((
+                    plan,
+                    command.action == invoice::ControlAction::Resume && invoice.pending_resume()?,
+                ))
+            })
+            .await?;
+        if resume {
+            self.resume_invoice();
+        }
+        Ok(Some(plan))
     }
 
     /// Record a candidate-bound fixture decision.

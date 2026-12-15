@@ -228,6 +228,7 @@ pub struct Client {
     checks: Arc<Semaphore>,
     text: Arc<TextWorkflow>,
     cancellation: CancellationToken,
+    _lifetime: Arc<tokio_util::sync::DropGuard>,
 }
 
 impl Client {
@@ -266,48 +267,56 @@ impl Client {
 
     /// Open one specific application root, also used for isolated end-to-end testing.
     pub async fn open_at(root: PathBuf) -> Result<Self, AppError> {
-        let (mut session, text, invoice_supported) = tokio::task::spawn_blocking(move || {
-            let owner = Instance::acquire(&root).map_err(state_error)?;
-            let root = owner.root().to_path_buf();
-            let database = receipts::database(&root)?;
-            let mut store = Store::open(&database)?;
-            let invoice = fixtures::journal(&root, &database, &store)?;
-            checks::recover(&mut store, &database)?;
-            suggestions::recover(&mut store, &database)?;
-            if invoice::Invoice::execution_supported() {
-                invoice::Invoice::open(&invoice, &root.join("invoice"))
-                    .and_then(|engine| engine.resume_pending())
-                    .map_err(|_| AppError::Uncertain)?;
-            }
-            let text = TextWorkflow::new(database.clone(), root);
-            Ok::<_, AppError>((
-                Session {
-                    owner,
-                    database,
-                    invoice,
-                    rebound_minutes: None,
-                    store,
-                    selected: None,
-                    checks_available: false,
-                    backup: None,
-                    restore: None,
-                },
-                text,
-                invoice::Invoice::execution_supported(),
-            ))
-        })
-        .await
-        .map_err(|_| AppError::Storage)??;
+        let (mut session, text, invoice_supported, resume) =
+            tokio::task::spawn_blocking(move || {
+                let owner = Instance::acquire(&root).map_err(state_error)?;
+                let root = owner.root().to_path_buf();
+                let database = receipts::database(&root)?;
+                let mut store = Store::open(&database)?;
+                let invoice = fixtures::journal(&root, &database, &store)?;
+                checks::recover(&mut store, &database)?;
+                suggestions::recover(&mut store, &database)?;
+                let supported = invoice::Invoice::execution_supported();
+                let resume = supported
+                    && invoice::Invoice::open(&invoice, &root.join("invoice"))
+                        .and_then(|engine| engine.pending_resume())
+                        .map_err(|_| AppError::Uncertain)?;
+                let text = TextWorkflow::new(database.clone(), root);
+                Ok::<_, AppError>((
+                    Session {
+                        owner,
+                        database,
+                        invoice,
+                        rebound_minutes: None,
+                        store,
+                        selected: None,
+                        checks_available: false,
+                        backup: None,
+                        restore: None,
+                    },
+                    text,
+                    supported,
+                    resume,
+                ))
+            })
+            .await
+            .map_err(|_| AppError::Storage)??;
         session.checks_available = forgecrade_runtime::probe_check_support().await;
         tracing::info!(name:"desktop.session.opened", checks_available = session.checks_available);
-        Ok(Self {
+        let cancellation = CancellationToken::new();
+        let client = Self {
             session: Arc::new(Mutex::new(session)),
             invoice_supported,
             text: Arc::new(text),
             checks: Arc::new(Semaphore::new(STANDALONE_CHECKS)),
             changes: watch::channel(0).0,
-            cancellation: CancellationToken::new(),
-        })
+            _lifetime: Arc::new(cancellation.clone().drop_guard()),
+            cancellation,
+        };
+        if resume {
+            client.resume_invoice();
+        }
+        Ok(client)
     }
 
     /// Listen for invalidations. Slow readers coalesce updates and refresh from durable state.

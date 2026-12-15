@@ -367,6 +367,17 @@ impl Invoice {
         Self::required(&change.events)
     }
 
+    /// Is an unconsumed local resume waiting for its session owner?
+    ///
+    /// # Errors
+    /// Refuses inconsistent or unavailable evidence.
+    pub fn pending_resume(&self) -> Result<bool> {
+        let events = journal::load(&self.database)?;
+        Ok(journal::state(&events)?.is_some_and(|plan| plan.seed.runtime.is_none()
+            && plan.status == Status::Running && !plan.paused
+            && matches!(events.last(), Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)))
+    }
+
     /// Continue only a durable resume that has not yet produced a reservation.
     /// A replay after the first subsequent event is observation only.
     ///
