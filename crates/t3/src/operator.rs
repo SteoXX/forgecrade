@@ -483,6 +483,7 @@ mod linux {
             rejected(
                 stage,
                 match error {
+                    ProviderError::StagingBusy => "staging-busy",
                     ProviderError::Scope => "scope-refused",
                     ProviderError::Unavailable => "runtime-unavailable",
                     ProviderError::Protocol => "protocol-incompatible",

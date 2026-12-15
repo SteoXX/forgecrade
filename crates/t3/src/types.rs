@@ -36,6 +36,9 @@ pub enum ProviderError {
     /// The deadline or authorization lease has expired.
     #[error("Provider deadline exceeded")]
     Expired,
+    /// The pinned bundle copy is owned by a different staging operation.
+    #[error("Runtime staging busy")]
+    StagingBusy,
     /// The intent or receipt has changed or is ambiguous.
     #[error("Provider journal conflict")]
     Conflict,

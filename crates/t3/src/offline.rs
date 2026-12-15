@@ -368,7 +368,7 @@ async fn stage_inputs(
         .await
         .map_err(|error| match error {
             BundleError::Capacity => ProviderError::Storage,
-            BundleError::Contended => ProviderError::Conflict,
+            BundleError::Contended => ProviderError::StagingBusy,
             BundleError::Cancelled => ProviderError::Cancelled,
             BundleError::Digest => ProviderError::Protocol,
             BundleError::Unavailable | BundleError::Sidecar => ProviderError::Unavailable,

@@ -48,7 +48,7 @@ impl VerifiedBundle {
             .map_err(|error| match error {
                 BundleError::Cancelled => crate::ProviderError::Cancelled,
                 BundleError::Capacity => crate::ProviderError::Storage,
-                BundleError::Contended => crate::ProviderError::Conflict,
+                BundleError::Contended => crate::ProviderError::StagingBusy,
                 BundleError::Digest => crate::ProviderError::Protocol,
                 BundleError::Unavailable | BundleError::Sidecar => {
                     crate::ProviderError::Unavailable

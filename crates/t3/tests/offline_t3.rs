@@ -289,7 +289,17 @@ mod cases {
         let session = match (left, right) {
             (Ok(owner), Err(ProviderError::Conflict))
             | (Err(ProviderError::Conflict), Ok(owner)) => owner,
-            _ => panic!("a second server acquired the same state"),
+            (left, right) => {
+                let category = |result: Result<OfflineT3Session, ProviderError>| match result {
+                    Ok(_) => "owner".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                panic!(
+                    "unexpected runtime ownership outcomes: left={} right={}",
+                    category(left),
+                    category(right)
+                )
+            }
         };
         assert!(matches!(
             fixture.session().await,

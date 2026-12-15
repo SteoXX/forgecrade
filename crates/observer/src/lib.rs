@@ -50,6 +50,8 @@ pub enum Reason {
     StateBusy,
     /// The source database or its WAL could not be verified and copied.
     SnapshotUnavailable,
+    /// The selected runtime failed its pinned digest check.
+    BundleMismatch,
     /// An eligible paused attempt or required executable is unavailable.
     Unavailable,
     /// The registered source or its recorded provenance changed.
@@ -143,12 +145,15 @@ pub async fn observe_worker_with_bundle(
     {
         return ObserverReport::paused(Reason::Unavailable);
     }
-    let Ok(bundle) = forgecrade_t3::VerifiedBundle::stage(source.to_owned(), &cancel).await else {
-        return ObserverReport::paused(if cancel.is_cancelled() {
-            Reason::Timeout
-        } else {
-            Reason::Unavailable
-        });
+    let bundle = match forgecrade_t3::VerifiedBundle::stage(source.to_owned(), &cancel).await {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            return ObserverReport::paused(if cancel.is_cancelled() {
+                Reason::Timeout
+            } else {
+                staging_reason(error)
+            });
+        }
     };
     let staged = OverlayRuntime {
         t3_binary: bundle.path().join("t3"),
@@ -185,5 +190,32 @@ async fn observe(
     {
         let _ = (request, configuration);
         ObserverReport::paused(Reason::Unavailable)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn staging_reason(error: forgecrade_t3::ProviderError) -> Reason {
+    use forgecrade_t3::ProviderError::*;
+    match error {
+        Cancelled | Expired => Reason::Timeout,
+        Storage => Reason::SnapshotUnavailable,
+        StagingBusy => Reason::StateBusy,
+        Protocol => Reason::BundleMismatch,
+        _ => Reason::Unavailable,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn runtime_staging_preserves_diagnostic_categories() {
+    use forgecrade_t3::ProviderError as E;
+    for (error, reason) in [
+        (E::Storage, Reason::SnapshotUnavailable),
+        (E::StagingBusy, Reason::StateBusy),
+        (E::Protocol, Reason::BundleMismatch),
+        (E::Unavailable, Reason::Unavailable),
+        (E::Cancelled, Reason::Timeout),
+    ] {
+        assert_eq!(staging_reason(error), reason);
     }
 }
