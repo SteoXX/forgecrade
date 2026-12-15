@@ -419,9 +419,8 @@ impl TextWorkflow {
                 sha, mode, plan, ..
             } => {
                 let binding = plan.binding.as_ref().ok_or(TextError::State)?;
-                if *mode != WorkMode::Local
-                    || run.planning.as_ref().is_some_and(|p| p.turn.is_some())
-                {
+                crate::git::verify_planner(&self.state, run)?;
+                if *mode != WorkMode::Local {
                     return Err(TextError::Unavailable);
                 }
                 if run.status != IntakeStatus::Ready

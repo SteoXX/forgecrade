@@ -67,6 +67,14 @@ pub enum TextError {
     Worker(#[from] tokio::task::JoinError),
 }
 
+/// Private evidence for a proposal verified by this installation's offline T3 bridge.
+pub fn planner_proof(
+    state: &std::path::Path,
+    attempt: forgecrade_domain::AttemptId,
+) -> std::path::PathBuf {
+    state.join(format!("t3-proposal-{attempt}.json"))
+}
+
 type Result<T> = std::result::Result<T, TextError>;
 
 /// Classifies the exact committed Text fixture for a manual proposal.

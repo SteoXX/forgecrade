@@ -200,6 +200,13 @@ impl Client {
                 run: run_id,
                 observation,
             };
+            if let ProjectAction::Suggested { observation, .. } = &event
+                && let SuggestionResult::Proposal(proposal) = &observation.result
+                && proposal.turn.is_some()
+            {
+                let proof = forgecrade_text::planner_proof(state.owner.root(), observation.id);
+                receipts::write(&proof, &event)?;
+            }
             receipts::write(&path, &event)?;
             receipts::acknowledge(&mut state.store, root, &path, &event)
         })

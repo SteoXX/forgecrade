@@ -1325,8 +1325,68 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
         .unwrap();
     assert_eq!(after, result);
     assert_eq!(planning_journal(&root).len(), before.len() + 2);
-    assert!(git(&source, &["status", "--porcelain"]).is_empty());
     assert!(git(&source, &["for-each-ref", "refs/forgecrade"]).is_empty());
+    client.acknowledge_window(intent).await.unwrap();
+    let confirm = Confirmation {
+        attempt: plan.id,
+        digest: plan.digest.unwrap(),
+        selection: result.runs[0].selection.clone().unwrap(),
+    };
+    let proof = forgecrade_text::planner_proof(&root, plan.id);
+    let original = fs::read(&proof).unwrap();
+    fs::write(&proof, b"{}").unwrap();
+    assert!(
+        client
+            .execute_for(&after, Command::ConfirmLaunch(id, confirm.clone()))
+            .await
+            .is_err()
+    );
+    fs::write(&proof, original).unwrap();
+    assert_eq!(planning_journal(&root).len(), before.len() + 2);
+    let gated = client
+        .execute_for(&after, Command::ConfirmLaunch(id, confirm))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    let flow = gated.runs[0].workflow.as_ref().unwrap();
+    assert_eq!(flow.mode, WorkMode::Local);
+    let gate = flow.gate().unwrap();
+    let delivered = client
+        .execute_for(&gated, Command::Decide(id, gate, Choice::Approve))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(
+        delivered.runs[0].workflow.as_ref().unwrap().status(),
+        WorkflowStatus::Delivered
+    );
+    drop(client);
+    let reopened = Client::open_at(root.clone()).await.unwrap();
+    assert_eq!(
+        reopened
+            .execute(Command::Select(view.id))
+            .await
+            .unwrap()
+            .selected,
+        Some(delivered)
+    );
+    assert_eq!(
+        planning_journal(&root)
+            .iter()
+            .filter(|event| matches!(event.data, ProjectAction::Suggest { .. }))
+            .count(),
+        1
+    );
+    assert!(git(&source, &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        git(
+            &source,
+            &["for-each-ref", "--format=%(objectname)", "refs/forgecrade"]
+        ),
+        gate.candidate.as_str()
+    );
 }
 
 async fn reserved_t3(dir: &TempDir, at: Option<u64>) -> (PathBuf, ProjectView, ProjectAction) {

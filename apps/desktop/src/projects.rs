@@ -699,6 +699,9 @@ fn Run(
                 }
             }
             if let Some(plan) = &run.proposal {
+                if run.workflow.is_none() && run.planning.as_ref().is_some_and(|p|p.turn.is_some()) {
+                    p { class:"muted", "Proposta T3. La conferma autorizza solo il piano locale, senza altri turni T3." }
+                }
                 {workflow::proposal(plan, run.workflow.is_none() && checks_available && !disabled && run.status == IntakeStatus::Ready, id, confirmation, on_action)}
             }
             if let Some(flow) = &run.workflow {

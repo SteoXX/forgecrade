@@ -86,6 +86,60 @@ fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2], profile: Profile) ->
     Ok(pair)
 }
 
+/// Only locally retained evidence authorizes using a T3 proposal as a local plan.
+pub(crate) fn verify_planner(state: &Path, run: &IntakeRun) -> Result<()> {
+    use forgecrade_domain::{ProjectAction, SuggestionResult, suggestion_digest};
+    let Some(p) = run.planning.as_ref() else {
+        return Ok(());
+    };
+    if p.mode == WorkMode::Local && p.turn.is_none() {
+        return Ok(());
+    }
+    let turn = p.turn.as_ref().ok_or(TextError::Unavailable)?;
+    let path = crate::planner_proof(state, p.id);
+    let meta = path
+        .symlink_metadata()
+        .map_err(|_| TextError::Unavailable)?;
+    if !meta.is_file() || meta.len() > 16384 {
+        return Err(TextError::Unavailable);
+    }
+    let ProjectAction::Suggested {
+        project,
+        run: id,
+        observation,
+    } = serde_json::from_slice(&std::fs::read(path)?)?
+    else {
+        return Err(TextError::State);
+    };
+    let SuggestionResult::Proposal(proposal) = observation.result else {
+        return Err(TextError::State);
+    };
+    let binding = proposal.plan.binding.as_ref().ok_or(TextError::State)?;
+    if p.mode != WorkMode::T3
+        || project != binding.project
+        || id != run.id
+        || binding.run != run.id
+        || p.id != observation.id
+        || p.context != observation.context
+        || p.token != observation.token
+        || !turn.valid()
+        || turn.input_sha != run.sha()
+        || turn.started_at < p.started_at
+        || observation
+            .verified_at
+            .is_none_or(|at| at < turn.completed_at || at >= p.expires_at)
+        || proposal.turn.as_ref() != Some(turn)
+        || proposal.selection != binding.selection
+        || proposal.suggestion.ops != binding.selection.operations
+        || run.proposal.as_ref() != Some(&proposal.plan)
+        || p.digest != Some(proposal.digest)
+        || proposal.digest != suggestion_digest(p, &proposal.plan)?
+    {
+        return Err(TextError::State);
+    }
+    Ok(())
+}
+
 impl WorkRepository {
     pub(crate) fn owned(&self) -> Result<&IsolatedRepository> {
         self.isolated.owned().ok_or(TextError::Unavailable)
@@ -97,6 +151,7 @@ impl WorkRepository {
         run: &IntakeRun,
         profile: Profile,
     ) -> Result<Self> {
+        verify_planner(root.parent().ok_or(TextError::State)?, run)?;
         let run_dir = root.join(run.id.as_str());
         create_private_dir(&run_dir)?;
         let names = spec::names(&binding(run)?.selection)?;
@@ -134,6 +189,7 @@ impl WorkRepository {
         profile: Profile,
     ) -> Result<Self> {
         let names = spec::names(&binding(run)?.selection)?;
+        verify_planner(root.parent().ok_or(TextError::State)?, run)?;
         let isolated = FixtureHistory::inspect(&root.join(run.id.as_str()).join("repo"))?;
         Ok(Self {
             source,
@@ -220,7 +276,7 @@ impl WorkRepository {
     fn verified_paths(&self, run: &IntakeRun, capture: bool) -> Result<Vec<std::path::PathBuf>> {
         let original = self.original(run)?;
         let flow = run.workflow.as_ref().ok_or(TextError::State)?;
-        if flow.mode != WorkMode::Local || run.planning.as_ref().is_some_and(|p| p.turn.is_some()) {
+        if flow.mode != WorkMode::Local {
             return Err(TextError::Unavailable);
         }
         let repo = self.isolated.repository();
