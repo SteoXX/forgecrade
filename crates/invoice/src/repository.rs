@@ -610,6 +610,19 @@ impl Repository {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn prepare_offline(&self, job: &Job, guard: &impl Fn() -> Result<()>) -> Result<()> {
+        self.validate_metadata()?;
+        let path = self.checkout(job);
+        if missing(&path)? {
+            return self.prepare(job, guard);
+        }
+        self.assert_idle()?;
+        let input = self.head(job)?;
+        self.verify_input(job, input)?;
+        verified(clean(&path)?)
+    }
+
     pub(crate) fn prepare(&self, job: &Job, guard: &impl Fn() -> Result<()>) -> Result<()> {
         self.validate_metadata()?;
         self.assert_idle()?;

@@ -66,6 +66,8 @@ pub struct Invoice {
     cancel: CancellationToken,
     #[cfg(test)]
     before_git: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_grant: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 // A live PID alone is not proof that its dispatcher survived a failed write.
@@ -104,6 +106,8 @@ impl Invoice {
             cancel: CancellationToken::new(),
             #[cfg(test)]
             before_git: None,
+            #[cfg(test)]
+            before_grant: None,
         })
     }
 

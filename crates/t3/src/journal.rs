@@ -105,6 +105,101 @@ impl crate::RoleProof {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoiceDispatch {
+    request: crate::RoleRequest,
+    granted: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Journal {
+    fn invoice_state(&self, intent: &TurnIntent) -> Result<Option<InvoiceDispatch>, ProviderError> {
+        let Some(bytes) = read(&self.path(intent, "invoice"))? else {
+            return Ok(None);
+        };
+        let state: InvoiceDispatch =
+            serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+        state.request.validate()?;
+        if state.request.intent() != intent || crate::bridge::file_grants(intent.role())?.is_some()
+        {
+            return Err(ProviderError::Scope);
+        }
+        Ok(Some(state))
+    }
+
+    pub(crate) fn granted(
+        &self,
+        intent: &TurnIntent,
+    ) -> Result<Option<crate::RoleRequest>, ProviderError> {
+        let state = self.invoice_state(intent)?;
+        match state {
+            Some(record) if record.granted => {
+                self.verify_dispatch(intent)?;
+                Ok(Some(record.request))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // Only an explicit unconsumed grant can reopen an existing intent.
+    pub(crate) fn prepare_invoice(
+        &self,
+        request: &crate::RoleRequest,
+    ) -> Result<(), ProviderError> {
+        let _owner = self.lock()?;
+        request.validate()?;
+        let intent = request.intent();
+        let prior = self.invoice_state(intent)?;
+        if crate::bridge::file_grants(intent.role())?.is_some()
+            || self.cancelled(intent)?
+            || prior
+                .as_ref()
+                .is_some_and(|s| s.granted || !s.request.same_reservation(request))
+            || (prior.is_none() && self.intent(intent)?)
+            || read(&self.path(intent, "receipt"))?.is_some()
+        {
+            return Err(ProviderError::Conflict);
+        }
+        let pending = InvoiceDispatch {
+            request: request.clone(),
+            granted: false,
+        };
+        if !publish(&self.path(intent, "invoice"), &pending, prior.is_some())? {
+            return Err(ProviderError::Conflict);
+        }
+        self.ensure_file(
+            &self.path(intent, "preflight"),
+            &Preflight {
+                intent: intent.clone(),
+                branch: intent.branch(),
+            },
+        )?;
+        self.ensure_file(&self.path(intent, "intent"), intent)
+    }
+
+    pub(crate) fn grant_invoice(&self, request: crate::RoleRequest) -> Result<(), ProviderError> {
+        let _owner = self.lock()?;
+        let intent = request.intent();
+        self.verify_dispatch(intent)?;
+        let prior = self.invoice_state(intent)?.ok_or(ProviderError::Conflict)?;
+        if prior.granted || prior.request != request {
+            return Err(ProviderError::Conflict);
+        }
+        request.lease().check()?;
+        publish(
+            &self.path(intent, "invoice"),
+            &InvoiceDispatch {
+                request,
+                granted: true,
+            },
+            true,
+        )?;
+        Ok(())
+    }
+}
+
 impl Journal {
     pub(crate) fn open(root: &Path) -> Result<Self, ProviderError> {
         check_directory(root)?;

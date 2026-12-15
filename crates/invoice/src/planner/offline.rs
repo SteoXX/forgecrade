@@ -2,8 +2,8 @@
 use super::*;
 use crate::{CandidateReview, Module, Oid, Runtime, Turn};
 use forgecrade_t3::{
-    DispatchLease, DispatchVersion, Observation, OfflineCheck, OfflineT3Session, ProviderAdapter,
-    ProviderError, T3Adapter, TurnIntent, TurnReceipt,
+    DispatchVersion, Observation, OfflineCheck, OfflineT3Session, ProviderAdapter, ProviderError,
+    T3Adapter, TurnIntent, TurnReceipt,
 };
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -90,8 +90,8 @@ impl Identity {
     }
 }
 
-/// A synced per-role fence precedes the provider claim. Once present the
-/// only permitted provider operation for that identity is observation.
+/// Versions 1 and 2 are observation-only. Version 3 is local preparation.
+/// Only the provider journal can grant the first irreversible send.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobClaim {
@@ -345,7 +345,7 @@ impl Invoice {
             serde_json::from_slice(&std::fs::read(file)?).map_err(|_| InvoiceError::Conflict)?;
         if !matches!(
             (binding.version, &binding.identity),
-            (1, None) | (2, Some(_))
+            (1, None) | (2 | 3, Some(_))
         ) || (binding.version == 2 && binding.identity != Some(Identity::read(self)?))
             || binding.release != "0.1.16"
             || binding.database != self.database
@@ -362,11 +362,52 @@ impl Invoice {
         self.binding().is_ok()
     }
 
+    // Serialize the short forwarding boundary, never the running turn. An
+    // acknowledgement of pause/cancel and the one-use right have one order.
+    fn dispatch_fence(&self) -> Result<std::fs::File> {
+        let file = std::fs::File::open(&self.workspace)?;
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(InvoiceError::GitBusy),
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn check_dispatch(&self, run: Uuid, token: u64) -> Result<()> {
+        let plan = self.snapshot()?.ok_or(InvoiceError::LeaseLost)?;
+        self.lease(&plan, token)?;
+        if plan.seed.run != run
+            || plan.paused
+            || plan.lease.is_none_or(|l| l.pid != std::process::id())
+            || plan.limit_reason(self.now()?, 0).is_some()
+        {
+            return Err(InvoiceError::LeaseLost);
+        }
+        Ok(())
+    }
+
+    fn acquire_dispatch(&self, run: Uuid, token: u64) -> Result<std::fs::File> {
+        #[cfg(test)]
+        if let Some(wait) = &self.before_grant {
+            wait();
+        }
+        let fence = self.dispatch_fence()?;
+        self.check_dispatch(run, token)?;
+        Ok(fence)
+    }
+
     /// Record a control for this exact authorized run without starting a peer.
     ///
     /// # Errors
     /// Rejects unbound runs or mismatched controls.
     pub fn control_offline(&self, command: Control) -> Result<Plan> {
+        let _fence = self.dispatch_fence()?;
         let binding = self.binding()?;
         self.control_with(command, |plan| {
             if plan.seed == binding.seed {
@@ -486,6 +527,7 @@ impl OfflineInvoice {
     /// # Errors
     /// Refuses a different run, invalid transition or changed payload.
     pub fn control(&self, command: Control) -> Result<Plan> {
+        let _fence = self.invoice.dispatch_fence()?;
         let controlled = self.invoice.control_with(command, |plan| {
             if plan.seed.run != self.run || plan.seed.runtime != Some(Runtime::T3) {
                 return Err(InvoiceError::Conflict);
@@ -536,8 +578,10 @@ impl OfflineInvoice {
             let verify = |role: &str, turn: &Turn, output: &str, parents: &[Oid]| {
                 let claim: JobClaim =
                     read_record(&self.invoice.workspace.join(format!("{role}.claim")))?;
-                if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
-                    || claim.role != role
+                if !matches!(
+                    (claim.version, &claim.request),
+                    (1, None) | (2 | 3, Some(_))
+                ) || claim.role != role
                     || claim.run != self.run
                     || claim.input != turn.input_sha
                     || claim.parents != parents
@@ -573,8 +617,18 @@ impl OfflineInvoice {
                     if self.invoice.binding()?.seed != plan.seed || self.snapshot()? != *plan {
                         return Err(InvoiceError::Conflict);
                     }
-                    let attestation = claim
-                        .request
+                    let request = if claim.version == 3 {
+                        Some(
+                            peers
+                                .for_role(role)
+                                .invoice_grant(&intent)
+                                .map_err(|_| InvoiceError::Conflict)?
+                                .ok_or(InvoiceError::Conflict)?,
+                        )
+                    } else {
+                        claim.request
+                    };
+                    let attestation = request
                         .map(|r| {
                             crate::verify_role(&journal::load(&self.invoice.database)?, &r)?;
                             r.attest(&receipt, &[]).map_err(|_| InvoiceError::Conflict)
@@ -832,8 +886,10 @@ impl OfflineInvoice {
                 let prior = file.try_exists()?;
                 let input = if prior {
                     let claim: JobClaim = read_record(&file)?;
-                    if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
-                        || claim.run != self.run
+                    if !matches!(
+                        (claim.version, &claim.request),
+                        (1, None) | (2 | 3, Some(_))
+                    ) || claim.run != self.run
                         || claim.role != role
                         || claim.parents != job.parents
                     {
@@ -841,13 +897,13 @@ impl OfflineInvoice {
                     }
                     claim.input
                 } else {
-                    repo.prepare(job, &guard)?;
+                    repo.prepare_offline(job, &guard)?;
                     let input = repo.head(job)?;
                     guard()?;
                     publish(
                         &file,
                         &JobClaim {
-                            version: 2,
+                            version: 3,
                             request: Some(plan.role_request(&role, input)?),
                             run: self.run,
                             role: role.clone(),
@@ -932,8 +988,10 @@ impl OfflineInvoice {
                 let prior = file.try_exists()?;
                 if prior {
                     let claim: JobClaim = read_record(&file)?;
-                    if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
-                        || claim.run != self.run
+                    if !matches!(
+                        (claim.version, &claim.request),
+                        (1, None) | (2 | 3, Some(_))
+                    ) || claim.run != self.run
                         || claim.role != "review"
                         || claim.input != sha
                         || !claim.parents.is_empty()
@@ -945,7 +1003,7 @@ impl OfflineInvoice {
                     publish(
                         &file,
                         &JobClaim {
-                            version: 2,
+                            version: 3,
                             request: Some(plan.role_request("review", sha)?),
                             run: self.run,
                             role: "review".into(),
@@ -1017,38 +1075,51 @@ impl OfflineInvoice {
                 return Err(InvoiceError::Conflict);
             }
         }
-        let mut authority = || {
-            let live = self.snapshot().map_err(|_| ProviderError::Storage)?;
-            invoice
-                .lease(&live, token)
-                .map_err(|_| ProviderError::Expired)?;
-            if live.paused || live.pending != plan.pending {
-                return Err(ProviderError::Cancelled);
+        let granted = peer
+            .invoice_grant(&intent)
+            .map_err(|_| InvoiceError::Conflict)?;
+        let observe = granted.is_some() || (prior && claim.version < 3);
+        let request = if observe {
+            granted.or(claim.request)
+        } else {
+            if claim.version != 3 {
+                return Err(InvoiceError::Conflict);
             }
-            let limits = live.seed.limits.ok_or(ProviderError::Scope)?;
-            DispatchLease::new(
-                token,
-                live.lease
-                    .ok_or(ProviderError::Expired)?
-                    .expires_at
-                    .min(live.seed.at + limits.duration_ms),
-            )
+            if let Some(job) = plan.pending.iter().find(|job| job.name() == role) {
+                let repo = invoice.repo()?;
+                repo.prepare_offline(job, &|| invoice.live_lease(plan, token))?;
+                if repo.head(job)? != input {
+                    return Err(InvoiceError::Conflict);
+                }
+            }
+            Some(plan.role_request(role, input)?)
         };
+        if let Some(record) = &request {
+            crate::verify_role(&journal::load(&invoice.database)?, record)?;
+            if record.intent() != &intent {
+                return Err(InvoiceError::Conflict);
+            }
+        }
         let cancel = &invoice.cancel;
         let receipt: TurnReceipt = rt
             .block_on(async {
-                if prior {
+                if observe {
                     return match peer.inspect_snapshot(&intent, cancel).await? {
                         Observation::Completed(receipt) => Ok(receipt),
                         _ => Err(ProviderError::Expired),
                     };
                 }
+                let coordinator = invoice.clone();
+                let run = self.run;
                 let mut result = peer
-                    .start(
-                        &intent,
-                        "Run the scoped synthetic invoice step.",
-                        &mut authority,
+                    .start_invoice(
+                        request.clone().ok_or(ProviderError::Scope)?,
                         cancel,
+                        move || {
+                            coordinator
+                                .acquire_dispatch(run, token)
+                                .map_err(|_| ProviderError::Cancelled)
+                        },
                     )
                     .await?;
                 loop {
@@ -1057,7 +1128,9 @@ impl OfflineInvoice {
                         Observation::Stopped => break Err(ProviderError::Cancelled),
                         Observation::Pending | Observation::Uncertain => {}
                     }
-                    authority()?;
+                    invoice
+                        .check_dispatch(self.run, token)
+                        .map_err(|_| ProviderError::Cancelled)?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     result = peer.observe(&intent, cancel).await?;
                 }
@@ -1070,7 +1143,7 @@ impl OfflineInvoice {
         {
             return Err(InvoiceError::Conflict);
         }
-        if let Some(request) = claim.request {
+        if let Some(request) = request {
             let attestation = Some(
                 request
                     .attest(&receipt, &[])
@@ -1468,4 +1541,77 @@ async fn owner_exit_between_jobs_observes_first_claim_and_preserves_charge() {
         assert_eq!(done.turns,4);
         assert_eq!(reopened.reconcile().unwrap(),Some(done));
     }).await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires confined T3 0.1.16 and adjacent sidecar"]
+async fn pause_between_preparation_and_grant_permits_only_the_original_first_send() {
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+    tokio::task::spawn_blocking(move || {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("journal.sqlite");
+        let area = dir.path().join("invoice");
+        let open = || Invoice::open(&db, &area).unwrap();
+        let mut engine = open();
+        let (ready, rx) = std::sync::mpsc::channel();
+        let released = Arc::new(std::sync::Barrier::new(3));
+        engine.before_grant = Some(Arc::new({
+            let released = released.clone();
+            move || {
+                ready.send(()).unwrap();
+                released.wait();
+            }
+        }));
+        let original = OfflineInvoice::authorize(
+            engine,
+            bundle.into(),
+            Limits {
+                turns: 4,
+                ..Default::default()
+            },
+            &rt,
+        )
+        .unwrap();
+        let run = original.run;
+        let worker = std::thread::spawn(move || original.drive(&rt));
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(90)).unwrap();
+        }
+        let paused = open()
+            .control_offline(Control::new(run, crate::ControlAction::Pause))
+            .unwrap();
+        released.wait();
+        let held = worker.join().unwrap().unwrap();
+        assert_eq!(held.pending, paused.pending);
+        assert!(held.paused && recoverable(&held));
+        for job in &held.pending {
+            let path = area
+                .join("t3-receipts")
+                .join(format!("{run}-{}.invoice", job.name()));
+            let saved: serde_json::Value = read_record(&path).unwrap();
+            assert_eq!(saved["granted"], false);
+            assert!(!path.with_extension("receipt").exists());
+        }
+        open()
+            .control_offline(Control::new(run, crate::ControlAction::Resume))
+            .unwrap();
+        let rt = Handle::current();
+        let profile = OfflineInvoice::reopen(open(), &rt).unwrap();
+        let gate = profile.resume(&rt).unwrap();
+        assert_eq!(gate.status, Status::AwaitingApproval);
+        assert_eq!((gate.seed.run, gate.turns), (run, 4));
+        assert_eq!(profile.resume(&rt).unwrap(), gate);
+        for job in &held.pending {
+            let path = area
+                .join("t3-receipts")
+                .join(format!("{run}-{}.invoice", job.name()));
+            let saved: serde_json::Value = read_record(&path).unwrap();
+            assert_eq!(saved["granted"], true);
+            assert!(path.with_extension("receipt").exists());
+        }
+    })
+    .await
+    .unwrap();
 }

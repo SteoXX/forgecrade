@@ -371,6 +371,62 @@ impl<T: T3Transport> T3Adapter<T> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl<T: T3Transport> T3Adapter<T> {
+    /// Read the irrevocable one-use authorization, if already consumed.
+    ///
+    /// # Errors
+    /// Rejects inconsistent intent or role evidence.
+    pub fn invoice_grant(&self, intent: &TurnIntent) -> Result<Option<RoleRequest>, ProviderError> {
+        self.journal.granted(intent)
+    }
+
+    /// Prepare without authority, then claim and forward under the same
+    /// application fence used by durable pause and cancellation.
+    ///
+    /// # Errors
+    /// A consumed right is observation-only, even if the CLI reply was lost.
+    pub async fn start_invoice<G: Send + 'static>(
+        &self,
+        request: RoleRequest,
+        cancel: &CancellationToken,
+        acquire: impl FnOnce() -> Result<G, ProviderError> + Send + 'static,
+    ) -> Result<Observation, ProviderError> {
+        self.check_capabilities(cancel).await?;
+        let intent = request.intent().clone();
+        if self
+            .list(cancel)
+            .await?
+            .match_title(&intent.title())?
+            .is_some()
+        {
+            return Err(ProviderError::Conflict);
+        }
+        let message = serde_json::to_string(&request).map_err(|_| ProviderError::Protocol)?;
+        let lease = request.lease();
+        let fence = self
+            .disk(move |journal| {
+                journal.prepare_invoice(&request)?;
+                let permission = acquire()?;
+                journal.grant_invoice(request)?;
+                Ok(permission)
+            })
+            .await?;
+        let _ = self
+            .call(
+                ProviderCommand::Start {
+                    intent: &intent,
+                    message: &message,
+                    lease,
+                },
+                cancel,
+            )
+            .await;
+        drop(fence);
+        self.observe(&intent, cancel).await
+    }
+}
+
 impl<T: T3Transport> ProviderAdapter for T3Adapter<T> {
     async fn start(
         &self,

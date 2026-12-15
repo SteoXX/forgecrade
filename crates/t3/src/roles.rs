@@ -150,6 +150,14 @@ impl RoleRequest {
             && self.lease.expires_at() == start.saturating_add(300_000)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_reservation(&self, next: &Self) -> bool {
+        self.version == next.version
+            && self.plan == next.plan
+            && self.intent == next.intent
+            && self.profile == next.profile
+    }
+
     /// The immutable scoped attempt.
     pub fn intent(&self) -> &TurnIntent {
         &self.intent

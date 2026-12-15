@@ -788,6 +788,15 @@ impl Control {
                 lease,
             } if !message.is_empty() && message.len() <= 32_000 && !message.starts_with('-') => {
                 journal.verify_dispatch(intent)?;
+                if let Some(request) = journal.granted(intent)?
+                    && (request.lease() != *lease
+                        || serde_json::from_str::<crate::RoleRequest>(message)
+                            .ok()
+                            .as_ref()
+                            != Some(&request))
+                {
+                    return Err(ProviderError::Conflict);
+                }
                 lease.check()?;
                 args = common("start");
                 args.extend([
