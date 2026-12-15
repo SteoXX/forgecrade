@@ -315,7 +315,17 @@ impl Client {
                     && invoice::Invoice::open(&invoice, &root.join("invoice"))
                         .and_then(|engine| {
                             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                            engine.recover_authorization()?;
+                            {
+                                engine.recover_authorization()?;
+                                if invoice::OfflineInvoice::consolidate(
+                                    &engine,
+                                    &tokio::runtime::Handle::current(),
+                                )
+                                .is_err()
+                                {
+                                    tracing::warn!("invoice receipt reconciliation incomplete");
+                                }
+                            }
                             engine.pending_resume()
                         })
                         .map_err(|_| AppError::Uncertain)?;

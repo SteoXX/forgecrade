@@ -1862,6 +1862,19 @@ async fn offline_invoice_fences_cancel_and_exhaustion_before_the_second_wave()
 #[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
 async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
 -> Result<(), Box<dyn std::error::Error>> {
+    desktop_invoice_recovery(false).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn desktop_invoice_reject_recovers_archive_before_and_after_decision()
+-> Result<(), Box<dyn std::error::Error>> {
+    desktop_invoice_recovery(true).await
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn desktop_invoice_recovery(reject: bool) -> Result<(), Box<dyn std::error::Error>> {
     use forgecrade_invoice::{Choice, Decision, Limits, Status};
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("state");
@@ -1899,7 +1912,11 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
     assert!(!client.invoice_authorized(other).await);
     let decision = Decision {
         gate: gate.gate.clone().unwrap(),
-        choice: Choice::Approve,
+        choice: if reject {
+            Choice::Reject
+        } else {
+            Choice::Approve
+        },
     };
     let receipts = root.join("invoice/t3-receipts");
     let records = |ext: &str| -> std::io::Result<Vec<std::path::PathBuf>> {
@@ -1925,6 +1942,21 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
     }
     assert!(client.archive_capture().await.is_err());
     assert!(records("receipt")?.is_empty());
+    let client = if reject {
+        drop(client);
+        let reopened = Client::open_at(root.clone()).await?;
+        assert_eq!(reopened.invoice_snapshot().await?, Some(gate.clone()));
+        let archive = reopened.archive_capture().await?;
+        let copy = reopened.archive_restore(archive.digest).await?;
+        assert_eq!(copy.receipts, 4);
+        assert!(matches!(
+            Client::open_at(root.join("restored").join(copy.folder)).await,
+            Err(AppError::HistoricalState)
+        ));
+        reopened
+    } else {
+        client
+    };
     let done = client
         .invoice_decide(decision)
         .await
@@ -1949,12 +1981,21 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
         Client::open_at(root.join("restored").join(copy.folder)).await,
         Err(AppError::HistoricalState)
     ));
-    assert_eq!(done.integrated_sha, gate.candidate.map(|c| c.sha));
+    if reject {
+        assert_eq!(done.status, Status::Rejected);
+        assert_eq!(done.integrated_sha, None);
+        fs::remove_file(&originals[0])?;
+    } else {
+        assert_eq!(done.integrated_sha, gate.candidate.map(|c| c.sha));
+    }
     assert_eq!(done.turns, 4);
     assert_eq!(done.reviews, gate.reviews);
     drop(client);
     let reopened = Client::open_at(root).await?;
     assert_eq!(reopened.invoice_snapshot().await?, Some(done));
+    assert_eq!(records("intent")?, intents);
+    assert_eq!(fs::read(&originals[0])?, bytes[0]);
+    reopened.archive_capture().await?;
     Ok(())
 }
 

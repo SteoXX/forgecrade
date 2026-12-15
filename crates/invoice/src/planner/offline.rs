@@ -345,7 +345,7 @@ impl Invoice {
             serde_json::from_slice(&std::fs::read(file)?).map_err(|_| InvoiceError::Conflict)?;
         if !matches!(
             (binding.version, &binding.identity),
-            (1, None) | (2 | 3, Some(_))
+            (1, None) | (2, Some(_))
         ) || (binding.version == 2 && binding.identity != Some(Identity::read(self)?))
             || binding.release != "0.1.16"
             || binding.database != self.database
@@ -463,6 +463,39 @@ impl OfflineInvoice {
             after_job: None,
             _temporary: None,
         })
+    }
+
+    /// Consolidate missing evidence for a completed review under existing consent.
+    /// No dispatch is possible on this path.
+    ///
+    /// # Errors
+    /// Returns an error when the peer cannot independently confirm the exact turns.
+    pub fn consolidate(invoice: &Invoice, rt: &Handle) -> Result<()> {
+        if !invoice.authorized_offline() {
+            return Ok(());
+        }
+        let Some(plan) = invoice
+            .snapshot()?
+            .filter(|p| p.candidate.as_ref().is_some_and(|c| c.pass))
+        else {
+            return Ok(());
+        };
+        let dir = invoice.workspace.join("t3-receipts");
+        for role in plan
+            .reviews
+            .iter()
+            .map(|r| r.job().name())
+            .chain(std::iter::once("review".to_owned()))
+        {
+            let prefix = format!("{}-{role}", plan.seed.run);
+            if !dir.join(format!("{prefix}.receipt")).try_exists()?
+                || (dir.join(format!("{prefix}.invoice")).try_exists()?
+                    && !dir.join(format!("{prefix}.attestation")).try_exists()?)
+            {
+                return Self::reopen(invoice.clone(), rt)?.verify_turns(rt, &plan);
+            }
+        }
+        Ok(())
     }
 
     /// Create a new journal and seed, without dispatching a turn.
@@ -1149,7 +1182,13 @@ impl OfflineInvoice {
                     .attest(&receipt, &[])
                     .map_err(|_| InvoiceError::Conflict)?,
             );
-            if !prior {
+            if !prior || self._temporary.is_none() {
+                if prior {
+                    invoice.authority()?;
+                    if invoice.binding()?.seed != plan.seed {
+                        return Err(InvoiceError::Conflict);
+                    }
+                }
                 forgecrade_t3::RoleProof {
                     intent,
                     receipt: receipt.clone(),
@@ -1453,6 +1492,7 @@ async fn partial_wave_observes_committed_job_without_recharging() {
         let first: crate::model::Review = read_record(&proof).unwrap();
         let receipts = profile.invoice.workspace.join("t3-receipts");
         let lost = receipts.join(format!("{}-{role}.receipt", held.seed.run));
+        let original = std::fs::read(&lost).unwrap();
         std::fs::remove_file(&lost).unwrap();
         drop(profile);
         open()
@@ -1463,7 +1503,7 @@ async fn partial_wave_observes_committed_job_without_recharging() {
         assert_eq!(gate.status, Status::AwaitingApproval);
         assert_eq!(gate.turns, 4);
         assert_eq!(gate.reviews[0], first);
-        assert!(!lost.exists());
+        assert_eq!(std::fs::read(&lost).unwrap(), original);
         assert_eq!(
             std::fs::read_dir(receipts)
                 .unwrap()
