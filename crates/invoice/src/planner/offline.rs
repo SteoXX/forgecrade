@@ -159,6 +159,60 @@ impl Invoice {
         Ok(())
     }
 
+    fn recover_orphan(&self, seen: &Plan) -> Result<()> {
+        let Some(lease) = seen.lease else {
+            return Ok(());
+        };
+        if !matches!(seen.status, Status::Reserved | Status::Cancelling) || !owner_exited(lease.pid)
+        {
+            return Ok(());
+        }
+        let Ok(binding) = self.binding() else {
+            return Ok(());
+        };
+        if binding.version != 2 || binding.seed != seen.seed {
+            return Ok(());
+        }
+        let repo = self.repo()?;
+        let Ok(_git) = repo.idle_guard() else {
+            return Ok(());
+        };
+        let Ok(_runtime) = OfflineT3Session::fence_idle(&self.workspace) else {
+            return Ok(());
+        };
+        if repo.base().ok() != Some(seen.seed.base_sha)
+            || !owner_exited(lease.pid)
+            || binding.identity != Some(Identity::read(self)?)
+        {
+            return Ok(());
+        }
+        self.update(|current, _| {
+            if current != Some(seen) {
+                return Ok(Vec::new());
+            }
+            let at = self.now()?;
+            let token = lease.token;
+            if seen.status == Status::Cancelling {
+                return Ok(vec![PlanEvent::Stopped {
+                    at,
+                    token,
+                    reason: StopReason::Cancel,
+                }]);
+            }
+            // Preserve all claims and charges. Only a separate Resume may
+            // reclaim the reservation, and prior claims are observation-only.
+            let mut append = vec![PlanEvent::Unconfirmed { at, token }];
+            if !seen.paused {
+                append.push(PlanEvent::Controlled {
+                    at,
+                    command: Control::new(seen.seed.run, crate::ControlAction::Pause),
+                });
+            }
+            Ok(append)
+        })?;
+        Ok(())
+    }
+
     /// Complete a previously synced consent without starting any provider.
     ///
     /// # Errors
@@ -166,6 +220,11 @@ impl Invoice {
     pub fn recover_authorization(&self) -> Result<()> {
         let events = journal::load(&self.database)?;
         if !matches!(events.as_slice(), [] | [PlanEvent::Planned(_)]) {
+            if let Some(plan) = journal::state(&events)?
+                && plan.seed.runtime == Some(Runtime::T3)
+            {
+                self.recover_orphan(&plan)?;
+            }
             return Ok(());
         }
         let Ok(binding) = self.consent() else {
@@ -856,6 +915,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sudden_exit_before_dispatch_requires_both_fences_for_late_cancel() {
+        for cancel_first in [false, true] {
+            let state = tempfile::tempdir().unwrap();
+            let open = || Invoice::open(&state.path().join("plan.sqlite"), state.path()).unwrap();
+            let invoice = open();
+            let seed = invoice.prepare_seed(Limits::default()).unwrap();
+            invoice
+                .bind_initial(&seed, state.path().join("absent"))
+                .unwrap();
+            invoice.install_seed(&seed, false).unwrap();
+            std::fs::create_dir(state.path().join("t3-runtime")).unwrap();
+            std::fs::File::create(state.path().join("t3-runtime/forgecrade.lock")).unwrap();
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            invoice
+                .update(|current, events| {
+                    Ok(vec![PlanEvent::Reserved {
+                        at: invoice.now()?,
+                        jobs: current.unwrap().next_wave()?,
+                        lease: Some(Lease {
+                            pid: child.id(),
+                            token: next(events),
+                        }),
+                    }])
+                })
+                .unwrap();
+            let cancel = Control::new(seed.run, crate::ControlAction::Cancel);
+            if cancel_first {
+                invoice.control_offline(cancel).unwrap();
+            }
+            let reserved = invoice.snapshot().unwrap();
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), reserved);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let runtime = OfflineT3Session::fence_idle(state.path()).unwrap();
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), reserved);
+            drop(runtime);
+            let git = invoice.repo().unwrap().idle_guard().unwrap();
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), reserved);
+            drop(git);
+            open().recover_authorization().unwrap();
+            if !cancel_first {
+                let held = open().snapshot().unwrap().unwrap();
+                assert!(recoverable(&held) && held.paused);
+                assert_eq!(held.pending, reserved.unwrap().pending);
+                open().control_offline(cancel).unwrap();
+            }
+            let stopped = open().snapshot().unwrap().unwrap();
+            assert_eq!(stopped.status, Status::Cancelled);
+            assert_eq!(stopped.turns, 2);
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), Some(stopped));
+        }
+    }
+
+    #[test]
     fn synced_consent_recovers_only_its_original_seed_without_dispatch() {
         for planned in [false, true] {
             let state = tempfile::tempdir().unwrap();
@@ -1036,4 +1156,53 @@ async fn partial_wave_observes_committed_job_without_recharging() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn owner_exit_between_jobs_observes_first_claim_and_preserves_charge() {
+    const CHILD: &str = "FORGECRADE_INVOICE_CUT_CHILD";
+    tokio::task::spawn_blocking(move || {
+        let rt = Handle::current();
+        let open = |root:&Path| Invoice::open(&root.join("journal.sqlite"),&root.join("invoice")).unwrap();
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+            let invoice = open(Path::new(&dir));
+            let mut profile = OfflineInvoice::authorize(invoice.clone(),bundle.into(),Limits{turns:4,..Default::default()},&rt).unwrap();
+            let controller = invoice.clone();
+            profile.after_job = Some(Box::new(move |plan| {
+                controller.control_offline(Control::new(plan.seed.run,crate::ControlAction::Pause)).unwrap();
+            }));
+            let peer = rt.block_on(profile.check.invoice_adapter(&invoice.workspace,&invoice.cancel)).unwrap();
+            let result = profile.waves(&rt,&peer,&mut None);
+            rt.block_on(peer.into_transport().shutdown()).unwrap();
+            assert!(result.is_err());
+            // End the process before the supervisor would journal cessation.
+            assert!(profile.snapshot().unwrap().lease.is_some());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","planner::offline::owner_exit_between_jobs_observes_first_claim_and_preserves_charge"])
+            .env(CHILD,dir.path()).status().unwrap();
+        assert!(status.success());
+        let invoice = open(dir.path());
+        let before = invoice.snapshot().unwrap().unwrap();
+        let role = before.pending[0].name();
+        let proof = invoice.workspace.join(format!("{role}.verified"));
+        let first: crate::model::Review = read_record(&proof).unwrap();
+        invoice.recover_authorization().unwrap();
+        let held = invoice.snapshot().unwrap().unwrap();
+        assert!(recoverable(&held) && held.paused);
+        assert_eq!(held.pending,before.pending);
+        assert_eq!(held.turns,2);
+        invoice.control_offline(Control::new(held.seed.run,crate::ControlAction::Resume)).unwrap();
+        let profile = OfflineInvoice::reopen(invoice,&rt).unwrap();
+        let gate = profile.resume(&rt).unwrap();
+        assert_eq!(gate.status,Status::AwaitingApproval);
+        assert_eq!(gate.turns,4);
+        assert_eq!(gate.reviews[0],first);
+        assert_eq!(profile.resume(&rt).unwrap(),gate);
+    }).await.unwrap();
 }

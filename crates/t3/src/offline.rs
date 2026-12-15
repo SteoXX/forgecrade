@@ -65,6 +65,35 @@ pub struct OfflineT3Session {
 }
 
 impl OfflineT3Session {
+    /// Fence an existing idle runtime during owner recovery. Never create a
+    /// replacement lock if the original supervisor evidence is unavailable.
+    ///
+    /// # Errors
+    /// Rejects missing or changed lock files and live supervisors.
+    pub fn fence_idle(state: &Path) -> Result<impl Drop, ProviderError> {
+        let path = state.join("t3-runtime/forgecrade.lock");
+        if path.canonicalize().ok().as_ref() != Some(&path) {
+            return Err(ProviderError::Scope);
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(|_| ProviderError::Storage)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| ProviderError::Storage)?;
+        let opened = file.metadata().map_err(|_| ProviderError::Storage)?;
+        if !metadata.is_file()
+            || opened.len() != 0
+            || opened.nlink() != 1
+            || opened.ino() != metadata.ino()
+            || opened.dev() != metadata.dev()
+        {
+            return Err(ProviderError::Scope);
+        }
+        file.try_lock().map_err(|_| ProviderError::Conflict)?;
+        Ok(RuntimeLock(file))
+    }
+
     /// Starts external T3 0.1.16 on an existing, canonical, disposable synthetic
     /// repository at `state/repo`. Pass the current build's sidecar executable.
     /// No environment variables, host home directory or credential files are mounted.

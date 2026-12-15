@@ -390,11 +390,13 @@ impl Repository {
     }
 
     pub(crate) fn assert_idle(&self) -> Result<()> {
+        self.idle_guard().map(drop)
+    }
+
+    pub(crate) fn idle_guard(&self) -> Result<FileLease> {
         directory(&self.root)?;
         let root = File::open(&self.root)?;
-        FileLease::acquire(root)
-            .map(drop)
-            .map_err(|_| InvoiceError::GitBusy)
+        FileLease::acquire(root).map_err(|_| InvoiceError::GitBusy)
     }
 
     fn shell(&self, cwd: &Path, args: &[&str]) -> Result<Output> {
