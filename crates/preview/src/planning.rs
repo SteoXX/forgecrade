@@ -94,11 +94,19 @@ where
     let deadline = started + Duration::from_millis(input.manifest.limits.planning_ms);
     let async_deadline =
         tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
-    let mut worker = journal.worker();
+    let worker = journal.worker();
     let root = root.to_path_buf();
-    let prepared = tokio::task::spawn_blocking(move || {
+    // This stage has no write authority. It may safely drain after expiry.
+    let setup = tokio::task::spawn_blocking(move || {
         worker.require_state_outside(&root)?;
         let intent = make_intent(&root, input, deadline)?;
+        Ok::<_, Refusal>((worker, root, intent))
+    });
+    let (mut worker, root, intent) = tokio::time::timeout_at(async_deadline, setup)
+        .await
+        .map_err(|_| Refusal::PlanningTimeout)?
+        .map_err(|_| Refusal::IncompatibleReplay)??;
+    let prepared = tokio::task::spawn_blocking(move || {
         let key = intent.context.key();
         ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
         if !worker.reserve(&intent, deadline)? {
