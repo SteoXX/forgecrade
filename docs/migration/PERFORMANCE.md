@@ -208,3 +208,23 @@ tracciati, 32.768 record e 1.032 oggetti Git raggiungibili verificati. In
 un'esecuzione il seed ha impiegato 97 ms e la verifica degli oggetti 33 ms.
 La misura riguarda il catalogo sintetico. La qualifica completa del percorso
 M14 e un confronto dei tempi M14 sullo stesso protocollo restano aperti.
+
+## Avvio desktop e memoria
+
+Tre esecuzioni del pacchetto Linux release di `8adcae1` da profili vuoti separati, su Xvfb a 1280 × 820 pixel e scala 1. Pacchetto di quella revisione, 12.308.788 byte. Il tempo va dalla creazione del processo al primo fotogramma con l'indicatore verde della dashboard Progetti, campionato ogni 25 ms più il tempo di acquisizione. La misura include l'apertura del registro. Il profilo di sistema e la cache del disco potrebbero essere già caldi.
+
+| Misura | Campioni | Mediana |
+| --- | --- | ---: |
+| Apertura dashboard operativa, ms | 1.492, 1.206, 1.183 | 1.206 |
+| RSS processo e discendenti a riposo, MiB | 660,8, 661,8, 661,8 | 661,8 |
+| RSS massimo campionato dopo l'avvio di Invoice, MiB | 671,5, 678,0, 672,1 | 672,1 |
+
+Dopo 800 ms di assestamento, la variazione di tempo CPU utente e kernel del gruppo in due secondi risultava inferiore alla risoluzione del campionamento. Non dimostra assenza di lavoro. I picchi derivano da circa 75 letture nei 4,2 secondi successivi al clic. La somma degli RSS può contare più volte pagine condivise tra processi WebKit. Nessun equivalente browser controllato per questi valori. Non è stato misurato un vantaggio globale di avvio o memoria.
+
+## Pilot e Catalog
+
+Il [confronto Pilot](PILOT-PARITY.md) iniziale ha rilevato la stessa struttura Git e un rallentamento nella finestra fra gli eventi di lancio e gate. La modifica `ad6f58b` legge integralmente la configurazione Linux standard della fixture a ogni controllo. Usa il parser Git per ogni altra configurazione. Il tracciamento di un esemplare per build ha registrato 558 e 393 invocazioni Git nel tratto interessato.
+
+Tre ulteriori coppie release sullo stesso host dopo la modifica hanno prodotto ancora l'albero `8b93e2469a0fc48b751305849adae201ffc0290e` in entrambe le versioni. Tempi da lancio a gate in millisecondi, versione precedente 898, 887, 924 e Rust 2.608, 2.648, 2.700. Le mediane sono 898 e 2.648 ms. QA mediana 352 e 389 ms. Il percorso Rust resta più lento sul campione. Le misure hanno carico concorrente variabile.
+
+`cargo run -p forgecrade-pilot --release --locked -- scale --offline` confronta il grafo sintetico con l'autore singolo su basi Catalog indipendenti. Entrambi hanno prodotto 1.024 pagine e superato 12 vettori su 12, con conferma positiva sul candidato e controllo negativo sulla base. Il braccio Forge registra una sola consegna. L'altro termina prima della pubblicazione. Non confrontare le durate come se entrambi eseguissero le stesse operazioni.

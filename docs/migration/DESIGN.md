@@ -80,3 +80,9 @@ cargo test --locked -p forgecrade-desktop --test native -- --ignored
 ```
 
 La prova crea un display Xvfb dedicato con autorizzazione privata. I controlli di input sono vincolati al PID e alle dimensioni della finestra ForgeCrade. La prova registra e avvia Atlas Toy dalla WebView, verifica che l'apertura del dialog GTK non abbia già consumato il gate e conferma l'approvazione da tastiera. Conclusa l'operazione, termina il solo processo di prova e riapre il registro per verificare sei eventi e il riferimento alla decisione esatta. La sessione usa dati sintetici e non conserva schermate. Il test copre l'approvazione e la riapertura dello stato su Linux. La chiusura dalla barra del window manager richiede una prova separata.
+
+## Controlli di integrazione successivi
+
+La vista **Workspace** mostra lo stato vuoto prima di aprire la fixture M1. Alla successiva consultazione nella sessione GTK sono apparse le tre run. Selezionata la seconda, `Aggiorna` ha conservato dettaglio e selezione anche riducendo la finestra a 520 × 650. Le ore sono esplicite in UTC. Il percorso `Fixture → T3 Code` ha ricevuto il bundle dal selettore di directory GTK e ha confermato un turno M2 e quattro Invoice. Una seconda prova ha restituito l'annullamento dall'app.
+
+Per il ripristino in Xvfb si è creato un profilo sintetico con storico Atlas e zero progetti. Il primo tentativo ha evidenziato la perdita delle graffe nel pattern dell'impronta SHA-256, interpretate come interpolazione RSX. Dopo la correzione in `d1c041c`, il digest letto indipendentemente dal file è stato accettato da tastiera. Il selettore GTK ha permesso di verificare la copia SQLite. Il secondo modulo ha creato l'archivio v2 e, usando il pulsante copia e Ctrl+V, ha prodotto un solo storico di ripristino, zero esiti irrisolti e nessuna sessione riattivata. Il test `both_restore_dialogs_render_the_complete_digest_quantifier` verifica il markup di entrambi i campi.

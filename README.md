@@ -22,6 +22,8 @@ La finestra Dioxus usa la WebView del sistema. Interfaccia e motore comunicano c
 3. Controlla il piano e le evidenze. Prima di autorizzare la ref privata verifica SHA, scadenza, diff e destinazione. Un esito dubbio richiede riconciliazione.
 4. Per esercitarti senza un tuo checkout usa **Fixture**. La **Demo** visualizza una simulazione separata. Il desktop non invia richieste a un provider reale.
 
+Per consultare lo storico Atlas usa **Workspace**. La prima visita mostra un registro vuoto su un profilo nuovo. **Fixture → Archivio M1** prepara i tre casi sintetici. **Fixture → Pilot** apre la prova M15. Su Linux x86-64, **Fixture → T3 Code** permette di scegliere un bundle 0.1.16 già estratto e verificare M2 e Invoice offline con il peer Rust. Il programma non scarica il runtime. Per le istruzioni sulle copie storiche vedi [Migrazione dei dati](docs/migration/RUST-MIGRATION.md).
+
 ## Documentazione
 
 - [Build](docs/BUILD.md), [piattaforme](docs/PLATFORMS.md) e [distribuzione](docs/RELEASE.md)

@@ -5,11 +5,11 @@ Le pipeline [Linux](../.github/workflows/desktop-linux.yml), [Windows](../.githu
 | Formato | Contenuto e controllo |
 | --- | --- |
 | `forgecrade-<versione>-linux-x86_64.deb` | Eseguibili in `/usr/bin`, voce desktop con marchio e licenze in `/usr/share/doc/forgecrade`. La pipeline estrae e confronta i file e avvia il binario in Xvfb. |
-| `forgecrade-<versione>-windows-x86_64.exe` | Installer Inno Setup per il singolo utente, eseguibili, icona, licenze e collegamento del menu Start. La pipeline prova installazione, confronto dei binari e rimozione. |
-| `forgecrade-<versione>-macos-<architettura>.app.zip` | Archivio con il bundle `ForgeCrade.app` e le risorse. La pipeline estrae l'archivio e confronta il bundle. |
+| `forgecrade-<versione>-windows-x86_64.exe` | Installer Inno Setup per il singolo utente, eseguibili, icona, licenze e collegamento del menu Start. La pipeline prova installazione, confronto dei binari, avvio della finestra, apertura di SQLite e rimozione. |
+| `forgecrade-<versione>-macos-<architettura>.app.zip` | Archivio con il bundle `ForgeCrade.app` e le risorse. La pipeline estrae l'archivio, confronta il bundle e controlla la finestra e il registro SQLite. |
 | `forgecrade-<versione>-macos-<architettura>.dmg` | Immagine con lo stesso bundle e il collegamento ad Applicazioni. La pipeline verifica e monta in sola lettura l'immagine per confrontarne il contenuto. |
 
-I pacchetti contengono l'applicazione e i comandi locali `forgecrade-preview` e `forgecrade-maintenance`. Il pacchetto Linux include anche `forgecrade-coda` e `forgecrade-pilot` per le prove sintetiche offline e `forgecrade-t3-sidecar` per il percorso con peer isolato. Il runtime T3 qualificato va predisposto separatamente. Le licenze degli asset sono incluse. Le icone native derivano dal logo vettoriale originale in `public/mark.svg`. Il pacchetto Linux usa le librerie di sistema della distribuzione tramite l'ABI WebKitGTK. La compatibilità di un AppImage con questi prerequisiti e con l'isolamento richiede una verifica propria. Il formato Linux generato è il `.deb`.
+I pacchetti contengono l'applicazione e i comandi locali `forgecrade-preview` e `forgecrade-maintenance`. Il pacchetto Linux include anche `forgecrade-coda`, `forgecrade-pilot` e `forgecrade-observer` per le prove sintetiche offline e `forgecrade-t3-check` e `forgecrade-t3-sidecar` per il percorso con peer isolato. Il runtime T3 qualificato va predisposto separatamente. Le licenze degli asset sono incluse. Le icone native derivano dal logo vettoriale originale in `public/mark.svg`. Il pacchetto Linux usa le librerie di sistema della distribuzione tramite l'ABI WebKitGTK. La compatibilità di un AppImage con questi prerequisiti e con l'isolamento richiede una verifica propria. Il formato Linux generato è il `.deb`.
 
 ## Installazione e disinstallazione
 

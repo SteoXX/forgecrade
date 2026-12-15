@@ -19,7 +19,7 @@ Revisione del 12 dicembre 2026. Le tre skill esterne sono adattamenti testuali i
 
 - Il [sito ufficiale](https://www.tasteskill.dev/) rimanda a [`Leonxlnx/taste-skill` · c8075169cd63d1430bbf492dd4ddd478ea9fa4da](https://github.com/Leonxlnx/taste-skill/blob/c8075169cd63d1430bbf492dd4ddd478ea9fa4da/skills/taste-skill/SKILL.md) → [`design-taste-frontend`](../.agents/skills/design-taste-frontend/SKILL.md). [MIT di Leonxlnx](https://github.com/Leonxlnx/taste-skill/blob/c8075169cd63d1430bbf492dd4ddd478ea9fa4da/LICENSE), [copia locale](../.agents/skills/design-taste-frontend/LICENSE). SHA-256 originale `a23a9e4e74a87e3f458d53cbff60adbc666e7a1e8633d43f9e213111e48f69b0`.
 - Scelta la revisione con linee guida per dashboard e landing in un solo Markdown, priva di script, hook e manifest di dipendenze nella skill. La [variante 2.5.1 scartata](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/skills/taste-skill/SKILL.md#L14-L19) contiene un hook `Stop` che su host compatibili invoca `gate.mjs`, oltre a procedure per browser e risorse remote. Il relativo kit è escluso.
-- Ripresi gerarchia, densità, movimento, tipografia, raggruppamento e stati UI. Aggiunta review secondo [§9 della specifica](SPECIFICATION.md). Esclusi suggerimenti di installazione, asset remoti, vincoli su librerie di icone e animazioni continue.
+- Ripresi gerarchia, densità, movimento, tipografia, raggruppamento e stati UI. Aggiunta review secondo il §9 della specifica privata v1.1. Esclusi suggerimenti di installazione, asset remoti, vincoli su librerie di icone e animazioni continue.
 
 ## Microsoft Playwright CLI
 

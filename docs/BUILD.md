@@ -91,8 +91,9 @@ cargo llvm-cov --workspace --locked --lcov --output-path target/coverage/lcov.in
 cargo llvm-cov report --summary-only > target/coverage/summary.txt
 ```
 
-Per provare l'esecuzione confinata della suite runtime e del profilo Minutes, abilita `sandbox_tests` avviando manualmente **Desktop Linux**. Il runner deve già consentire namespace utente non privilegiati per Bubblewrap e avere `prlimit` e `/usr/bin/node`. La pipeline segnala l'assenza dei prerequisiti e non cambia le politiche dell'host. Su un host qualificato puoi ripetere localmente gli stessi test con questo comando.
+Per provare l'esecuzione confinata delle suite runtime, Minutes, Pilot, observer, Testo e Coda, abilita `sandbox_tests` avviando manualmente **Desktop Linux**. Il runner deve già consentire namespace utente non privilegiati per Bubblewrap e avere `prlimit` e `/usr/bin/node`. La pipeline segnala l'assenza dei prerequisiti e non cambia le politiche dell'host. Su un host qualificato puoi ripetere localmente gli stessi test con questo comando.
 
 ```sh
-cargo test -p forgecrade-runtime -p forgecrade-minutes --tests --all-features --locked -- --ignored
+cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot -p forgecrade-observer --tests --all-features --locked -- --ignored
+FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -p forgecrade-text -p forgecrade-coda --all-features --locked
 ```

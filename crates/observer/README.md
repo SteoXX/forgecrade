@@ -51,3 +51,5 @@ overlay attivo. La prova verifica ricostruzione senza scritture,
 turno pendente, rifiuto di un socket nello stato e conflitto con una
 ricevuta. La compatibilità del binario esterno è stata controllata con
 `--version` nella sandbox. Nessun provider reale è stato avviato.
+
+Il percorso esplicito del binario per l'osservazione è una scelta dell'operatore. Verificane prima la provenienza e l'impronta. L'observer controlla il percorso canonico, la versione dichiarata e le capacità della CLI. La diagnostica desktop applica separatamente il pin SHA-256 del proprio bundle.
