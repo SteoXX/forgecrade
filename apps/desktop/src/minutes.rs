@@ -76,6 +76,11 @@ pub(crate) fn Minutes(
     });
     let data = view.read();
     let busy = working();
+    // Capture focus before removing the controls, which can dispatch focusout.
+    let expiry = data
+        .as_ref()
+        .and_then(|view| view.gate)
+        .and_then(|gate| expiry_focus(clock(), gate.expires_at, *gate_focus.peek()));
     rsx! {
         section { class: "fixture", aria_label: "Minutes",
             div { class: "between",
@@ -152,10 +157,11 @@ pub(crate) fn Minutes(
                         div { class: "gate-summary",
                             div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Consegna locale" }
                             code { "{minutes_profile::DESTINATION}" }
-                            if clock().is_none_or(|value| value >= gate.expires_at) {
+                            if let Some(restore_focus) = expiry {
                                 p { role: "status", class: "warning", tabindex: "-1",
                                     onmounted: move |event| async move {
-                                        if gate_focus.replace(false) {
+                                        gate_focus.set(false);
+                                        if restore_focus {
                                             let _ = event.data().set_focus(true).await;
                                         }
                                     },
@@ -231,9 +237,21 @@ fn MinutesStart(busy: bool, checks_available: bool, start: EventHandler<()>) -> 
     }
 }
 
+fn expiry_focus(now: Option<u64>, expires_at: u64, focused: bool) -> Option<bool> {
+    now.is_none_or(|time| time >= expires_at).then_some(focused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expiry_transfers_only_focus_inside_the_gate() {
+        for focused in [false, true] {
+            assert_eq!(expiry_focus(Some(9), 10, focused), None);
+            assert_eq!(expiry_focus(Some(10), 10, focused), Some(focused));
+        }
+    }
+
     #[test]
     fn start_explains_unavailable_checks_and_disables_during_work() {
         for (busy, checks_available) in [(false, true), (true, true), (false, false)] {
