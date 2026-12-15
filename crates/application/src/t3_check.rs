@@ -40,3 +40,30 @@ impl T3Diagnostic {
             })?
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl T3Diagnostic {
+    /// Open a disposable Invoice profile. Only an explicit drive starts turns.
+    ///
+    /// # Errors
+    /// Requires a pinned networkless peer and a fresh isolated workspace.
+    pub async fn invoice(
+        &self,
+        bundle: PathBuf,
+        limits: forgecrade_invoice::Limits,
+    ) -> Result<std::sync::Arc<forgecrade_invoice::OfflineInvoice>, OfflineFailure> {
+        let cancel = self.0.child_token();
+        let check = forgecrade_t3::OfflineCheck::prepare(bundle, &cancel).await?;
+        let failure = OfflineFailure {
+            stage: OfflineStage::Fixture,
+            code: "invoice-fixture-unavailable",
+        };
+        tokio::task::spawn_blocking(move || {
+            forgecrade_invoice::OfflineInvoice::create(check, limits, cancel)
+        })
+        .await
+        .map_err(|_| failure)?
+        .map(std::sync::Arc::new)
+        .map_err(|_| failure)
+    }
+}

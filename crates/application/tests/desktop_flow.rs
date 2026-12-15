@@ -1670,3 +1670,41 @@ async fn moved_checkout_does_not_block_stop_recovery() {
         Some(stopped)
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn offline_invoice_runs_the_reserved_dag_and_reviews_exact_candidate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let client = Client::open_at(dir.path().join("state")).await?;
+    let control = client.t3_diagnostic();
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    let profile = control
+        .invoice(bundle.into(), forgecrade_invoice::Limits::default())
+        .await
+        .map_err(|e| e.code)?;
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        assert_eq!(profile.snapshot()?.turns, 0);
+        let gate = profile.drive(&rt)?;
+        assert_eq!(gate.status, forgecrade_invoice::Status::AwaitingApproval);
+        assert_eq!(gate.turns, 4);
+        assert_eq!(gate.reviews.len(), 3);
+        assert!(gate.reviews.iter().all(|r| r.turn.is_some()));
+        let review = gate.candidate.as_ref().unwrap();
+        assert!(review.pass);
+        assert_eq!(
+            review.sha,
+            gate.gate.as_ref().unwrap().candidate_sha.unwrap()
+        );
+        assert_eq!(review.turn.input_sha, review.sha);
+        let diff = profile.diff()?.unwrap();
+        assert!(diff.contains("+122"));
+        assert_eq!(profile.drive(&rt)?, gate);
+        assert_eq!(profile.diff()?.as_ref(), Some(&diff));
+        Ok::<_, forgecrade_invoice::InvoiceError>(())
+    })
+    .await??;
+    Ok(())
+}

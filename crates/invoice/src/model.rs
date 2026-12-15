@@ -130,7 +130,7 @@ impl Graph {
         Self::invoice(None)
     }
 
-    fn invoice(runtime: Option<Runtime>) -> Self {
+    pub(crate) fn invoice(runtime: Option<Runtime>) -> Self {
         use Module::{Net, Summary, Tax, Total};
         let mut nodes = vec![
             Node {
@@ -1065,7 +1065,7 @@ impl Plan {
             .is_some_and(|lease| at >= lease.expires_at || self.limit_reason(at, 0).is_some())
     }
 
-    fn needs_reviewer(&self) -> Result<bool, PlanError> {
+    pub(crate) fn needs_reviewer(&self) -> Result<bool, PlanError> {
         Ok(self.seed.runtime.is_some() && self.candidate.is_none() && self.next_wave()?.is_empty())
     }
 

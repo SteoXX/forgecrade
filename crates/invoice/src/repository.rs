@@ -546,7 +546,7 @@ impl Repository {
         self.root.join(job.name())
     }
 
-    fn head(&self, job: &Job) -> Result<Oid> {
+    pub(crate) fn head(&self, job: &Job) -> Result<Oid> {
         let checkout = self.checkout(job);
         directory(&checkout)?;
         get_file(&checkout.join(".git"), MAX_OBJECT)?;

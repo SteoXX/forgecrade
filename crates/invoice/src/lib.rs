@@ -4,6 +4,8 @@ mod journal;
 mod model;
 mod planner;
 mod repository;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use planner::offline::OfflineInvoice;
 
 pub use journal::validate_history;
 pub use model::{

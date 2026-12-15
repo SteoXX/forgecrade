@@ -20,3 +20,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+forgecrade-t3.workspace = true
+tokio.workspace = true

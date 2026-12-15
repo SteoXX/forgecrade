@@ -15,6 +15,9 @@ use crate::model::{
 };
 use crate::repository::{Publication, Repository};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod offline;
+
 type Result<T> = std::result::Result<T, InvoiceError>;
 
 /// Locally actionable failures of the Invoice profile.

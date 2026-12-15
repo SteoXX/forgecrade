@@ -1,0 +1,302 @@
+//! A fresh, networkless Invoice authority. There is deliberately no constructor
+//! from a journal path, historical run identifier or restored archive.
+use super::*;
+use crate::{CandidateReview, Module, Oid, Runtime, Turn};
+use forgecrade_t3::{
+    DispatchLease, DispatchVersion, Observation, OfflineCheck, OfflineT3Session, ProviderAdapter,
+    ProviderError, T3Adapter, TurnIntent, TurnReceipt,
+};
+use std::time::Duration;
+use tokio::runtime::Handle;
+
+type Peer = T3Adapter<OfflineT3Session>;
+
+/// One disposable Invoice scheduler bound to a verified synthetic T3 peer.
+/// Its controls cannot be used with a desktop or historical database.
+pub struct OfflineInvoice {
+    state: tempfile::TempDir,
+    invoice: Invoice,
+    check: OfflineCheck,
+    run: Uuid,
+}
+
+impl OfflineInvoice {
+    /// Create a new journal and seed, without dispatching a turn.
+    ///
+    /// # Errors
+    /// Refuses unsupported budgets, cancellation and unavailable storage.
+    pub fn create(check: OfflineCheck, limits: Limits, cancel: CancellationToken) -> Result<Self> {
+        limits.validate()?;
+        let state = tempfile::Builder::new()
+            .prefix("forgecrade-invoice-")
+            .tempdir_in("/tmp")?;
+        let invoice = Invoice::open(&state.path().join("plan.sqlite"), state.path())?
+            .with_cancellation(cancel);
+        let base_sha = invoice.repo()?.seed(&|| invoice.authority())?;
+        let run = Uuid::new_v4();
+        invoice.update(|current, _| {
+            if current.is_some() {
+                return Err(InvoiceError::Conflict);
+            }
+            invoice.authority()?;
+            Ok(vec![PlanEvent::Planned(Seed {
+                at: invoice.now()?,
+                run,
+                base_sha,
+                graph: Graph::invoice(Some(Runtime::T3)),
+                scenario: Scenario::Standard,
+                limits: Some(limits),
+                runtime: Some(Runtime::T3),
+                dispatch_version: Some(2),
+                reviewer_lease: Some(true),
+            })])
+        })?;
+        Ok(Self {
+            state,
+            invoice,
+            check,
+            run,
+        })
+    }
+
+    /// Read the validated journal without launching T3.
+    ///
+    /// # Errors
+    /// Rejects inconsistent or unavailable evidence.
+    pub fn snapshot(&self) -> Result<Plan> {
+        self.invoice
+            .snapshot()?
+            .filter(|p| p.seed.run == self.run && p.seed.runtime == Some(Runtime::T3))
+            .ok_or(InvoiceError::Conflict)
+    }
+
+    /// Verify the actual committed objects, including after the peer stops.
+    ///
+    /// # Errors
+    /// Rejects missing or inconsistent objects.
+    pub fn diff(&self) -> Result<Option<String>> {
+        self.snapshot()?;
+        self.invoice.diff()
+    }
+
+    /// Execute reserved DAG jobs and the separate candidate review. Call on
+    /// a blocking worker, with the runtime used for networkless RPC.
+    ///
+    /// # Errors
+    /// A failed observation leaves its durable reservation fenced.
+    pub fn drive(&self, rt: &Handle) -> Result<Plan> {
+        let invoice = &self.invoice;
+        invoice.authority()?;
+        let current = self.snapshot()?;
+        if current.status != Status::Running || current.paused {
+            return Ok(current);
+        }
+        let peer = rt
+            .block_on(self.check.invoice_adapter(&self.state, &invoice.cancel))
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let result = self.waves(rt, &peer);
+        rt.block_on(peer.into_transport().shutdown())
+            .map_err(|_| InvoiceError::Shutdown)?;
+        result
+    }
+
+    fn waves(&self, rt: &Handle, peer: &Peer) -> Result<Plan> {
+        let invoice = &self.invoice;
+        let repo = invoice.repo()?;
+        loop {
+            let seen = self.snapshot()?;
+            if seen.status != Status::Running || seen.paused {
+                return Ok(seen);
+            }
+            for previous in &seen.reviews {
+                let mut actual = repo.review(&seen, &previous.job())?;
+                actual.turn = previous.turn.clone();
+                if actual != *previous {
+                    return Err(InvoiceError::Repository);
+                }
+            }
+            let reserved = invoice.update(|current, events| {
+                invoice.authority()?;
+                if current != Some(&seen) {
+                    return Err(InvoiceError::Conflict);
+                }
+                let at = invoice.now()?;
+                let jobs = seen.next_wave()?;
+                let reviewer = seen.needs_reviewer()?;
+                let lease = Lease {
+                    token: next(events),
+                    pid: std::process::id(),
+                };
+                Ok(vec![if let Some(reason) =
+                    seen.limit_reason(at, jobs.len() + usize::from(reviewer))
+                {
+                    PlanEvent::Limited { at, reason }
+                } else if reviewer {
+                    PlanEvent::CandidateReserved { at, lease }
+                } else if jobs.is_empty() {
+                    PlanEvent::Requested {
+                        at,
+                        gate: seen.approval(Uuid::new_v4(), at)?,
+                    }
+                } else {
+                    PlanEvent::Reserved {
+                        at,
+                        jobs,
+                        lease: Some(lease),
+                    }
+                }])
+            })?;
+            let plan = Invoice::required(&reserved.events)?;
+            let Some(lease) = plan.lease else {
+                return Ok(plan);
+            };
+            let token = lease.token;
+            let guard = || invoice.live_lease(&plan, token);
+            let mut reviews = Vec::new();
+            for job in &plan.pending {
+                guard()?;
+                repo.prepare(job, &guard)?;
+                let input = repo.head(job)?;
+                let (answer, turn) = self.turn(rt, peer, &plan, &job.name(), input)?;
+                let value = answer
+                    .parse::<u16>()
+                    .map_err(|_| InvoiceError::Repository)?;
+                if reviews
+                    .iter()
+                    .chain(&plan.reviews)
+                    .any(|r: &crate::model::Review| {
+                        r.turn.as_ref().is_some_and(|t| {
+                            t.thread_id == turn.thread_id || t.worktree == turn.worktree
+                        })
+                    })
+                {
+                    return Err(InvoiceError::Conflict);
+                }
+                guard()?;
+                repo.commit(&plan, job, value, &guard)?;
+                let mut review = repo.review(&plan, job)?;
+                review.turn = Some(turn);
+                reviews.push(review);
+            }
+            let candidate = if plan.pending.is_empty() {
+                let sha = plan
+                    .reviews
+                    .iter()
+                    .rev()
+                    .find(|r| r.task == Module::Total)
+                    .ok_or(InvoiceError::Conflict)?
+                    .sha;
+                let (answer, turn) = self.turn(rt, peer, &plan, "review", sha)?;
+                if plan.reviews.iter().any(|r| {
+                    r.turn.as_ref().is_some_and(|t| {
+                        t.thread_id == turn.thread_id || t.worktree == turn.worktree
+                    })
+                }) {
+                    return Err(InvoiceError::Conflict);
+                }
+                let pass = answer == format!("APPROVE {sha}");
+                if !pass && answer != format!("REJECT {sha}") {
+                    return Err(InvoiceError::Conflict);
+                }
+                Some(CandidateReview {
+                    sha,
+                    tests: "invoice-arithmetic".to_owned(),
+                    pass,
+                    turn,
+                })
+            } else {
+                None
+            };
+            invoice.update(|current, _| {
+                let live = current.ok_or(InvoiceError::Conflict)?;
+                invoice.lease(live, token)?;
+                if live.seed != plan.seed || live.pending != plan.pending {
+                    return Err(InvoiceError::Conflict);
+                }
+                let at = invoice.now()?;
+                Ok(vec![if let Some(review) = candidate {
+                    PlanEvent::CandidateReviewed { at, review }
+                } else {
+                    PlanEvent::Reviewed { at, reviews }
+                }])
+            })?;
+        }
+    }
+
+    fn turn(
+        &self,
+        rt: &Handle,
+        peer: &Peer,
+        plan: &Plan,
+        role: &str,
+        input: Oid,
+    ) -> Result<(String, Turn)> {
+        let invoice = &self.invoice;
+        let token = plan.lease.ok_or(InvoiceError::LeaseLost)?.token;
+        let intent = TurnIntent::new(
+            &format!("{}-{role}", self.run),
+            &input.to_string(),
+            DispatchVersion::Scoped,
+        )
+        .map_err(|_| InvoiceError::Conflict)?;
+        let mut authority = || {
+            let live = self.snapshot().map_err(|_| ProviderError::Storage)?;
+            invoice
+                .lease(&live, token)
+                .map_err(|_| ProviderError::Expired)?;
+            if live.paused || live.pending != plan.pending {
+                return Err(ProviderError::Cancelled);
+            }
+            let limits = live.seed.limits.ok_or(ProviderError::Scope)?;
+            DispatchLease::new(
+                token,
+                live.lease
+                    .ok_or(ProviderError::Expired)?
+                    .expires_at
+                    .min(live.seed.at + limits.duration_ms),
+            )
+        };
+        let cancel = &invoice.cancel;
+        let receipt: TurnReceipt = rt
+            .block_on(async {
+                let mut result = peer
+                    .start(
+                        &intent,
+                        "Run the scoped synthetic invoice step.",
+                        &mut authority,
+                        cancel,
+                    )
+                    .await?;
+                loop {
+                    match result {
+                        Observation::Completed(receipt) => break Ok::<_, ProviderError>(receipt),
+                        Observation::Stopped => break Err(ProviderError::Cancelled),
+                        Observation::Pending | Observation::Uncertain => {}
+                    }
+                    authority()?;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    result = peer.observe(&intent, cancel).await?;
+                }
+            })
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let t = receipt.turn();
+        if t.input_sha() != input.to_string()
+            || t.started_at() < plan.seed.at
+            || t.completed_at() > invoice.now()?
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        Ok((
+            receipt.output().to_owned(),
+            Turn {
+                project_id: t.project_id().into(),
+                thread_id: t.thread_id().into(),
+                run_id: t.run_id().into(),
+                worktree: t.worktree().into(),
+                input_sha: input,
+                started_at: t.started_at(),
+                completed_at: t.completed_at(),
+            },
+        ))
+    }
+}
