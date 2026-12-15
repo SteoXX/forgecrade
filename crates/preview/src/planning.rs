@@ -92,19 +92,24 @@ where
 {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(input.manifest.limits.planning_ms);
+    let async_deadline =
+        tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now());
     let mut worker = journal.worker();
     let root = root.to_path_buf();
     let prepared = tokio::task::spawn_blocking(move || {
         worker.require_state_outside(&root)?;
         let intent = make_intent(&root, input, deadline)?;
         let key = intent.context.key();
+        ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
         if !worker.reserve(&intent)? {
             return Ok(Err(worker.response(&key, false)?));
         }
         Ok::<_, Refusal>(Ok((worker, root, intent, key)))
-    })
-    .await
-    .map_err(|_| Refusal::IncompatibleReplay)??;
+    });
+    let prepared = tokio::time::timeout_at(async_deadline, prepared)
+        .await
+        .map_err(|_| Refusal::PlanningTimeout)?
+        .map_err(|_| Refusal::IncompatibleReplay)??;
     let (mut worker, root, intent, key) = match prepared {
         Ok(job) => job,
         Err(response) => return Ok(response),
@@ -117,10 +122,17 @@ where
         ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
         // A peer may need blocking setup, including reading a bounded fixture.
         // Its asynchronous reply remains cancellable by dropping the future.
-        let future = tokio::task::spawn_blocking(move || peer(packet))
+        let owner = worker.worker();
+        let setup = tokio::task::spawn_blocking(move || {
+            let _owner = owner;
+            ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
+            Ok::<_, Refusal>(peer(packet))
+        });
+        let future = tokio::time::timeout_at(async_deadline, setup)
             .await
-            .map_err(|_| Refusal::PeerUnavailable)?;
-        tokio::time::timeout_at(deadline.into(), future)
+            .map_err(|_| Refusal::PlanningTimeout)?
+            .map_err(|_| Refusal::PeerUnavailable)??;
+        tokio::time::timeout_at(async_deadline, future)
             .await
             .map_err(|_| Refusal::PlanningTimeout)?
     }

@@ -849,3 +849,47 @@ async fn slow_peer_setup_keeps_timer_live_and_cancelled_reservation_inert() {
         }
     ));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn deadline_includes_blocking_peer_setup_and_preserves_receipt() {
+    use std::time::Duration;
+    let f = Fixture::new();
+    let mut journal = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
+    let (enter, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, completed) = tokio::sync::oneshot::channel();
+    {
+        let operation = plan_preview(&mut journal, &f.root, f.input(), move |_| {
+            enter.send(()).unwrap();
+            done.send(wait.recv_timeout(Duration::from_secs(5)).is_ok())
+                .unwrap();
+            std::future::pending()
+        });
+        tokio::pin!(operation);
+        tokio::select! { _=&mut operation=>panic!("setup pending"), status=entered=>status.unwrap() }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(181)).await;
+        assert!(matches!(
+            operation.await.unwrap(),
+            Response::Refusal {
+                reason: Refusal::PlanningTimeout,
+                ..
+            }
+        ));
+    }
+    release.send(()).unwrap();
+    assert!(completed.await.unwrap());
+    tokio::time::resume();
+    let replay = plan_preview(&mut journal, &f.root, f.input(), |_| async {
+        panic!("duplicate dispatch")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay,
+        Response::Refusal {
+            reason: Refusal::PlanningTimeout,
+            ..
+        }
+    ));
+}
