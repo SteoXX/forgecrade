@@ -9,7 +9,7 @@ mod atlas;
 mod checks;
 mod fixtures;
 mod intents;
-pub use fixtures::{InvoiceCommand, ReservationObserver};
+pub use fixtures::{InvoiceActivity, InvoiceCommand, ReservationObserver};
 mod minutes;
 mod projects;
 mod receipts;
@@ -252,6 +252,7 @@ struct Session {
 pub struct Client {
     session: Arc<Mutex<Session>>,
     invoice_supported: bool,
+    invoice_activity: watch::Sender<InvoiceActivity>,
     invoice_reserved: Option<fixtures::ReservationObserver>,
     changes: watch::Sender<u64>,
     checks: Arc<Semaphore>,
@@ -356,6 +357,7 @@ impl Client {
             session: Arc::new(Mutex::new(session)),
             invoice_supported,
             invoice_reserved,
+            invoice_activity: watch::channel(InvoiceActivity::Idle).0,
             text: Arc::new(text),
             checks: Arc::new(Semaphore::new(STANDALONE_CHECKS)),
             changes: watch::channel(0).0,

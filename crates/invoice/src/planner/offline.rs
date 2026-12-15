@@ -426,6 +426,36 @@ impl Invoice {
         Ok(fence)
     }
 
+    /// Pause a failed startup only while the same Resume is still pending.
+    ///
+    /// # Errors
+    /// Refuses unbound runs or an unavailable journal.
+    pub fn pause_failed_resume(&self) -> Result<()> {
+        let _fence = self.dispatch_fence()?;
+        let binding = self.binding()?;
+        self.update(|current, events| {
+            let plan = current.ok_or(InvoiceError::Conflict)?;
+            if plan.seed != binding.seed {
+                return Err(InvoiceError::Conflict);
+            }
+            let Some(PlanEvent::Controlled { command, .. }) = events.last() else {
+                return Ok(Vec::new());
+            };
+            if plan.paused
+                || plan.lease.is_some()
+                || command.run != plan.seed.run
+                || command.action != crate::ControlAction::Resume
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![PlanEvent::Controlled {
+                at: self.now()?,
+                command: Control::new(plan.seed.run, crate::ControlAction::Pause),
+            }])
+        })?;
+        Ok(())
+    }
+
     /// Record a control for this exact authorized run without starting a peer.
     ///
     /// # Errors

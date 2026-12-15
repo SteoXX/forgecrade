@@ -5,7 +5,7 @@ use forgecrade_application::invoice::{
     Approval, AuditEntry, Choice, Control, ControlAction, Decision, Destination, EventKind, Module,
     Plan, Scenario, Status,
 };
-use forgecrade_application::{AppError, Client};
+use forgecrade_application::{AppError, Client, InvoiceActivity};
 use std::time::Duration;
 
 use crate::projects::{
@@ -56,6 +56,7 @@ pub(crate) fn Invoice(
     let mut plan = use_signal(|| None::<Plan>);
     let mut scenario = use_signal(Scenario::default);
     let mut tab = use_signal(|| Tab::Plan);
+    let mut activity = use_signal(|| InvoiceActivity::Idle);
     let mut failure = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut revision = use_signal(|| 0u64);
@@ -162,6 +163,12 @@ pub(crate) fn Invoice(
         loop {
             tokio::time::sleep(Duration::from_millis(750)).await;
             time.set(now());
+            if let Some(handle) = client.peek().as_ref() {
+                let next = handle.invoice_activity();
+                if next != *activity.peek() {
+                    activity.set(next);
+                }
+            }
             // The maintenance CLI can pause or cancel a plan even at an idle gate.
             let observable = plan.peek().as_ref().is_some_and(|p| {
                 matches!(
@@ -308,6 +315,12 @@ pub(crate) fn Invoice(
                         on_click: move |_| submit.call(Action::Read),
                     }
                 }
+            }
+            match activity() {
+                InvoiceActivity::Idle=>rsx!{},
+                InvoiceActivity::Resuming=>rsx!{p {role:"status","Ripresa del piano in corso"}},
+                InvoiceActivity::RuntimeUnavailable=>rsx!{p {class:"notice warning",role:"alert","T3 non disponibile. Ripristina il bundle verificato e scegli Riprendi piano oppure annulla."}},
+                InvoiceActivity::Unconfirmed=>rsx!{p {class:"notice warning",role:"alert","Ripresa non confermata. Rileggi il registro e riconcilia il piano."}},
             }
             if let Some(message) = failure.read().as_ref() {
                 p { class: "notice warning", role: "alert", "{message}" }

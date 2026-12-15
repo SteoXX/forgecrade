@@ -3,6 +3,19 @@
 use super::*;
 use invoice::{Control, Decision, Invoice, Plan, Scenario};
 
+/// Session progress for a durable Resume command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvoiceActivity {
+    /// No background resume is being prepared.
+    Idle,
+    /// Revalidating consent and starting the reserved runtime.
+    Resuming,
+    /// The original verified runtime must be restored before retrying.
+    RuntimeUnavailable,
+    /// Inspect the journal before taking another action.
+    Unconfirmed,
+}
+
 /// Receives the recorded local reservation without any dispatch authority.
 pub type ReservationObserver = Arc<dyn Fn(&Plan) + Send + Sync>;
 
@@ -85,7 +98,22 @@ impl Client {
             .await
     }
 
+    /// Read the result even if the notification preceded the next UI refresh.
+    pub fn invoice_activity(&self) -> InvoiceActivity {
+        *self.invoice_activity.borrow()
+    }
+
     pub(super) fn resume_invoice(&self) {
+        let activity = self.invoice_activity.clone();
+        if !activity.send_if_modified(|s| {
+            if *s == InvoiceActivity::Resuming {
+                return false;
+            }
+            *s = InvoiceActivity::Resuming;
+            true
+        }) {
+            return;
+        }
         let session = Arc::clone(&self.session);
         let cancel = self.cancellation.child_token();
         let changes = self.changes.clone();
@@ -101,10 +129,12 @@ impl Client {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if engine.authorized_offline() {
                     let rt = tokio::runtime::Handle::current();
-                    return invoice::OfflineInvoice::reopen(engine, &rt)
-                        .and_then(|profile| profile.resume(&rt))
-                        .map(Some)
-                        .map_err(AppError::from);
+                    let resumed = invoice::OfflineInvoice::reopen(engine.clone(), &rt)
+                        .and_then(|profile| profile.resume(&rt));
+                    if resumed.is_err() && engine.pending_resume()? {
+                        engine.pause_failed_resume()?;
+                    }
+                    return resumed.map(Some).map_err(AppError::from);
                 }
                 engine
                     .resume_observed(move |plan| {
@@ -114,9 +144,11 @@ impl Client {
                     })
                     .map_err(AppError::from)
             })();
-            if result.is_err() {
-                tracing::warn!("invoice resume requires reconciliation");
-            }
+            activity.send_replace(match result {
+                Ok(_) => InvoiceActivity::Idle,
+                Err(AppError::Unavailable) => InvoiceActivity::RuntimeUnavailable,
+                Err(_) => InvoiceActivity::Unconfirmed,
+            });
             changes.send_modify(|n| *n = n.wrapping_add(1));
         });
     }
@@ -198,6 +230,8 @@ impl Client {
             .await?;
         if resume {
             self.resume_invoice();
+        } else if plan.status == invoice::Status::Cancelled {
+            self.invoice_activity.send_replace(InvoiceActivity::Idle);
         }
         Ok(Some(plan))
     }

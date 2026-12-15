@@ -2089,3 +2089,61 @@ async fn minutes_offline_parameterized_suite_and_independent_veto()
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn unavailable_resume_is_paused_visible_and_cancellable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_application::InvoiceActivity;
+    use forgecrade_invoice::{Control, ControlAction, Invoice, Limits, OfflineInvoice, Status};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("state");
+    let bundle_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let copy = bundle_dir.path().join("copy");
+    let source = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    assert!(
+        std::process::Command::new("/usr/bin/cp")
+            .args(["-a", "--reflink=auto", "--"])
+            .arg(source)
+            .arg(&copy)
+            .status()?
+            .success()
+    );
+    let client = Client::open_at(root.clone()).await?;
+    let engine = Invoice::open(&root.join("forgecrade.sqlite"), &root.join("invoice"))?;
+    let staged = copy.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        let profile = OfflineInvoice::authorize(engine, staged, Limits::default(), &rt)?;
+        let run = profile.snapshot()?.seed.run;
+        profile.control(Control::new(run, ControlAction::Pause))?;
+        Ok::<_, forgecrade_invoice::InvoiceError>(run)
+    })
+    .await??;
+    let missing = bundle_dir.path().join("removed");
+    fs::rename(&copy, &missing)?;
+    let mut changes = client.subscribe();
+    client
+        .invoice_control(Control::new(run, ControlAction::Resume))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), changes.changed()).await??;
+    assert_eq!(
+        client.invoice_activity(),
+        InvoiceActivity::RuntimeUnavailable
+    );
+    let held = client.invoice_snapshot().await?.ok_or("plan")?;
+    assert!(held.paused && held.lease.is_none());
+    assert_eq!(held.turns, 0);
+    drop(client);
+    fs::rename(missing, &copy)?;
+    let reopened = Client::open_at(root).await?;
+    assert_eq!(reopened.invoice_snapshot().await?, Some(held));
+    let cancelled = reopened
+        .invoice_control(Control::new(run, ControlAction::Cancel))
+        .await?
+        .ok_or("cancelled")?;
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.turns, 0);
+    Ok(())
+}
