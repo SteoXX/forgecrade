@@ -192,15 +192,24 @@ impl IsolatedDisplay {
     }
 
     fn visible_window(&self, pid: u32, title: &str) -> TestResult<Option<u32>> {
-        let output = self.xdotool(&[
-            "search",
-            "--all",
-            "--onlyvisible",
-            "--pid",
-            &pid.to_string(),
-            "--name",
-            title,
-        ])?;
+        let search = || {
+            self.xdotool(&[
+                "search",
+                "--all",
+                "--onlyvisible",
+                "--pid",
+                &pid.to_string(),
+                "--name",
+                title,
+            ])
+        };
+        let mut output = search()?;
+        // A transient GTK child can disappear while XQueryTree walks it.
+        // Repeat the query once, never the activating key or the dispatch.
+        if !output.status.success() && !output.stderr.is_empty() {
+            thread::sleep(Duration::from_millis(100));
+            output = search()?;
+        }
         if !output.status.success() {
             if output.status.code() == Some(1) && output.stderr.is_empty() {
                 return Ok(None);
@@ -305,7 +314,12 @@ impl Desktop {
         let binary = Path::new(env!("CARGO_BIN_EXE_forgecrade"));
         let mut command = if let Some(scenario) = probe {
             let path = binary.with_file_name("examples").join("native_probe");
-            let mut probe = display.on_display(path);
+            let local = root.join("native_probe");
+            let mut probe = display.on_display(if scenario == "consent" && local.is_file() {
+                local
+            } else {
+                path
+            });
             probe.arg(scenario);
             probe
         } else {
@@ -1184,20 +1198,14 @@ fn native_invoice_inbox_keyboard() -> TestResult<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
-fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
-    use forgecrade_application::{Command as Action, WorkMode, WorkflowStatus, work_ref};
-    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
-    let arena = tempfile::tempdir()?;
-    let root = arena.path();
-    let state = root.join("data/forgecrade/state");
-    let runtime = tokio::runtime::Runtime::new()?;
-    let project = runtime.block_on(prepare_text_request(root, true, true))?;
-    let run = project.runs[0].id;
-    let display = IsolatedDisplay::start(root)?;
-    let mut chooser = Desktop::launch(&display, root, Some("consent"))?;
-    let window = mapped(&display, &mut chooser)?;
+fn submit_offline(
+    display: &IsolatedDisplay,
+    root: &Path,
+    bundle: &Path,
+    expected: &str,
+) -> TestResult<()> {
+    let mut chooser = Desktop::launch(display, root, Some("consent"))?;
+    let window = mapped(display, &mut chooser)?;
     display.click(window, 99, 180)?;
     observed(&mut chooser, root, "consent")?;
     display.focus_and_key(window, "space")?;
@@ -1235,15 +1243,81 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
             .then_some(()))
     })?;
     let until = Instant::now() + Duration::from_secs(180);
-    while !root.join("proposed").exists() {
+    while !root.join(expected).exists() {
         chooser.running()?;
         if Instant::now() >= until {
-            return Err("proposal timeout".into());
+            return Err("peer observation timeout".into());
         }
         thread::sleep(Duration::from_millis(100));
     }
     chooser.stop()?;
-    fs::remove_file(root.join("proposed"))?;
+    fs::remove_file(root.join(expected))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned T3 and local limit peers, private Xvfb and sandbox"]
+fn pinned_t3_peer_limits_survive_window_restart() -> TestResult<()> {
+    use forgecrade_application::{Command as Action, PlanningIssue};
+    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let examples = Path::new(env!("CARGO_BIN_EXE_forgecrade")).with_file_name("examples");
+    for (stage, issue) in [
+        ("quota", PlanningIssue::Quota),
+        ("limited", PlanningIssue::RateLimit),
+    ] {
+        let arena = tempfile::tempdir()?;
+        let root = arena.path();
+        let state = root.join("data/forgecrade/state");
+        let project = runtime.block_on(prepare_text_request(root, true, true))?;
+        let display = IsolatedDisplay::start(root)?;
+        let binaries = tempfile::tempdir_in(&examples)?;
+        let probe = binaries.path().join("native_probe");
+        fs::hard_link(examples.join("native_probe"), &probe)?;
+        fs::hard_link(
+            examples.join(format!("peer_{stage}")),
+            binaries.path().join("forgecrade-t3-sidecar"),
+        )?;
+        std::os::unix::fs::symlink(probe, root.join("native_probe"))?;
+        submit_offline(&display, root, &bundle, stage)?;
+        let mut desktop = Desktop::launch(&display, root, Some("planning"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 99, 180)?;
+        observed(&mut desktop, root, stage)?;
+        desktop.stop()?;
+        let client = runtime.block_on(Client::open_at(state.clone()))?;
+        let view = runtime
+            .block_on(client.execute(Action::Select(project.id)))?
+            .selected
+            .ok_or("selection")?;
+        assert_eq!(view.version, project.version + 2);
+        let plan = view.runs[0].planning.as_ref().ok_or("attempt")?;
+        assert_eq!(plan.issue, Some(issue));
+        assert!(view.runs[0].workflow.is_none());
+        let claims = fs::read_dir(&state)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|file| file.file_name().to_string_lossy().starts_with("t3-claim-"))
+            .count();
+        assert_eq!(claims, 1);
+        assert!(state.join(format!("t3-claim-{}.json", plan.id)).is_file());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
+fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
+    use forgecrade_application::{Command as Action, WorkMode, WorkflowStatus, work_ref};
+    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    let project = runtime.block_on(prepare_text_request(root, true, true))?;
+    let run = project.runs[0].id;
+    let display = IsolatedDisplay::start(root)?;
+    submit_offline(&display, root, &bundle, "proposed")?;
     let client = runtime.block_on(Client::open_at(state.clone()))?;
     let proposed = runtime
         .block_on(client.execute(Action::Select(project.id)))?

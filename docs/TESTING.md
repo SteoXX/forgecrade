@@ -48,7 +48,7 @@ Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKI
 Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Le prove T3 usano il runtime confinato senza accesso esterno. La prova Preview legge e scrive lo stesso formato con entrambe le versioni della CLI su dati temporanei.
 
 ```sh
-cargo build --locked -p forgecrade-t3 --bins
+cargo build --locked -p forgecrade-t3 --bins --examples
 # Il test applicativo richiede il sidecar accanto al binario di test.
 install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t3-sidecar
 install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar

@@ -576,7 +576,7 @@ fn turn_shape(id: Uuid, status: &str, started_at: u64, completed_at: Option<u64>
 
 /// Compiled substitute for a read-only app-server. No runtime metadata or
 /// credentials are mounted here. The broker owns all receipt writes.
-pub(crate) async fn planner_server() -> Result<(), ProviderError> {
+pub(crate) async fn planner_server(limit: Option<crate::StopCode>) -> Result<(), ProviderError> {
     let cwd = std::env::current_dir().map_err(|_| ProviderError::Scope)?;
     if std::env::var_os("FORGECRADE_OFFLINE_ROOT").is_some()
         || cwd.join(".git").exists()
@@ -636,6 +636,22 @@ pub(crate) async fn planner_server() -> Result<(), ProviderError> {
             )
             .await?;
             let end = now_ms()?;
+            if let Some(limit) = limit {
+                let code = match limit {
+                    crate::StopCode::Quota => "usage_limit_reached",
+                    crate::StopCode::RateLimit => "rate_limit_exceeded",
+                    _ => return Err(ProviderError::Scope),
+                };
+                let mut failed = turn_shape(turn, "failed", start, Some(end));
+                failed["error"] =
+                    json!({"message":code,"codexErrorInfo":code,"additionalDetails":null});
+                write_frame(
+                    &mut stdout,
+                    &json!({"method":"turn/completed","params":{"threadId":thread,"turn":failed}}),
+                )
+                .await?;
+                return Ok(());
+            }
             let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":r#"{"ops":["trim"],"files":"index"}"#,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
             write_frame(&mut stdout,&json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item,"completedAtMs":end}})).await?;
             write_frame(&mut stdout,&json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn_shape(turn,"completed",start,Some(end))}})).await?;

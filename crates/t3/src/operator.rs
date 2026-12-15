@@ -556,6 +556,7 @@ mod linux {
             std::sync::Arc::new(fixture.verify(&cancel)),
             claim,
         );
+        let stop = grant.stop.clone();
         let session = OfflineT3Session::launch_bound(
             fixture.state.path(),
             files,
@@ -593,6 +594,12 @@ mod linux {
             .await;
         }
         adapter.into_transport().shutdown().await?;
+        if let Some(code) = stop.get() {
+            if result.is_ok() {
+                return Err(ProviderError::Conflict);
+            }
+            return Err(ProviderError::Stopped(*code));
+        }
         let receipt = result?;
         fixture
             .verify_source(&cancel)

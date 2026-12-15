@@ -494,7 +494,7 @@ mod fixture;
 #[cfg(target_os = "linux")]
 mod offline;
 #[cfg(target_os = "linux")]
-pub use offline::{OfflineT3Session, offline_sidecar};
+pub use offline::{OfflineT3Session, fixture_sidecar, offline_sidecar};
 
 #[cfg(test)]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -17,6 +17,7 @@ pub(crate) struct Grant {
     intent: TurnIntent,
     lease: DispatchLease,
     verify: Arc<Verifier>,
+    pub(crate) stop: Arc<std::sync::OnceLock<crate::StopCode>>,
     claimed: Arc<AtomicBool>,
     claim: Claim,
 }
@@ -34,6 +35,7 @@ impl Grant {
             lease,
             verify,
             claim,
+            stop: Arc::default(),
             claimed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -71,6 +73,7 @@ impl Grant {
                 lease: self.lease,
                 verify: self.verify,
                 claim: self.claim,
+                stop: self.stop,
             })
         })
         .await
@@ -79,6 +82,7 @@ impl Grant {
 }
 
 pub(super) struct Relay {
+    stop: Arc<std::sync::OnceLock<crate::StopCode>>,
     pub(super) files: [crate::bridge::FileGrant; 2],
     claim: Claim,
     bridge: Arc<Mutex<CodexBridge>>,
@@ -99,11 +103,31 @@ impl Relay {
     }
     pub(super) async fn response(&self, bytes: Vec<u8>) -> Result<Vec<u8>, ProviderError> {
         let bridge = self.bridge.clone();
+        let stop = self.stop.clone();
         tokio::task::spawn_blocking(move || {
             let event = bridge
                 .lock()
                 .map_err(|_| ProviderError::Transport)?
                 .from_provider(&bytes)?;
+            // Interpret only an already correlated terminal frame. Arbitrary
+            // provider messages never become status text or stop evidence.
+            if matches!(event, crate::bridge::BridgeEvent::Stopped) {
+                let message: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|_| ProviderError::Protocol)?;
+                if message["params"]["turn"]["status"] == "failed" {
+                    let code = message
+                        .pointer("/params/turn/error/codexErrorInfo")
+                        .and_then(serde_json::Value::as_str);
+                    let limit = match code {
+                        Some("usage_limit_reached") => Some(crate::StopCode::Quota),
+                        Some("rate_limit_exceeded") => Some(crate::StopCode::RateLimit),
+                        _ => None,
+                    };
+                    if let Some(limit) = limit {
+                        stop.set(limit).map_err(|_| ProviderError::Conflict)?;
+                    }
+                }
+            }
             if matches!(event, crate::bridge::BridgeEvent::Suppress) {
                 return Ok(Vec::new());
             }

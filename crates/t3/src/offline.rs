@@ -993,9 +993,20 @@ async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderErr
 /// Internal entry point for the packaged offline sidecar.
 #[doc(hidden)]
 pub async fn offline_sidecar(args: Vec<OsString>, executable: &Path) -> Result<(), ProviderError> {
+    fixture_sidecar(args, executable, None).await
+}
+
+/// Entry point for the two non-packaged limit fixtures. The installed
+/// sidecar accepts no error setting from the environment, command or project.
+#[doc(hidden)]
+pub async fn fixture_sidecar(
+    args: Vec<OsString>,
+    executable: &Path,
+    limit: Option<crate::StopCode>,
+) -> Result<(), ProviderError> {
     if args == [OsString::from("app-server"), OsString::from("--stdio")] {
         private_namespace()?;
-        return super::fixture::planner_server().await;
+        return super::fixture::planner_server(limit).await;
     }
     if args == [OsString::from("peer")] {
         private_namespace()?;
