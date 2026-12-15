@@ -351,23 +351,61 @@ fn signal_stop(cause: &std::sync::OnceLock<Reason>, cancel: &CancellationToken, 
 }
 
 async fn monitor(authority: Arc<Authority>, shutdown: CancellationToken) {
+    watch_authority(
+        &authority.stop_cause,
+        &authority.cancel,
+        &shutdown,
+        || async {
+            authority
+                .journal
+                .events()
+                .await
+                .map_err(Halt::from)
+                .and_then(|history| authority.grant.active(&history, true))
+        },
+    )
+    .await;
+}
+
+async fn watch_authority<F: std::future::Future<Output = std::result::Result<(), Halt>>>(
+    cause: &std::sync::OnceLock<Reason>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    mut observe: impl FnMut() -> F,
+) {
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = authority.cancel.cancelled() => return,
+            () = cancel.cancelled() => return,
             () = tokio::time::sleep(Duration::from_millis(50)) => {},
         }
-        let result = authority
-            .journal
-            .events()
-            .await
-            .map_err(Halt::from)
-            .and_then(|history| authority.grant.active(&history, true));
-        if let Err(Halt(reason)) = result {
-            signal_stop(&authority.stop_cause, &authority.cancel, reason);
+        if let Err(Halt(reason)) = observe().await {
+            signal_stop(cause, cancel, reason);
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn observation_loss_reaches_the_waiting_worker_as_unknown() {
+    let cause = std::sync::OnceLock::new();
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let attempts = std::cell::Cell::new(0);
+    let monitor = watch_authority(&cause, &cancel, &shutdown, || {
+        attempts.set(attempts.get() + 1);
+        std::future::ready(if attempts.get() == 1 {
+            Ok(())
+        } else {
+            Err(Halt::from(Refusal::ExecutionBusy))
+        })
+    });
+    let worker = async {
+        cancel.cancelled().await;
+        assert_eq!(cause.get(), Some(&Reason::UnknownResult));
+    };
+    tokio::join!(monitor, worker);
+    assert_eq!(attempts.get(), 2);
 }
 
 async fn existing(
