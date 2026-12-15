@@ -71,11 +71,24 @@ fn Probe() -> Element {
                 "false"
             },
         );
+        let code = code.replace(
+            "/*catalog*/false",
+            if std::env::args().nth(1).as_deref() == Some("catalog-loss") {
+                "true"
+            } else {
+                "false"
+            },
+        );
         let mut observer = document::eval(&code);
         while let Ok(stage) = observer.recv::<String>().await {
             if matches!(
                 stage.as_str(),
                 "review"
+                    | "register-library"
+                    | "save-library"
+                    | "start-library"
+                    | "compose-library"
+                    | "launch-library"
                     | "authorize-invoice"
                     | "invoice-ready"
                     | "invoice-confirm"

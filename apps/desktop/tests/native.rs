@@ -757,12 +757,36 @@ fn observed(desktop: &mut Desktop, root: &Path, stage: &str) -> TestResult<()> {
 #[ignore = "requires the Linux sandbox, private Xvfb and the native_probe example"]
 fn sandbox_catalog_lost_response_reopens_the_same_delivery() -> TestResult<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let trial = runtime.block_on(forgecrade_pilot::CatalogWindow::prepare())?;
-    let root = trial.directory();
+    let mut trial = runtime.block_on(forgecrade_pilot::CatalogWindow::prepare())?;
+    let arena = trial.directory().to_path_buf();
+    let root = arena.as_path();
     let display = IsolatedDisplay::start(root)?;
     let mut desktop = Desktop::launch(&display, root, Some("catalog-loss"))?;
     let window = mapped(&display, &mut desktop)?;
+    observed(&mut desktop, root, "register-library")?;
+    display.focus_and_key(window, "Return")?;
+    let title = "^Scegli la cartella Git";
+    let dialog = wait_for("registration chooser", || {
+        display.visible_window(desktop.child.id(), title)
+    })?;
+    select_directory(
+        &display,
+        dialog,
+        desktop.child.id(),
+        title,
+        &root.join("projects/Library"),
+    )?;
+    for stage in [
+        "save-library",
+        "start-library",
+        "compose-library",
+        "launch-library",
+    ] {
+        observed(&mut desktop, root, stage)?;
+        display.focus_and_key(window, "Return")?;
+    }
     observed(&mut desktop, root, "review")?;
+    trial.observe_gate()?;
     display.focus_and_key(window, "Return")?;
     let dialog = wait_for("Catalog decision dialog", || {
         display.visible_window(desktop.child.id(), "^Integra nella ref locale$")

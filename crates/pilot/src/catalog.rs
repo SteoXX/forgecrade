@@ -589,32 +589,73 @@ fn elapsed(started: Instant) -> u64 {
 /// Disposable M14 fixture kept alive across two independent native windows.
 pub struct CatalogWindow {
     copy: CatalogCopy,
-    project: ProjectId,
-    run: RunId,
-    proof: GateProof,
+    observed: Option<(ProjectId, RunId, GateProof)>,
 }
 
 impl CatalogWindow {
-    /// Prepare a verified gate with the benchmark's real graph and isolated checks.
+    /// Prepare only the isolated source. Registration and all intake are performed in the window.
     pub async fn prepare() -> Result<Self> {
         require_supported()?;
-        let PreparedForge {
-            copy,
-            worker,
-            root,
-            project,
-            run,
-            launch,
-        } = tokio::task::spawn_blocking(prepare_forge).await??;
-        let view = worker.apply(root, launch, CancellationToken::new()).await?;
-        let proof = verify_gate(&view, run)?;
-        copy.verify_no_delivery()?;
+        let copy = tokio::task::spawn_blocking(CatalogCopy::new).await??;
         Ok(Self {
             copy,
-            project,
-            run,
-            proof,
+            observed: None,
         })
+    }
+
+    /// Pin the exact displayed proof before the native decision.
+    pub fn observe_gate(&mut self) -> Result<()> {
+        let mut store = Store::open(&self.copy.database)?;
+        let records = store.projects()?;
+        let [project] = records.as_slice() else {
+            return Err(PilotError::Identity);
+        };
+        let root = self.copy.repo.scope().parse()?;
+        if project.identity != Some(self.copy.repo.identity().parse()?)
+            || project.root != Some(root)
+            || project.name != "Library"
+        {
+            return Err(PilotError::Identity);
+        }
+        let view = store.read_project(root, project.id)?;
+        let [run] = view.runs.as_slice() else {
+            return Err(PilotError::Evidence);
+        };
+        for kind in [
+            ProjectEventKind::Register,
+            ProjectEventKind::Configure,
+            ProjectEventKind::Start,
+            ProjectEventKind::Compose,
+            ProjectEventKind::Launch,
+        ] {
+            if view.audit.iter().filter(|e| e.kind == kind).count() != 1 {
+                return Err(PilotError::Evidence);
+            }
+        }
+        let proof = verify_gate(&view, run.id)?;
+        let base = self.copy.state.join("workflows").join(run.id.as_str());
+        let repo = Repository::inspect(&base.join("repo"))?;
+        if repo.parents(proof.gate.candidate.as_str())? != proof.parents.map(|sha| sha.to_string())
+        {
+            return Err(PilotError::Evidence);
+        }
+        verified_candidate(&repo, proof.gate.candidate)?;
+        let inventory = fs::read_dir(&base)?
+            .filter_map(|item| item.ok())
+            .filter(|e| e.path().join(".git").exists())
+            .map(|e| e.file_name())
+            .collect::<BTreeSet<_>>();
+        let mut expected = BTreeSet::from(["repo".into()]);
+        for id in &proof.attempts {
+            expected.insert(id.as_str().into());
+        }
+        if inventory != expected {
+            return Err(PilotError::Evidence);
+        }
+        self.copy.verify_original()?;
+        self.copy.verify_no_delivery()?;
+        self.observed = Some((view.id, run.id, proof));
+        Ok(())
     }
 
     /// Root of this short-lived fixture, never a normal project.
@@ -634,6 +675,9 @@ impl CatalogWindow {
         .await??;
         let client = Client::open_catalog_at(directory.join("state"), repo, loss).await?;
         let snapshot = client.execute(Command::Refresh).await?;
+        if snapshot.projects.is_empty() {
+            return Ok(client);
+        }
         let [project] = snapshot.projects.as_slice() else {
             return Err(PilotError::Identity);
         };
@@ -646,18 +690,12 @@ impl CatalogWindow {
         let client = Self::connect(self.directory().to_owned(), None).await?;
         let snapshot = client.execute(Command::Refresh).await?;
         let view = snapshot.selected.ok_or(PilotError::Evidence)?;
-        if view.id != self.project || !snapshot.pending.is_empty() {
+        let (project, run, proof) = self.observed.ok_or(PilotError::Evidence)?;
+        if view.id != project || !snapshot.pending.is_empty() {
             return Err(PilotError::Evidence);
         }
         tokio::task::spawn_blocking(move || {
-            verify_delivery(
-                &self.copy,
-                &view,
-                self.run,
-                self.proof.gate,
-                &self.proof.attempts,
-            )
-            .map(|_| ())
+            verify_delivery(&self.copy, &view, run, proof.gate, &proof.attempts).map(|_| ())
         })
         .await?
     }

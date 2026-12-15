@@ -331,6 +331,7 @@ impl Session {
         &mut self,
         scope: CommandScope,
         command: Command,
+        workflow: &TextWorkflow,
     ) -> Result<Prepared, AppError> {
         if self.selected != Some(scope.project) {
             return Err(AppError::Stale);
@@ -400,7 +401,7 @@ impl Session {
                 let source = if selection_issue(&selection).is_some() {
                     None
                 } else {
-                    forgecrade_text::inspect_source(&repo, run, &selection).ok()
+                    workflow.inspect_source(&repo, run, &selection).ok()
                 };
                 let resolution = propose_work(scope.project, run, &selection, source);
                 ProjectAction::Compose {

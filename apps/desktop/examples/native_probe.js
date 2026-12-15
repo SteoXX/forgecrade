@@ -10,6 +10,46 @@ const visible = el => el && el.getClientRects().length > 0
 const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
 const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
 setInterval(() => {
+    if (/*catalog*/false) {
+        const ready = (el,stage) => {
+            if (el && !el.disabled && !seen.has(stage)) {
+                el.focus()
+                if (document.activeElement===el) report(stage)
+            }
+        }
+        const field=(name,value)=>{
+            const el = document.querySelector('[name="'+name+'"]')
+            el.value=value
+            el.dispatchEvent(new Event('input',{bubbles:true}))
+            el.dispatchEvent(new Event('change',{bubbles:true}))
+        }
+        ready(button('Scegli cartella Git'),'register-library')
+        const profile=document.querySelector('.profile-form select')
+        if (profile && !profile.disabled && !seen.has('save-library')) {
+            if (profile.value!=='test') {
+                profile.value='test'
+                profile.dispatchEvent(new Event('change',{bubbles:true}))
+            }
+            ready(button('Salva profilo'),'save-library')
+        }
+        if (seen.has('save-library') && profile && !profile.disabled && button('Salva profilo')?.disabled && button('Avvia richiesta') && !seen.has('start-library')) {
+            field('request','Uniforma le etichette del catalogo per API e UI.')
+            field('criteria','Togli solo gli spazi esterni e converti in maiuscolo, mantenendo gli spazi interni. Aggiungi test di regressione.')
+            field('seconds','15')
+            ready(button('Avvia richiesta'),'start-library')
+        }
+        const spaces=document.querySelector('select[name=spaces]')
+        if (spaces && !seen.has('compose-library')) {
+            spaces.closest('details').open=true
+            field('spaces','trim')
+            field('case','upper')
+            field('files','index')
+            field('input','  Città  Blu  ')
+            field('expected','CITTÀ  BLU')
+            ready(button('Proponi piano'),'compose-library')
+        }
+        ready(document.querySelector('.workflow-section .action-start'),'launch-library')
+    }
     const authorizeInvoice=button('Avvia Invoice T3 offline')
     if (authorizeInvoice && !authorizeInvoice.disabled && !seen.has('authorize-invoice')) {
         authorizeInvoice.focus()

@@ -520,6 +520,7 @@ impl Client {
             return Err(AppError::Unavailable);
         }
         let checks = self.checks.clone();
+        let workflow = Arc::clone(&self.text);
         let (next, _slot) = self
             .blocking(move |state| {
                 let slot = if matches!(command, Command::Authorize(_)) {
@@ -530,7 +531,7 @@ impl Client {
                 } else {
                     None
                 };
-                Ok((state.prepare(scope, command)?, slot))
+                Ok((state.prepare(scope, command, &workflow)?, slot))
             })
             .await?;
         match next {
