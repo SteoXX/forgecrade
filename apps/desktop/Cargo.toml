@@ -25,3 +25,7 @@ forgecrade-platform.workspace = true
 
 [dev-dependencies]
 dioxus-ssr.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
