@@ -207,17 +207,7 @@ pub(crate) fn Invoice(
     });
     let changes = use_resource(move || {
         let handle = client();
-        let key = plan
-            .read()
-            .as_ref()
-            .filter(|current| {
-                current.seed.runtime.is_some()
-                    || matches!(
-                        current.status,
-                        Status::Integrated | Status::AwaitingApproval
-                    )
-            })
-            .and_then(|current| current.gate.as_ref().map(|gate| gate.id.to_string()));
+        let key = plan.read().as_ref().and_then(review_key);
         let _ = revision();
         let show = tab() == Tab::Review;
         async move {
@@ -427,6 +417,18 @@ async fn apply(client: &Client, action: Action) -> Result<Option<Plan>, AppError
     }
 }
 
+fn review_key(plan: &Plan) -> Option<String> {
+    let review = plan.reviews.last()?;
+    Some(format!(
+        "{}-{:?}-{}-{}-{:?}",
+        plan.seed.run,
+        plan.status,
+        plan.reviews.len(),
+        review.sha,
+        plan.gate.as_ref().map(|gate| gate.id)
+    ))
+}
+
 type AuditView = Option<Result<Vec<AuditEntry>, String>>;
 type DiffView = Option<(String, Result<Option<String>, String>)>;
 
@@ -456,11 +458,10 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
     } = panel;
     let active_tab = tab();
     let diff = changes.read();
-    let bound_diff = diff.as_ref().and_then(Option::as_ref).filter(|(id, _)| {
-        plan.gate
-            .as_ref()
-            .is_some_and(|gate| gate.id.to_string() == *id)
-    });
+    let bound_diff = diff
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|(id, _)| review_key(plan).as_ref() == Some(id));
     let clear_to_approve = bound_diff.is_some_and(|(_, result)| matches!(result, Ok(Some(_))));
     let history = log.read();
     let (label, tone) = plan_status(plan);

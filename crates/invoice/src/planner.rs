@@ -142,15 +142,18 @@ impl Invoice {
         let Some(plan) = self.snapshot()? else {
             return Ok(None);
         };
-        let Some(gate) = &plan.gate else {
+        if plan.reviews.is_empty() {
             return Ok(None);
-        };
-        if plan.seed.runtime.is_some() || plan.status == Status::Integrated {
-            let diff = self.repo()?.diff(&plan)?;
+        }
+        if plan.seed.runtime.is_some()
+            || plan.status != Status::AwaitingApproval
+            || !Self::execution_supported()
+        {
+            let diff = Repository::new(&self.workspace)?.diff(&plan)?;
             return Ok((self.snapshot()?.as_ref() == Some(&plan)).then_some(diff));
         }
-        if plan.status != Status::AwaitingApproval || plan.paused || self.now()? >= gate.expires_at
-        {
+        let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;
+        if plan.paused || self.now()? >= gate.expires_at {
             return Ok(None);
         }
         Self::local(&plan)?;

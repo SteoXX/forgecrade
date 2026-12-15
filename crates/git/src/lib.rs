@@ -21,6 +21,14 @@ pub use fixture::{Edit, FixtureHistory, GitEvidence, IsolatedRepository, Worktre
 pub use publication::{Attribution, CheckoutSnapshot, Delivery};
 pub use repository::{Branch, Repository};
 
+/// Construct an isolated Git command for an already validated repository.
+///
+/// # Errors
+/// Returns an error when the platform Git executable cannot be resolved.
+pub fn repository_command(path: &std::path::Path) -> Result<std::process::Command, GitError> {
+    Ok(command::Git::discover()?.at(path))
+}
+
 /// Failures at the local Git boundary. Messages exclude paths, arguments and Git output.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

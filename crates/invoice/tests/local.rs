@@ -106,6 +106,7 @@ fn conflicting_leaves_are_preserved_and_exhaustion_blocks_approval() {
     let exhausted = other.run(Scenario::Exhausted, None).unwrap();
     assert_eq!(exhausted.status, Status::Exhausted);
     assert!(exhausted.gate.is_none());
+    assert!(other.diff().unwrap().unwrap().contains("tax-2"));
     assert!(
         exhausted
             .reviews
@@ -234,4 +235,29 @@ fn gate_controls_preserve_candidate_and_cancel_without_delivery() {
         .filter_map(|event| event.detail)
         .collect();
     assert!(details.ends_with(&["pause".into(), "resume".into(), "cancel".into()]));
+}
+
+#[test]
+fn rejected_reviews_remain_readable_without_publication() {
+    let dir = tempdir().unwrap();
+    let engine = fixture(dir.path()).unwrap();
+    let active = engine.run(Scenario::Standard, None).unwrap();
+    let before = engine.diff().unwrap().unwrap();
+    let rejected = engine
+        .decide(Decision {
+            gate: active.gate.unwrap(),
+            choice: Choice::Reject,
+        })
+        .unwrap();
+    assert_eq!(rejected.status, Status::Rejected);
+    assert_eq!(rejected.reviews.len(), 5);
+    let audit = engine.audit().unwrap();
+    assert_eq!(fixture(dir.path()).unwrap().diff().unwrap(), Some(before));
+    assert_eq!(engine.audit().unwrap(), audit);
+    assert!(
+        !dir.path()
+            .join("invoice/repo/.git")
+            .join(Destination::REF)
+            .exists()
+    );
 }
