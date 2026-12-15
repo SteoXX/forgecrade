@@ -141,6 +141,11 @@ pub enum AppError {
         "Backup SQLite incompleto. Usa l’archivio completo per includere il registro Invoice separato."
     )]
     FullArchiveRequired,
+    /// Historical evidence does not match the journal or archive manifest.
+    #[error(
+        "Le prove dell’archivio non corrispondono al registro. Conserva gli originali per la verifica."
+    )]
+    InvalidArchiveEvidence,
     /// Invalid data or a local disk error.
     #[error("Impossibile verificare il registro locale. Conserva lo stato e riprova.")]
     Storage,

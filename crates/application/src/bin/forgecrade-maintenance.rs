@@ -35,6 +35,7 @@ Usage
 enum Refusal {
     HistoricalState,
     FullArchiveRequired,
+    InvalidArchiveEvidence,
     InvalidInput,
     OutsideFixture,
     StateUnavailable,
@@ -48,6 +49,7 @@ enum Refusal {
 impl From<AppError> for Refusal {
     fn from(error: AppError) -> Self {
         match error {
+            AppError::InvalidArchiveEvidence => Self::InvalidArchiveEvidence,
             AppError::FullArchiveRequired => Self::FullArchiveRequired,
             AppError::HistoricalState => Self::HistoricalState,
             AppError::Locked => Self::StateUnavailable,

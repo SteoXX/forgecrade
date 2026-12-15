@@ -1520,14 +1520,14 @@ async fn archive_retains_bound_proposal_and_refuses_mismatched_claim() {
     fs::write(&proof, serde_json::to_vec(&discordant).unwrap()).unwrap();
     assert!(matches!(
         client.archive_capture().await,
-        Err(AppError::Uncertain)
+        Err(AppError::InvalidArchiveEvidence)
     ));
     fs::write(&proof, serde_json::to_vec(&receipt).unwrap()).unwrap();
     claim.0 = Digest::from_bytes([0; 32]);
     fs::write(path, serde_json::to_vec(&claim).unwrap()).unwrap();
     assert!(matches!(
         client.archive_capture().await,
-        Err(AppError::Uncertain)
+        Err(AppError::InvalidArchiveEvidence)
     ));
 }
 

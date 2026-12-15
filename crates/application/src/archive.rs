@@ -13,7 +13,7 @@ const MAX_COMPONENT: u64 = 32 * 1024 * 1024;
 impl From<ArchiveError> for AppError {
     fn from(error: ArchiveError) -> Self {
         match error {
-            ArchiveError::Invalid(_) => Self::Uncertain,
+            ArchiveError::Invalid(_) => Self::InvalidArchiveEvidence,
             ArchiveError::Busy => Self::Busy,
             ArchiveError::Store(err) => err.into(),
             ArchiveError::Git(_) => Self::Git,
