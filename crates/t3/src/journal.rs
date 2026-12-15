@@ -383,7 +383,20 @@ impl Journal {
             }
             Err(_) => return Err(ProviderError::Storage),
         };
-        FileLease::acquire(file).map_err(|_| ProviderError::Conflict)
+        // Independent jobs can finish or claim concurrently. Wait only
+        // for the short journal section, never repeat a provider command.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            let handle = file.try_clone().map_err(|_| ProviderError::Storage)?;
+            match FileLease::acquire(handle) {
+                Ok(guard) => return Ok(guard),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(ProviderError::Conflict),
+                Err(std::fs::TryLockError::Error(_)) => return Err(ProviderError::Storage),
+            }
+        }
     }
 }
 

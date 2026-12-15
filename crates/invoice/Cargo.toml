@@ -10,6 +10,7 @@ description = "Synthetic Invoice plan, journal and isolated execution"
 workspace = true
 
 [dependencies]
+forgecrade-t3.workspace = true
 forgecrade-git.workspace = true
 forgecrade-platform.workspace = true
 forgecrade-persistence.workspace = true
@@ -23,5 +24,4 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-forgecrade-t3.workspace = true
 tokio.workspace = true

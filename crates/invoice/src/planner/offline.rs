@@ -12,6 +12,32 @@ use tokio::runtime::Handle;
 type AfterJob = Box<dyn Fn(&Plan) + Send + Sync>;
 type Peer = T3Adapter<OfflineT3Session>;
 
+// Separate T3 servers avoid a provider queue serializing independent jobs.
+// The coordinator still owns one reservation and accounts for both turns.
+struct Peers {
+    primary: Peer,
+    tax: Option<Peer>,
+}
+
+impl Peers {
+    fn for_role(&self, role: &str) -> &Peer {
+        if matches!(role, "tax-1" | "tax-2") {
+            self.tax.as_ref().unwrap_or(&self.primary)
+        } else {
+            &self.primary
+        }
+    }
+
+    fn shutdown(self, rt: &Handle) -> Result<()> {
+        let tax = self
+            .tax
+            .map(|peer| rt.block_on(peer.into_transport().shutdown()))
+            .transpose();
+        let primary = rt.block_on(self.primary.into_transport().shutdown());
+        tax.and(primary).map_err(|_| InvoiceError::Shutdown)
+    }
+}
+
 /// One Invoice scheduler bound to a verified synthetic T3 peer.
 pub struct OfflineInvoice {
     #[cfg(test)]
@@ -70,6 +96,8 @@ impl Identity {
 #[serde(deny_unknown_fields)]
 struct JobClaim {
     version: u8,
+    #[serde(default)]
+    request: Option<forgecrade_t3::RoleRequest>,
     run: Uuid,
     role: String,
     parents: Vec<Oid>,
@@ -203,7 +231,10 @@ impl Invoice {
         let Ok(_git) = repo.idle_guard() else {
             return Ok(());
         };
-        let Ok(_runtime) = OfflineT3Session::fence_idle(&self.workspace) else {
+        let Ok(_runtime) = OfflineT3Session::fence_idle(
+            &self.workspace,
+            seen.seed.limits.is_some_and(|l| l.concurrency >= 2),
+        ) else {
             return Ok(());
         };
         if repo.base().ok() != Some(seen.seed.base_sha)
@@ -438,18 +469,45 @@ impl OfflineInvoice {
         Ok(controlled)
     }
 
+    fn peers(&self, rt: &Handle, plan: &Plan) -> Result<Peers> {
+        let state = &self.invoice.workspace;
+        let cancel = &self.invoice.cancel;
+        let parallel = plan
+            .seed
+            .limits
+            .is_some_and(|limits| limits.concurrency >= 2)
+            && (self._temporary.is_some() || self.invoice.binding()?.version >= 2);
+        let primary = rt
+            .block_on(self.check.invoice_adapter(state, cancel))
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let mut peers = Peers { primary, tax: None };
+        let setup = rt.block_on(async {
+            if parallel {
+                peers.tax = Some(self.check.invoice_tax_adapter(state, cancel).await?);
+            }
+            peers.primary.check_capabilities(cancel).await?;
+            if let Some(tax) = &peers.tax {
+                tax.check_capabilities(cancel).await?;
+            }
+            Ok::<_, ProviderError>(())
+        });
+        if setup.is_err() {
+            peers.shutdown(rt)?;
+            return Err(InvoiceError::ExternalRuntime);
+        }
+        Ok(peers)
+    }
+
     /// Reopen the runtime for observation only. The peer must attest all
     /// four original turns, including the independent verdict on this SHA.
     fn verify_turns(&self, rt: &Handle, plan: &Plan) -> Result<()> {
         let cancel = &self.invoice.cancel;
-        let peer = rt
-            .block_on(self.check.invoice_adapter(&self.invoice.workspace, cancel))
-            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let peers = self.peers(rt, plan)?;
         let result = (|| {
             let verify = |role: &str, turn: &Turn, output: &str, parents: &[Oid]| {
                 let claim: JobClaim =
                     read_record(&self.invoice.workspace.join(format!("{role}.claim")))?;
-                if claim.version != 1
+                if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
                     || claim.role != role
                     || claim.run != self.run
                     || claim.input != turn.input_sha
@@ -464,7 +522,7 @@ impl OfflineInvoice {
                 )
                 .map_err(|_| InvoiceError::Conflict)?;
                 let Observation::Completed(receipt) = rt
-                    .block_on(peer.inspect_snapshot(&intent, cancel))
+                    .block_on(peers.for_role(role).inspect_snapshot(&intent, cancel))
                     .map_err(|_| InvoiceError::ExternalRuntime)?
                 else {
                     return Err(InvoiceError::Conflict);
@@ -486,10 +544,17 @@ impl OfflineInvoice {
                     if self.invoice.binding()?.seed != plan.seed || self.snapshot()? != *plan {
                         return Err(InvoiceError::Conflict);
                     }
+                    let attestation = claim
+                        .request
+                        .map(|r| {
+                            crate::verify_role(&journal::load(&self.invoice.database)?, &r)?;
+                            r.attest(&receipt, &[]).map_err(|_| InvoiceError::Conflict)
+                        })
+                        .transpose()?;
                     forgecrade_t3::RoleProof {
                         intent,
                         receipt,
-                        attestation: None,
+                        attestation,
                     }
                     .attest_completion(&self.invoice.workspace)
                     .map_err(|_| InvoiceError::Conflict)?;
@@ -516,8 +581,7 @@ impl OfflineInvoice {
                 &[],
             )
         })();
-        rt.block_on(peer.into_transport().shutdown())
-            .map_err(|_| InvoiceError::Shutdown)?;
+        peers.shutdown(rt)?;
         result
     }
 
@@ -617,16 +681,10 @@ impl OfflineInvoice {
             return Ok(current);
         }
         invoice.authority()?;
-        let peer = rt
-            .block_on(
-                self.check
-                    .invoice_adapter(&invoice.workspace, &invoice.cancel),
-            )
-            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let peers = self.peers(rt, &current)?;
         let mut owned = None;
-        let result = self.waves(rt, &peer, &mut owned);
-        rt.block_on(peer.into_transport().shutdown())
-            .map_err(|_| InvoiceError::Shutdown)?;
+        let result = self.waves(rt, &peers, &mut owned);
+        peers.shutdown(rt)?;
         // The child and broker have both been reaped. Only this owner
         // can turn its in-flight cancellation into a confirmed stop.
         let final_state = invoice.update(|current, _| {
@@ -662,7 +720,7 @@ impl OfflineInvoice {
         result
     }
 
-    fn waves(&self, rt: &Handle, peer: &Peer, owned: &mut Option<u64>) -> Result<Plan> {
+    fn waves(&self, rt: &Handle, peers: &Peers, owned: &mut Option<u64>) -> Result<Plan> {
         let invoice = &self.invoice;
         let repo = invoice.repo()?;
         loop {
@@ -734,6 +792,7 @@ impl OfflineInvoice {
                 Ok(())
             };
             let mut reviews = Vec::new();
+            let mut prepared = Vec::new();
             for job in &plan.pending {
                 guard()?;
                 let role = job.name();
@@ -741,7 +800,7 @@ impl OfflineInvoice {
                 let prior = file.try_exists()?;
                 let input = if prior {
                     let claim: JobClaim = read_record(&file)?;
-                    if claim.version != 1
+                    if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
                         || claim.run != self.run
                         || claim.role != role
                         || claim.parents != job.parents
@@ -756,7 +815,8 @@ impl OfflineInvoice {
                     publish(
                         &file,
                         &JobClaim {
-                            version: 1,
+                            version: 2,
+                            request: Some(plan.role_request(&role, input)?),
                             run: self.run,
                             role: role.clone(),
                             parents: job.parents.clone(),
@@ -765,7 +825,29 @@ impl OfflineInvoice {
                     )?;
                     input
                 };
-                let (answer, turn) = self.turn(rt, peer, &plan, &role, input, prior)?;
+                prepared.push((job, role, input, prior));
+            }
+            // Git preparation and commits remain serialized. Drain both
+            // independent provider jobs before committing in graph order.
+            let dispatch = |(_, role, input, prior): &(&crate::Job, String, Oid, bool)| {
+                guard()?;
+                self.turn(rt, peers.for_role(role), &plan, role, *input, *prior)
+            };
+            let results = match prepared.as_slice() {
+                [] => Vec::new(),
+                [single] => vec![dispatch(single)?],
+                [first, second] if plan.seed.limits.is_some_and(|l| l.concurrency >= 2) => {
+                    std::thread::scope(|scope| {
+                        let left =
+                            std::thread::Builder::new().spawn_scoped(scope, || dispatch(first))?;
+                        let right = dispatch(second);
+                        let left = left.join().map_err(|_| InvoiceError::Shutdown)??;
+                        Ok::<_, InvoiceError>(vec![left, right?])
+                    })?
+                }
+                _ => return Err(InvoiceError::Conflict),
+            };
+            for ((job, role, input, _), (answer, turn)) in prepared.into_iter().zip(results) {
                 let value = answer
                     .parse::<u16>()
                     .map_err(|_| InvoiceError::Repository)?;
@@ -818,7 +900,7 @@ impl OfflineInvoice {
                 let prior = file.try_exists()?;
                 if prior {
                     let claim: JobClaim = read_record(&file)?;
-                    if claim.version != 1
+                    if !matches!((claim.version, &claim.request), (1, None) | (2, Some(_)))
                         || claim.run != self.run
                         || claim.role != "review"
                         || claim.input != sha
@@ -831,7 +913,8 @@ impl OfflineInvoice {
                     publish(
                         &file,
                         &JobClaim {
-                            version: 1,
+                            version: 2,
+                            request: Some(plan.role_request("review", sha)?),
                             run: self.run,
                             role: "review".into(),
                             input: sha,
@@ -839,7 +922,7 @@ impl OfflineInvoice {
                         },
                     )?;
                 }
-                let (answer, turn) = self.turn(rt, peer, &plan, "review", sha, prior)?;
+                let (answer, turn) = self.turn(rt, &peers.primary, &plan, "review", sha, prior)?;
                 if plan.reviews.iter().any(|r| {
                     r.turn.as_ref().is_some_and(|t| {
                         t.thread_id == turn.thread_id || t.worktree == turn.worktree
@@ -893,6 +976,15 @@ impl OfflineInvoice {
             DispatchVersion::Scoped,
         )
         .map_err(|_| InvoiceError::Conflict)?;
+        let claim: JobClaim = read_record(&invoice.workspace.join(format!("{role}.claim")))?;
+        if let Some(request) = &claim.request {
+            crate::verify_role(&journal::load(&invoice.database)?, request)?;
+            if request.intent() != &intent
+                || (!prior && request != &plan.role_request(role, input)?)
+            {
+                return Err(InvoiceError::Conflict);
+            }
+        }
         let mut authority = || {
             let live = self.snapshot().map_err(|_| ProviderError::Storage)?;
             invoice
@@ -945,6 +1037,22 @@ impl OfflineInvoice {
             || t.completed_at() > invoice.now()?
         {
             return Err(InvoiceError::Conflict);
+        }
+        if let Some(request) = claim.request {
+            let attestation = Some(
+                request
+                    .attest(&receipt, &[])
+                    .map_err(|_| InvoiceError::Conflict)?,
+            );
+            if !prior {
+                forgecrade_t3::RoleProof {
+                    intent,
+                    receipt: receipt.clone(),
+                    attestation,
+                }
+                .attest_completion(&invoice.workspace)
+                .map_err(|_| InvoiceError::Conflict)?;
+            }
         }
         Ok((
             receipt.output().to_owned(),
@@ -1003,7 +1111,12 @@ mod tests {
             assert_eq!(open().snapshot().unwrap(), reserved);
             child.kill().unwrap();
             child.wait().unwrap();
-            let runtime = OfflineT3Session::fence_idle(state.path()).unwrap();
+            // A parallel reservation requires proof for both supervisors.
+            open().recover_authorization().unwrap();
+            assert_eq!(open().snapshot().unwrap(), reserved);
+            std::fs::create_dir(state.path().join("t3-runtime-tax")).unwrap();
+            std::fs::File::create(state.path().join("t3-runtime-tax/forgecrade.lock")).unwrap();
+            let runtime = OfflineT3Session::fence_idle(state.path(), true).unwrap();
             open().recover_authorization().unwrap();
             assert_eq!(open().snapshot().unwrap(), reserved);
             drop(runtime);
@@ -1225,9 +1338,9 @@ async fn owner_exit_between_jobs_observes_first_claim_and_preserves_charge() {
             profile.after_job = Some(Box::new(move |plan| {
                 controller.control_offline(Control::new(plan.seed.run,crate::ControlAction::Pause)).unwrap();
             }));
-            let peer = rt.block_on(profile.check.invoice_adapter(&invoice.workspace,&invoice.cancel)).unwrap();
+            let peer = profile.peers(&rt,&profile.snapshot().unwrap()).unwrap();
             let result = profile.waves(&rt,&peer,&mut None);
-            rt.block_on(peer.into_transport().shutdown()).unwrap();
+            peer.shutdown(&rt).unwrap();
             assert!(result.is_err());
             // End the process before the supervisor would journal cessation.
             assert!(profile.snapshot().unwrap().lease.is_some());

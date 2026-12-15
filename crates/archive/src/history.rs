@@ -60,6 +60,7 @@ pub(crate) struct Inventory {
     >,
     task: TaskState,
     invoice: Option<Plan>,
+    invoice_events: Vec<PlanEvent>,
 }
 
 impl Inventory {
@@ -116,6 +117,11 @@ impl Inventory {
             observations,
             task,
             invoice,
+            invoice_events: if primary.is_empty() {
+                dedicated
+            } else {
+                primary
+            },
         })
     }
 }
@@ -359,6 +365,7 @@ pub(crate) fn derive(
     }
     if let Some(plan) = &inventory.invoice {
         let mut history = History::new("invoice".into(), plan.seed.base_sha.to_string())?;
+        let first = evidence.next_receipt;
         for review in &plan.reviews {
             history.tip(review.sha);
             for parent in &review.parents {
@@ -396,6 +403,12 @@ pub(crate) fn derive(
                 plan.seed.dispatch_version,
                 |output| output == text,
             )?;
+        }
+        for item in &evidence.records.receipts[first..evidence.next_receipt] {
+            if let Some(record) = &item.attestation {
+                forgecrade_invoice::verify_role(&inventory.invoice_events, record.request())
+                    .map_err(|_| ArchiveError::Invalid("Invoice authorization"))?;
+            }
         }
         if let Some(candidate) = plan.gate.as_ref().and_then(|gate| gate.candidate_sha) {
             history.tip(candidate);

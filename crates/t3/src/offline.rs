@@ -42,13 +42,22 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FixtureProfile {
     Invoice,
+    Tax,
     M2,
 }
 
 impl FixtureProfile {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Invoice | Self::M2 => "t3-runtime",
+            Self::Tax => "t3-runtime-tax",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Invoice => "invoice",
+            Self::Tax => "invoice-tax",
             Self::M2 => "m2",
         }
     }
@@ -70,8 +79,19 @@ impl OfflineT3Session {
     ///
     /// # Errors
     /// Rejects missing or changed lock files and live supervisors.
-    pub fn fence_idle(state: &Path) -> Result<impl Drop, ProviderError> {
-        let path = state.join("t3-runtime/forgecrade.lock");
+    pub fn fence_idle(state: &Path, parallel: bool) -> Result<impl Send, ProviderError> {
+        let primary = Self::fence_directory(&state.join(FixtureProfile::Invoice.directory()))?;
+        let tax = state.join(FixtureProfile::Tax.directory());
+        let auxiliary = match fs::symlink_metadata(&tax) {
+            Ok(_) => Some(Self::fence_directory(&tax)?),
+            Err(error) if !parallel && error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(ProviderError::Storage),
+        };
+        Ok((primary, auxiliary))
+    }
+
+    fn fence_directory(dir: &Path) -> Result<RuntimeLock, ProviderError> {
+        let path = dir.join("forgecrade.lock");
         if path.canonicalize().ok().as_ref() != Some(&path) {
             return Err(ProviderError::Scope);
         }
@@ -250,7 +270,7 @@ impl OfflineT3Session {
             .arg("/broker/codex.sock");
         for (mode, source) in [
             ("--bind", repo.as_path()),
-            ("--bind", state.join("t3-runtime").as_path()),
+            ("--bind", state.join(profile.directory()).as_path()),
             ("--bind", state.join("intervals").as_path()),
             ("--ro-bind", state.join("t3-receipts").as_path()),
         ] {
@@ -346,13 +366,14 @@ impl PreparedState {
         if repo.join(".git/objects/info/alternates").exists() {
             return Err(ProviderError::Scope);
         }
-        for directory in ["t3-runtime", "intervals"] {
+        for directory in [profile.directory(), "intervals"] {
             create_private_directory(&state.join(directory))?;
         }
-        let owner = Arc::new(runtime_lock(&state.join("t3-runtime/forgecrade.lock"))?);
+        let runtime = state.join(profile.directory());
+        let owner = Arc::new(runtime_lock(&runtime.join("forgecrade.lock"))?);
         let journal = Journal::open(state)?;
-        bind_profile(&state.join("t3-runtime"), profile)?;
-        let worktrees_root = state.join("t3-runtime/worktrees");
+        bind_profile(&runtime, profile)?;
+        let worktrees_root = runtime.join("worktrees");
         create_private_directory(&worktrees_root)?;
         let worktrees = worktrees_root.join("repo");
         create_private_directory(&worktrees)?;
@@ -419,7 +440,7 @@ fn bind_profile(runtime: &Path, profile: FixtureProfile) -> Result<(), ProviderE
         }
         Ok(_) => return Err(ProviderError::Scope),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if profile == FixtureProfile::M2 && runtime.join("userdata").exists() {
+            if profile != FixtureProfile::Invoice && runtime.join("userdata").exists() {
                 return Err(ProviderError::Conflict);
             }
             let mut file =
@@ -707,8 +728,13 @@ enum Control {
 }
 
 impl Control {
-    fn args(&self, root: &Path, journal: &Journal) -> Result<Vec<OsString>, ProviderError> {
-        let base = root.join("t3-runtime");
+    fn args(
+        &self,
+        root: &Path,
+        journal: &Journal,
+        profile: FixtureProfile,
+    ) -> Result<Vec<OsString>, ProviderError> {
+        let base = root.join(profile.directory());
         let project = root.join("repo");
         let common = |action: &str| {
             ["thread", action, "--json", "--base-dir"]
@@ -885,12 +911,19 @@ async fn client(
     }
     if matches!(
         (&request, profile),
-        (Control::StartM2 { .. }, FixtureProfile::Invoice)
-            | (Control::Start { .. }, FixtureProfile::M2)
+        (
+            Control::StartM2 { .. },
+            FixtureProfile::Invoice | FixtureProfile::Tax
+        ) | (Control::Start { .. }, FixtureProfile::M2)
     ) {
         return Err(ProviderError::Scope);
     }
-    let args = request.args(&root, &journal)?;
+    if profile == FixtureProfile::Tax
+        && matches!(&request,Control::Start{intent,..} if !matches!(intent.role(),"tax-1"|"tax-2"))
+    {
+        return Err(ProviderError::Scope);
+    }
+    let args = request.args(&root, &journal, profile)?;
     let output = collect(Command::new(T3).args(args), CLI_DEADLINE).await?;
     stream
         .write_all(&output)
@@ -938,13 +971,13 @@ async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderErr
             "--no-browser",
             "--base-dir",
         ])
-        .arg(root.join("t3-runtime"))
+        .arg(root.join(profile.directory()))
         .current_dir(root.join("repo"))
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if profile == FixtureProfile::Invoice {
+    if profile != FixtureProfile::M2 {
         server.arg("--auto-bootstrap-project-from-cwd");
     }
     let mut server = server.spawn().map_err(|_| ProviderError::Unavailable)?;
@@ -973,7 +1006,7 @@ async fn serve(root: PathBuf, profile: FixtureProfile) -> Result<(), ProviderErr
                     .await?;
                 }
             }
-            let args = Control::List.args(&root, &journal)?;
+            let args = Control::List.args(&root, &journal, profile)?;
             if collect(Command::new(T3).args(args), Duration::from_secs(2))
                 .await
                 .is_ok()
@@ -1066,6 +1099,9 @@ pub async fn fixture_sidecar(
     match args.as_slice() {
         [one, two] if one == "serve" && two == "invoice" => {
             serve(root, FixtureProfile::Invoice).await
+        }
+        [one, two] if one == "serve" && two == "invoice-tax" => {
+            serve(root, FixtureProfile::Tax).await
         }
         [one, two] if one == "serve" && two == "m2" => serve(root, FixtureProfile::M2).await,
         _ => Err(ProviderError::Scope),

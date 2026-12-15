@@ -364,7 +364,11 @@ impl Peer {
     async fn tick(&mut self, output: &mut Vec<Value>) -> Result<(), ProviderError> {
         if let Some(turn) = &self.active {
             let cancelled = turn.intent.cancelled(&self.journal)?;
-            if cancelled || !turn.deferred {
+            // Keep the synthetic work observable while still polling for cancellation.
+            let measuring = cfg!(debug_assertions)
+                && matches!(&turn.intent,FixtureScope::Invoice(intent) if matches!(intent.role(),"net-1"|"tax-1"))
+                && now_ms()?.saturating_sub(turn.started_at) < 1300;
+            if cancelled || (!turn.deferred && !measuring) {
                 self.finish(output, cancelled).await?;
             }
         }
@@ -447,7 +451,8 @@ impl Peer {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or(ProviderError::Scope)?;
-        if cwd.parent() != Some(scope.as_path())
+        let tax = cwd.parent() == Some(self.root.join("t3-runtime-tax/worktrees/repo").as_path());
+        if (!tax && cwd.parent() != Some(scope.as_path()))
             || !worktree_valid(worktree)
             || !worktree.starts_with("factory-")
         {
@@ -462,7 +467,7 @@ impl Peer {
             .map_err(|_| ProviderError::Protocol)?
             .trim();
         if branch == crate::m2::BRANCH {
-            if !crate::m2::valid_worktree(worktree) {
+            if tax || !crate::m2::valid_worktree(worktree) {
                 return Err(ProviderError::Scope);
             }
             let intent = M2Input::new(sha)?;
@@ -482,7 +487,7 @@ impl Peer {
             None => (suffix.to_owned(), DispatchVersion::Legacy),
         };
         let intent = TurnIntent::new(&key, sha, dispatch)?;
-        if intent.branch() != branch {
+        if intent.branch() != branch || (tax && !matches!(intent.role(), "tax-1" | "tax-2")) {
             return Err(ProviderError::Scope);
         }
         self.journal.verify_dispatch(&intent)?;

@@ -123,7 +123,32 @@ impl OfflineCheck {
         state: &std::path::Path,
         cancel: &CancellationToken,
     ) -> Result<crate::T3Adapter<crate::OfflineT3Session>, crate::ProviderError> {
-        linux::invoice_adapter(&self.staged, state, cancel).await
+        linux::invoice_adapter(
+            &self.staged,
+            state,
+            cancel,
+            crate::offline::FixtureProfile::Invoice,
+        )
+        .await
+    }
+
+    /// Open a second isolated scheduler limited to independent Invoice tax jobs.
+    ///
+    /// # Errors
+    /// Rejects unavailable isolation or an occupied runtime.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn invoice_tax_adapter(
+        &self,
+        state: &std::path::Path,
+        cancel: &CancellationToken,
+    ) -> Result<crate::T3Adapter<crate::OfflineT3Session>, crate::ProviderError> {
+        linux::invoice_adapter(
+            &self.staged,
+            state,
+            cancel,
+            crate::offline::FixtureProfile::Tax,
+        )
+        .await
     }
 
     /// Run one read-only planner attempt in a dedicated, networkless T3 state.
@@ -403,10 +428,9 @@ mod linux {
         files: &PreparedFiles,
         state: &Path,
         cancel: &CancellationToken,
+        profile: FixtureProfile,
     ) -> Result<T3Adapter<OfflineT3Session>, ProviderError> {
-        let session =
-            OfflineT3Session::launch_prepared(state, files, cancel, FixtureProfile::Invoice)
-                .await?;
+        let session = OfflineT3Session::launch_prepared(state, files, cancel, profile).await?;
         let journal = session.journal.clone();
         let trees = session.worktrees().to_owned();
         Ok(T3Adapter::prepared(
@@ -734,9 +758,14 @@ mod linux {
         .map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
-            invoice_adapter(files, fixture_ref.state.path(), cancel)
-                .await
-                .map_err(adapter_failure(stage))
+            invoice_adapter(
+                files,
+                fixture_ref.state.path(),
+                cancel,
+                FixtureProfile::Invoice,
+            )
+            .await
+            .map_err(adapter_failure(stage))
         };
         let adapter = open(Stage::Launch).await?;
         let produced = invoice_turns(&adapter, &fixture.seed, &staging, cancel).await;

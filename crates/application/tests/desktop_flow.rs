@@ -1879,6 +1879,15 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
         .ok_or("plan")?;
     assert_eq!(gate.status, Status::AwaitingApproval);
     assert_eq!(gate.turns, 4);
+    let one = gate.reviews[0].turn.as_ref().unwrap();
+    let two = gate.reviews[1].turn.as_ref().unwrap();
+    assert!(
+        one.started_at < two.completed_at && two.started_at < one.completed_at,
+        "duration {} / {} ms, start difference {} ms",
+        one.completed_at - one.started_at,
+        two.completed_at - two.started_at,
+        one.started_at.abs_diff(two.started_at)
+    );
     let before = client.invoice_audit().await?;
     drop(client);
     let client = Client::open_at(root.clone()).await?;
@@ -1916,7 +1925,11 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
     }
     assert!(client.archive_capture().await.is_err());
     assert!(records("receipt")?.is_empty());
-    let done = client.invoice_decide(decision).await?.unwrap();
+    let done = client
+        .invoice_decide(decision)
+        .await
+        .expect("verify all four original turns before delivery")
+        .unwrap();
     assert_eq!(records("intent")?, intents);
     assert_eq!(records("receipt")?, originals);
     assert_eq!(
@@ -1926,7 +1939,10 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
             .collect::<std::io::Result<Vec<_>>>()?,
         bytes
     );
-    let backup = client.archive_capture().await?;
+    let backup = client
+        .archive_capture()
+        .await
+        .expect("archive after receipt recovery");
     let copy = client.archive_restore(backup.digest).await?;
     assert_eq!(copy.receipts, 4);
     assert!(matches!(
