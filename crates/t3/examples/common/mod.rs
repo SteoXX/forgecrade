@@ -1,7 +1,7 @@
 //! Private executable for the networkless T3 fixture.
 
 #[cfg(target_os = "linux")]
-pub fn run(limit: forgecrade_t3::StopCode) -> std::process::ExitCode {
+pub(super) fn run(limit: forgecrade_t3::StopCode) -> std::process::ExitCode {
     let mut args = std::env::args_os();
     let Some(program) = args.next() else {
         return std::process::ExitCode::FAILURE;
@@ -28,6 +28,6 @@ pub fn run(limit: forgecrade_t3::StopCode) -> std::process::ExitCode {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run(_: forgecrade_t3::StopCode) -> std::process::ExitCode {
+pub(super) fn run(_: forgecrade_t3::StopCode) -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
