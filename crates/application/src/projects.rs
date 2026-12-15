@@ -11,6 +11,38 @@ pub(super) enum Prepared {
     Workflow(Digest, Box<ProjectAction>),
 }
 
+fn registration_git<T>(
+    phase: &'static str,
+    started: Instant,
+    operation: Result<T, forgecrade_git::GitError>,
+) -> Result<T, AppError> {
+    operation.map_err(|error| {
+        use forgecrade_git::GitError::*;
+        let category = match error {
+            Unavailable => "unavailable",
+            Unverified => "unverified",
+            InvalidInput => "invalid_input",
+            Missing => "missing",
+            Limit => "output_limit",
+            Timeout => "timeout",
+            Exit(_) => "exit",
+            Collision => "collision",
+            Busy => "busy",
+            StaleApproval => "stale",
+            Uncertain => "uncertain",
+            Unsupported => "unsupported",
+            Io(_) => "io",
+            _ => "unknown",
+        };
+        // CLI and test harnesses do not necessarily install a tracing subscriber.
+        eprintln!(
+            "registration_git phase={phase} category={category} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        AppError::Git
+    })
+}
+
 fn inspect(repo: &Path) -> Result<Repository, AppError> {
     Ok(Repository::inspect_before(
         repo,
@@ -111,7 +143,12 @@ impl Session {
         match command {
             Command::Refresh => (),
             Command::Register(path) => {
-                let repo = inspect(&path)?;
+                let started = Instant::now();
+                let repo = registration_git(
+                    "inspect",
+                    started,
+                    Repository::inspect_before(&path, started + Duration::from_secs(4)),
+                )?;
                 let name = repo
                     .path()
                     .file_name()
@@ -119,11 +156,11 @@ impl Session {
                     .ok_or(AppError::Git)?;
                 if self.owner.root().starts_with(repo.path())
                     || repo.path().starts_with(self.owner.root())
-                    || repo.branches()?.is_empty()
+                    || registration_git("branches", started, repo.branches())?.is_empty()
                 {
                     return Err(AppError::Git);
                 }
-                repo.revalidate()?;
+                registration_git("revalidate", started, repo.revalidate())?;
                 let root = repo.scope().parse()?;
                 let identity = repo.identity().parse()?;
                 if let Some(record) = self

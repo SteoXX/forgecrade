@@ -48,6 +48,9 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked --no-fail-fast
           cargo build --workspace --release --locked
+      - name: Exercise concurrent registration on Intel
+        if: matrix.arch == 'x86_64' && !cancelled()
+        run: cargo test --locked -p forgecrade-application --test desktop_flow -- --test-threads=4
       - name: Build and verify app bundle and disk image
         id: package
         env:
