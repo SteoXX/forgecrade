@@ -1311,6 +1311,16 @@ fn pinned_t3_peer_limits_survive_window_restart() -> TestResult<()> {
 #[test]
 #[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
 fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
+    pinned_proposal(false)
+}
+
+#[test]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
+fn pinned_text_author_examples_and_reviewer() -> TestResult<()> {
+    pinned_proposal(true)
+}
+
+fn pinned_proposal(offline: bool) -> TestResult<()> {
     use forgecrade_application::{Command as Action, WorkMode, WorkflowStatus, work_ref};
     let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
     let arena = tempfile::tempdir()?;
@@ -1336,8 +1346,33 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
     display.click(window, 99, 180)?;
     observed(&mut desktop, root, "proposed")?;
     assert_eq!(latest_text(&mut desktop)?, "suggested");
-    display.focus_and_key(window, "Return")?;
-    observed(&mut desktop, root, "review")?;
+    if offline {
+        display.focus_and_key(window, "shift+Tab")?;
+        display.focus_and_key(window, "Return")?;
+        let dialog = wait_for("Text role consent", || {
+            display.visible_window(
+                desktop.child.id(),
+                "^Conferma digest e autorizza Testo T3 offline",
+            )
+        })?;
+        display.focus_and_key(dialog, "alt+y")?;
+        let title = "^Seleziona T3 Code 0.1.16 per Testo";
+        let chooser = wait_for("Text runtime", || {
+            display.visible_window(desktop.child.id(), title)
+        })?;
+        select_directory(&display, chooser, desktop.child.id(), title, &bundle)?;
+        let until = Instant::now() + Duration::from_secs(180);
+        while !root.join("review").exists() {
+            desktop.running()?;
+            if Instant::now() >= until {
+                return Err("Text roles did not reach review".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        display.focus_and_key(window, "Return")?;
+        observed(&mut desktop, root, "review")?;
+    }
     assert_eq!(latest_text(&mut desktop)?, "gate");
     display.focus_and_key(window, "Return")?;
     let dialog = wait_for("delivery", || {
@@ -1356,7 +1391,22 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
     assert_eq!(done.runs[0].planning, proposed.runs[0].planning);
     let flow = done.runs[0].workflow.as_ref().ok_or("workflow")?;
     assert_eq!(flow.status(), WorkflowStatus::Delivered);
-    assert_eq!(flow.mode, WorkMode::Local);
+    if offline {
+        assert_eq!(flow.mode, WorkMode::Offline);
+        let bindings: Vec<_> = flow
+            .attempts
+            .iter()
+            .filter_map(|a| a.outcome.as_ref()?.turn.as_ref())
+            .collect();
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(
+            bindings[2].input_sha,
+            flow.gate().ok_or("delivered gate")?.candidate
+        );
+        assert_ne!(bindings[0].thread_id, bindings[1].thread_id);
+    } else {
+        assert_eq!(flow.mode, WorkMode::Local);
+    }
     assert!(root.join("Testo/.git").join(work_ref(run)).is_file());
     let db = Connection::open_with_flags(
         state.join("forgecrade.sqlite"),
