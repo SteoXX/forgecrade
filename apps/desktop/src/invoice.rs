@@ -62,22 +62,22 @@ pub(crate) fn Invoice(
     let mut reads = use_signal(|| 0u64);
     let mut time = use_signal(now);
     let mut inbox = use_signal(|| false);
-    let mut atlas = use_signal(|| None::<Option<u64>>);
+    let mut atlas = use_signal(|| None::<(&'static str, Option<u64>)>);
     let _ = use_future(move || async move {
         loop {
             let handle = client.peek().clone();
             if let Some(handle) = handle {
                 let latest = handle.task_snapshot().await.ok().map(|state| {
-                    state
-                        .events
-                        .last()
-                        .and_then(|event| match &event.transition {
-                            forgecrade_application::TaskTransition::AwaitingApproval {
-                                gate,
-                                ..
-                            } => Some(gate.expires_at),
-                            _ => None,
-                        })
+                    let last = state.events.last().map(|event| &event.transition);
+                    let label = last.map_or("Da registrare", |event| crate::task::label(event).0);
+                    let expiry = match last {
+                        Some(forgecrade_application::TaskTransition::AwaitingApproval {
+                            gate,
+                            ..
+                        }) => Some(gate.expires_at),
+                        _ => None,
+                    };
+                    (label, expiry)
                 });
                 if latest != *atlas.peek() {
                     atlas.set(latest);
@@ -236,13 +236,34 @@ pub(crate) fn Invoice(
     let pending = working();
     let command_pending = control_pending();
     let plan_data = plan.read();
-    let invoice_expiry = plan_data
+    let request = plan_data
         .as_ref()
-        .filter(|plan| plan.status == Status::AwaitingApproval && !plan.paused)
-        .and_then(|plan| plan.gate.as_ref().map(|gate| gate.expires_at));
-    let [invoice_pending, atlas_pending] = pending_gates(time(), invoice_expiry, atlas().flatten());
-    let inbox_count = usize::from(invoice_pending) + usize::from(atlas_pending);
-    let queue_count = 1 + usize::from(atlas_pending);
+        .filter(|plan| plan.status == Status::AwaitingApproval);
+    let invoice_expiry = request.and_then(|plan| plan.gate.as_ref().map(|gate| gate.expires_at));
+    let (atlas_label, atlas_expiry) = atlas().unwrap_or(("Stato da verificare", None));
+    let [invoice_fresh, atlas_fresh] = unexpired_gates(time(), invoice_expiry, atlas_expiry);
+    let invoice_pending = request.is_some();
+    let atlas_pending = atlas_expiry.is_some();
+    let rows = queue_rows(inbox(), invoice_pending, atlas_pending);
+    let inbox_count = queue_rows(true, invoice_pending, atlas_pending)
+        .into_iter()
+        .filter(|visible| *visible)
+        .count();
+    let queue_count = rows.len();
+    let invoice_label = if invoice_pending && !invoice_fresh {
+        "Decisione scaduta"
+    } else if request.is_some_and(|p| p.paused) {
+        "Decisione sospesa"
+    } else {
+        plan_data
+            .as_ref()
+            .map_or("Da avviare", |p| plan_status(p).0)
+    };
+    let atlas_label = if atlas_pending && !atlas_fresh {
+        "Decisione scaduta"
+    } else {
+        atlas_label
+    };
 
     rsx! {
         section { class: "fixture", aria_label: "Fixture sintetiche",
@@ -273,18 +294,18 @@ pub(crate) fn Invoice(
                         button { r#type: "button", aria_pressed: !inbox(), onclick: move |_| inbox.set(false), Icon { glyph: Glyph::Rows } "Coda {queue_count}" }
                         button { r#type: "button", aria_pressed: inbox(), onclick: move |_| inbox.set(true), Icon { glyph: Glyph::Inbox } "Inbox {inbox_count}" }
                     }
-                    if !inbox() || invoice_pending {
+                    if rows[0] {
                         button { class: "fixture-row", r#type: "button", onclick: move |_| tab.set(if invoice_pending {Tab::Review} else {Tab::Plan}),
                             span { class: "mono active", "Invoice Toy" }
                             b { "Calcolo della fattura" }
-                            small { class: "muted", "{plan_data.as_ref().map_or(\"Da avviare\", |current| plan_status(current).0)}" }
+                            small { class: "muted", "{invoice_label}" }
                         }
                     }
-                    if atlas_pending {
+                    if rows[1] {
                         button { class: "fixture-row", r#type: "button", onclick: move |_| open_atlas.call(()),
                             span { class: "mono active", "Atlas Toy" }
                             b { "Genera la prova di esecuzione" }
-                            small { class: "muted", "In attesa di decisione" }
+                            small { class: "muted", "{atlas_label}" }
                         }
                     }
                     if atlas().is_none() {
@@ -666,7 +687,11 @@ const fn event_name(event: EventKind) -> &'static str {
     }
 }
 
-fn pending_gates(time: Option<u64>, invoice: Option<u64>, atlas: Option<u64>) -> [bool; 2] {
+fn queue_rows(inbox: bool, invoice_open: bool, atlas_open: bool) -> [bool; 2] {
+    [!inbox || invoice_open, !inbox || atlas_open]
+}
+
+fn unexpired_gates(time: Option<u64>, invoice: Option<u64>, atlas: Option<u64>) -> [bool; 2] {
     [invoice, atlas].map(|expiry| time.zip(expiry).is_some_and(|(now, end)| now < end))
 }
 
@@ -689,11 +714,20 @@ mod inbox_tests {
     }
 
     #[test]
+    fn queue_keeps_both_profiles_and_inbox_tracks_consumption_independently_of_expiry() {
+        assert_eq!(queue_rows(false, false, false), [true, true]);
+        assert_eq!(queue_rows(true, false, false), [false, false]);
+        assert_eq!(queue_rows(true, true, true), [true, true]);
+        assert_eq!(queue_rows(true, true, false), [true, false]);
+        assert_eq!(queue_rows(true, false, true), [false, true]);
+    }
+
+    #[test]
     fn pending_decisions_follow_expiry_and_concurrent_consumption() {
-        assert_eq!(pending_gates(Some(1), None, None), [false, false]);
-        assert_eq!(pending_gates(Some(1), None, Some(3)), [false, true]);
-        assert_eq!(pending_gates(Some(1), Some(2), Some(3)), [true, true]);
-        assert_eq!(pending_gates(Some(2), Some(2), Some(3)), [false, true]);
-        assert_eq!(pending_gates(Some(2), Some(2), None), [false, false]);
+        assert_eq!(unexpired_gates(Some(1), None, None), [false, false]);
+        assert_eq!(unexpired_gates(Some(1), None, Some(3)), [false, true]);
+        assert_eq!(unexpired_gates(Some(1), Some(2), Some(3)), [true, true]);
+        assert_eq!(unexpired_gates(Some(2), Some(2), Some(3)), [false, true]);
+        assert_eq!(unexpired_gates(Some(2), Some(2), None), [false, false]);
     }
 }

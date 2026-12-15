@@ -204,7 +204,7 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
     }
 }
 
-const fn label(transition: &TaskTransition) -> (&'static str, &'static str) {
+pub(crate) const fn label(transition: &TaskTransition) -> (&'static str, &'static str) {
     match transition {
         TaskTransition::Registered { .. } => ("Registrato", "positive"),
         TaskTransition::Queued => ("In coda", "muted"),
