@@ -11,6 +11,7 @@ description = "Local Text profile execution and verified private delivery for Fo
 workspace = true
 
 [dependencies]
+forgecrade-platform.workspace = true
 forgecrade-domain.workspace = true
 forgecrade-git.workspace = true
 forgecrade-persistence.workspace = true

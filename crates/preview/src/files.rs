@@ -1,7 +1,7 @@
 //! Filesystem boundaries for confirmed local inputs and state.
 
 use std::{
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
@@ -109,14 +109,7 @@ pub(crate) fn journal_file(state: &Path, projects: Option<&Path>, create: bool) 
     }
 
     if create {
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-
-            builder.mode(0o700);
-        }
-        match builder.create(&private) {
+        match forgecrade_platform::private_directory().create(&private) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Refusal::InvalidInput),

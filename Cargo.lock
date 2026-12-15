@@ -1584,6 +1584,7 @@ dependencies = [
  "forgecrade-git",
  "forgecrade-invoice",
  "forgecrade-persistence",
+ "forgecrade-platform",
  "forgecrade-t3",
  "serde",
  "serde_json",
@@ -1598,6 +1599,7 @@ name = "forgecrade-coda"
 version = "1.0.0-rc.1"
 dependencies = [
  "forgecrade-git",
+ "forgecrade-platform",
  "forgecrade-preview",
  "forgecrade-runtime",
  "rustix",
@@ -1641,6 +1643,7 @@ name = "forgecrade-git"
 version = "1.0.0-rc.1"
 dependencies = [
  "file-id",
+ "forgecrade-platform",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
@@ -1654,6 +1657,7 @@ name = "forgecrade-invoice"
 version = "1.0.0-rc.1"
 dependencies = [
  "forgecrade-persistence",
+ "forgecrade-platform",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -1670,6 +1674,7 @@ version = "1.0.0-rc.1"
 dependencies = [
  "forgecrade-domain",
  "forgecrade-git",
+ "forgecrade-platform",
  "forgecrade-runtime",
  "serde",
  "serde_json",
@@ -1721,6 +1726,7 @@ dependencies = [
  "forgecrade-git",
  "forgecrade-invoice",
  "forgecrade-persistence",
+ "forgecrade-platform",
  "forgecrade-runtime",
  "forgecrade-task",
  "rusqlite",
@@ -1747,6 +1753,7 @@ name = "forgecrade-preview"
 version = "1.0.0-rc.1"
 dependencies = [
  "forgecrade-git",
+ "forgecrade-platform",
  "libc",
  "rusqlite",
  "serde",
@@ -1776,6 +1783,7 @@ dependencies = [
 name = "forgecrade-t3"
 version = "1.0.0-rc.1"
 dependencies = [
+ "forgecrade-platform",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1793,6 +1801,7 @@ dependencies = [
  "forgecrade-domain",
  "forgecrade-git",
  "forgecrade-persistence",
+ "forgecrade-platform",
  "serde",
  "serde_json",
  "tempfile",
@@ -1807,6 +1816,7 @@ dependencies = [
  "forgecrade-domain",
  "forgecrade-git",
  "forgecrade-persistence",
+ "forgecrade-platform",
  "forgecrade-runtime",
  "serde_json",
  "sha2 0.11.3",

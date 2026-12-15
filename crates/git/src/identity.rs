@@ -128,12 +128,6 @@ fn id(path: &Path) -> Result<(String, String), GitError> {
 }
 
 pub(crate) fn create_dir(path: &Path) -> Result<(), GitError> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
+    forgecrade_platform::private_directory().create(path)?;
     Ok(())
 }

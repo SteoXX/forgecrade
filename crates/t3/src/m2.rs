@@ -21,6 +21,7 @@ use crate::{
 
 pub(crate) const BRANCH: &str = "factory/m2/task";
 pub(crate) const MODEL: &str = "gpt-5.2";
+#[cfg(target_os = "linux")]
 pub(crate) const MESSAGE: &str = "Write the synthetic M2 evidence file.";
 pub(crate) const EVIDENCE: &[u8] = "forgecrade · synthetic M2 fixture\n".as_bytes();
 

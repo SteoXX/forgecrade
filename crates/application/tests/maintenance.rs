@@ -19,14 +19,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn private_state(directory: &tempfile::TempDir) -> TestResult<std::path::PathBuf> {
     let path = directory.path().join("private state");
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-
-        builder.mode(0o700);
-    }
-    builder.create(&path)?;
+    forgecrade_platform::private_directory().create(&path)?;
     Ok(path)
 }
 

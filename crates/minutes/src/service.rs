@@ -42,13 +42,7 @@ impl Minutes {
     pub fn open(root: &Path) -> Result<Self, MinutesError> {
         let parent = root.parent().ok_or(MinutesError::State)?.canonicalize()?;
         let root = parent.join(root.file_name().ok_or(MinutesError::State)?);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&root) {
+        match forgecrade_platform::private_directory().create(&root) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err.into()),

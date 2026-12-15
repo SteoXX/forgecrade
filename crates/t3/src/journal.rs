@@ -358,13 +358,7 @@ fn publish<T: Serialize>(path: &Path, value: &T, replace: bool) -> Result<bool, 
 }
 
 pub(crate) fn create_private_directory(path: &Path) -> Result<(), ProviderError> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
+    match forgecrade_platform::private_directory().create(path) {
         Ok(()) => {
             #[cfg(unix)]
             File::open(path.parent().ok_or(ProviderError::Scope)?)

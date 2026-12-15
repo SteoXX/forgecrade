@@ -597,13 +597,7 @@ fn refuse_pending_sidecars(root: &Path) -> Result<()> {
 
 pub(crate) fn private_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     let dir = parent.join(name);
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(&dir) {
+    match forgecrade_platform::private_directory().create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),

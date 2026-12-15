@@ -10,6 +10,7 @@ description = "Synthetic Invoice plan, journal and isolated execution"
 workspace = true
 
 [dependencies]
+forgecrade-platform.workspace = true
 forgecrade-persistence.workspace = true
 serde.workspace = true
 serde_json.workspace = true

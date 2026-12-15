@@ -439,13 +439,9 @@ async fn run(
 }
 
 fn create_workspace(path: &Path) -> std::result::Result<(), Halt> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path).map_err(|_| Halt(Reason::Workspace))
+    forgecrade_platform::private_directory()
+        .create(path)
+        .map_err(|_| Halt(Reason::Workspace))
 }
 
 struct Engine {

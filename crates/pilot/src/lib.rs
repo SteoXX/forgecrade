@@ -554,13 +554,7 @@ pub(crate) fn require_supported() -> Result<()> {
 }
 
 pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.create(path)?;
+    forgecrade_platform::private_directory().create(path)?;
     Ok(())
 }
 

@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+forgecrade-platform.workspace = true
 forgecrade-git.workspace = true
 forgecrade-preview.workspace = true
 forgecrade-runtime.workspace = true

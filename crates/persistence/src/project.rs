@@ -478,8 +478,11 @@ fn decode_path(platform: &str, bytes: Vec<u8>) -> Result<Option<PathBuf>, StoreE
     match platform {
         "windows" if bytes.len().is_multiple_of(2) => {
             let units: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect();
             let path = PathBuf::from(OsString::from_wide(&units));
             if units.contains(&0) || !path.is_absolute() {

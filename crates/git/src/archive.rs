@@ -257,13 +257,7 @@ pub fn restore_archive_pack(
     check_pack(pack)?;
     let parent = destination.parent().ok_or(GitError::InvalidInput)?;
     canonical_dir(parent)?;
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.create(destination)?;
+    forgecrade_platform::private_directory().create(destination)?;
     let root = canonical_dir(destination)?;
     let git = Git::discover()?;
     let deadline = Instant::now() + Duration::from_secs(5);

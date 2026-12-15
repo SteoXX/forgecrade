@@ -10,6 +10,7 @@ description = "Bounded synthetic offline pilot and performance trials"
 workspace = true
 
 [dependencies]
+forgecrade-platform.workspace = true
 forgecrade-application.workspace = true
 forgecrade-archive.workspace = true
 forgecrade-git.workspace = true

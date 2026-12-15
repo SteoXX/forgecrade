@@ -395,14 +395,9 @@ impl Repository {
 
     pub(crate) fn seed(&self, guard: &impl Fn() -> Result<()>) -> Result<Oid> {
         guard()?;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&self.root)?;
+        forgecrade_platform::private_directory()
+            .recursive(true)
+            .create(&self.root)?;
         directory(&self.root)?;
         if missing(&self.path)? {
             let stage = Builder::new().prefix(".seed-").tempdir_in(&self.root)?;

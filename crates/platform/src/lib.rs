@@ -14,20 +14,28 @@ pub fn data_root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("missing user data directory"))
 }
 
+/// Create a directory builder with owner-only access on Unix.
+/// On Windows the new directory inherits the ACL of its private parent.
+/// Callers still validate any existing path before trusting its contents.
+pub fn private_directory() -> fs::DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    fs::DirBuilder::new()
+}
+
 fn prepare(root: &Path) -> io::Result<()> {
     if !root.is_absolute() {
         return Err(io::Error::other(
             "expected an absolute application directory",
         ));
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(root)?;
+    private_directory().recursive(true).create(root)?;
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() {
         return Err(io::Error::other("invalid application directory"));

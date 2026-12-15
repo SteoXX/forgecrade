@@ -437,13 +437,7 @@ fn ensure_fixture_root(path: &Path) -> Result<()> {
 fn ensure_directory(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or(TaskError::Command)?;
     canonical_directory(parent)?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
+    match forgecrade_platform::private_directory().create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
