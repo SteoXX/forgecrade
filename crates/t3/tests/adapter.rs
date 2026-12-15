@@ -286,6 +286,20 @@ mod cases {
             .unwrap_err();
         assert!(matches!(stopped, ProviderError::Stopped(StopCode::Quota)));
         assert!(!stopped.to_string().contains("secret fixture"));
+        let restarted = fixture.adapter();
+        let mut no_dispatch = || panic!("quota recovery cannot acquire a new lease");
+        assert!(matches!(
+            restarted
+                .start(
+                    &fixture.intent,
+                    "waiting",
+                    &mut no_dispatch,
+                    &fixture.cancel
+                )
+                .await,
+            Err(ProviderError::Stopped(StopCode::Quota))
+        ));
+        assert_eq!(fixture.peer.state.lock().unwrap().starts, 1);
         assert!(!fixture.receipt_path().exists());
     }
 
