@@ -150,9 +150,6 @@ async fn original_drift_withdraws_gate_while_preserving_review_evidence()
 #[cfg(target_os = "linux")]
 async fn archived_legacy_decision_is_read_only_and_confirms_exact_ref()
 -> Result<(), Box<dyn std::error::Error>> {
-    use serde_json::json;
-    use std::os::unix::fs::MetadataExt;
-
     let area = tempfile::tempdir()?;
     let root = area.path().canonicalize()?.join("minutes");
     let fixture = Minutes::open(&root)?;
@@ -167,6 +164,27 @@ async fn archived_legacy_decision_is_read_only_and_confirms_exact_ref()
             .status,
         MinutesStatus::Delivered,
     );
+    legacy_files(&root, gate, &evidence, true)?;
+    let before = std::fs::read(root.join("decision.json"))?;
+    let observed = fixture.view();
+    assert_eq!(observed.status, MinutesStatus::Delivered);
+    assert_eq!(observed.evidence, Some(evidence));
+    assert_eq!(observed.gate, None);
+    assert_eq!(std::fs::read(root.join("decision.json"))?, before);
+    assert!(!root.join("rust-journal-v1.json").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_files(
+    root: &std::path::Path,
+    gate: forgecrade_minutes::MinutesGate,
+    evidence: &forgecrade_minutes::MinutesEvidence,
+    delivered: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+    let project = gate.project;
     let repo = root.join("repo");
     let inode = std::fs::metadata(&repo)?.ino().to_string();
     let review_at = gate.expires_at - forgecrade_domain::APPROVAL_LIFETIME_MS;
@@ -231,14 +249,131 @@ async fn archived_legacy_decision_is_read_only_and_confirms_exact_ref()
     // freshly made temporary fixture. The original delivery ref is still exact.
     std::fs::remove_file(root.join("rust-journal-v1.json"))?;
     for (name, value) in legacy {
+        if !delivered && name == "decision.json" {
+            continue;
+        }
         std::fs::write(root.join(name), serde_json::to_vec(&value)?)?;
     }
-    let before = std::fs::read(root.join("decision.json"))?;
-    let observed = fixture.view();
-    assert_eq!(observed.status, MinutesStatus::Delivered);
-    assert_eq!(observed.evidence, Some(evidence));
-    assert_eq!(observed.gate, None);
-    assert_eq!(std::fs::read(root.join("decision.json"))?, before);
-    assert!(!root.join("rust-journal-v1.json").exists());
+
+    if delivered {
+        return Ok(());
+    }
+    let receipts = root.join("t3-receipts");
+    std::fs::create_dir(&receipts)?;
+    for (role, turn, sha, output) in [
+        ("minutes", author, project.base, "DONE".to_owned()),
+        (
+            "inspect",
+            reviewer,
+            gate.candidate,
+            format!("APPROVE {}", gate.candidate),
+        ),
+    ] {
+        let key = format!("{}-{role}", project.run);
+        std::fs::write(
+            receipts.join(format!("{key}.intent")),
+            json!({"key":key,"sha":sha,"version":1,"dispatchVersion":2,"model":"gpt-6-luna"})
+                .to_string(),
+        )?;
+        std::fs::write(
+            receipts.join(format!("{key}.receipt")),
+            json!({"turn":turn,"output":output}).to_string(),
+        )?;
+        let tree = root
+            .join(role)
+            .join("t3-runtime/worktrees/repo")
+            .join(turn["worktree"].as_str().ok_or("worktree")?);
+        std::fs::create_dir_all(tree.parent().ok_or("parent")?)?;
+        let git = |args: &[&str]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let result = std::process::Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()?;
+            if !result.status.success() {
+                return Err("synthetic checkout".into());
+            }
+            Ok(result.stdout)
+        };
+        git(&[
+            "worktree",
+            "add",
+            "-b",
+            &format!("factory/{}/{role}", project.run),
+            tree.to_str().ok_or("tree")?,
+            sha.as_str(),
+        ])?;
+        if role == "minutes" {
+            for name in ["format.mjs", "format.test.mjs"] {
+                std::fs::write(
+                    tree.join(name),
+                    git(&["show", &format!("{}:{name}", gate.candidate)])?,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux, Bubblewrap user namespaces, prlimit and system Node"]
+async fn original_legacy_gate_requires_explicit_binding_and_unchanged_trees()
+-> Result<(), Box<dyn std::error::Error>> {
+    let area = tempfile::tempdir()?;
+    let root = area.path().canonicalize()?.join("minutes");
+    let fixture = Minutes::open(&root)?;
+    let project = fixture.register()?.project.ok_or("registration")?;
+    let ready = fixture.start(project, Default::default()).await?;
+    let gate = ready.gate.ok_or("gate")?;
+    legacy_files(&root, gate, &ready.evidence.ok_or("qa")?, false)?;
+    assert!(fixture.view().gate.is_none());
+    assert!(
+        fixture
+            .decide(gate, Choice::Approve, Default::default())
+            .await
+            .is_err()
+    );
+    let copy = area.path().join("copy");
+    let restored = Minutes::open(&copy)?;
+    for file in ["registry", "start", "evidence", "review", "gate"] {
+        let name = format!("{file}.json");
+        std::fs::copy(root.join(&name), copy.join(&name))?;
+    }
+    assert!(restored.reassociate(project).is_err());
+    let bound = fixture.clone().reassociate(project)?;
+    assert_eq!(bound.view().gate, Some(gate));
+    let path = root.join("inspect/t3-runtime/worktrees/repo/reviewer-checkout/format.mjs");
+    let bytes = std::fs::read(&path)?;
+    std::fs::write(&path, "// drift")?;
+    assert!(
+        bound
+            .decide(gate, Choice::Approve, Default::default())
+            .await
+            .is_err()
+    );
+    assert!(!root.join("decision.json").exists());
+    std::fs::write(&path, bytes)?;
+    assert!(bound.view().gate.is_none());
+    let rebound = fixture.reassociate(project)?;
+    assert_eq!(
+        rebound
+            .decide(gate, Choice::Approve, Default::default())
+            .await?
+            .status,
+        MinutesStatus::Delivered
+    );
+    let decision = std::fs::read(root.join("decision.json"))?;
+    assert!(
+        rebound
+            .decide(gate, Choice::Reject, Default::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(root.join("decision.json"))?, decision);
     Ok(())
 }

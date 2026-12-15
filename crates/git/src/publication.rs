@@ -83,7 +83,8 @@ impl CheckoutSnapshot {
         Ok(Self { entries })
     }
 
-    fn unchanged(&self) -> Result<(), GitError> {
+    /// Refuse any changes after the observation was captured.
+    pub fn unchanged(&self) -> Result<(), GitError> {
         for (path, expected) in &self.entries {
             if &stamp(path)? != expected {
                 return Err(GitError::StaleApproval);
@@ -181,7 +182,7 @@ impl IsolatedRepository {
         self.repository.require_local()?;
         delivery.snapshot.unchanged()?;
         self.verify_target(delivery)?;
-        publish_ref(&self.repository, delivery, &now)?;
+        publish_ref(&self.repository, delivery, &now, None)?;
         self.repository
             .confirm_delivery(delivery)
             .map_err(|_| GitError::Uncertain)
@@ -251,7 +252,7 @@ impl IsolatedRepository {
         }
         run(&mut destination.command(), ["unpack-objects", "-q"], &pack)?;
         authenticate(destination, &delivery.candidate)?;
-        publish_ref(destination, delivery, &now)?;
+        publish_ref(destination, delivery, &now, None)?;
         destination
             .confirm_observed(delivery.attribution, &delivery.candidate, || {
                 authenticate(destination, &delivery.candidate)
@@ -301,6 +302,27 @@ impl Repository {
         self.confirm_observed(Attribution::Text { run, gate }, candidate, || {
             self.verify_catalog(candidate)
         })
+    }
+
+    /// Consume an explicitly rebound Minutes approval. Both original branches
+    /// must still match in the same transaction that creates the private ref.
+    pub fn publish_rebound_minutes(
+        &self,
+        delivery: &Delivery,
+        now: impl Fn() -> u64,
+    ) -> Result<(), GitError> {
+        let Attribution::Minutes { run } = delivery.attribution else {
+            return Err(GitError::InvalidInput);
+        };
+        if delivery.base_branch != "main"
+            || self.parents(&delivery.candidate)? != [delivery.base.as_str()]
+        {
+            return Err(GitError::Unverified);
+        }
+        self.read_flat(&delivery.candidate, &["format.mjs", "format.test.mjs"])?;
+        publish_ref(self, delivery, now, Some(run))?;
+        self.confirm_minutes(run, &delivery.candidate, &delivery.base)
+            .map_err(|_| GitError::Uncertain)
     }
 
     /// Reconcile Minutes by its exact attributed ref and expected two-file revision.
@@ -404,6 +426,7 @@ fn publish_ref(
     destination: &Repository,
     delivery: &Delivery,
     now: impl Fn() -> u64,
+    legacy_minutes: Option<Uuid>,
 ) -> Result<(), GitError> {
     destination.require_local()?;
     let base_ref = format!("refs/heads/{}", delivery.base_branch);
@@ -428,6 +451,16 @@ fn publish_ref(
     let mut preparation = String::new();
     writeln!(preparation, "verify {base_ref} {}", delivery.base)
         .map_err(|_| GitError::Unverified)?;
+    if let Some(run) = legacy_minutes {
+        for (role, sha) in [
+            ("minutes", &delivery.base),
+            ("inspect", &delivery.candidate),
+        ] {
+            let branch = format!("refs/heads/factory/{run}/{role}");
+            ensure_ref_paths(destination, &branch)?;
+            writeln!(preparation, "verify {branch} {sha}").map_err(|_| GitError::Unverified)?;
+        }
+    }
     writeln!(preparation, "create {reference} {}", delivery.candidate)
         .map_err(|_| GitError::Unverified)?;
     preparation.push_str("prepare\n");

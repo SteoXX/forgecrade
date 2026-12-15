@@ -8,6 +8,7 @@ mod catalog;
 mod command;
 mod fixture;
 mod identity;
+mod minutes;
 mod publication;
 mod repository;
 

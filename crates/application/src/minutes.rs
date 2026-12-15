@@ -16,8 +16,31 @@ impl From<MinutesError> for AppError {
 
 impl Client {
     async fn minutes(&self) -> Result<Minutes, AppError> {
-        self.blocking(|s| Ok(Minutes::open(&s.owner.root().join("minutes"))?))
-            .await
+        self.blocking(|s| match &s.rebound_minutes {
+            Some(fixture) => Ok(fixture.clone()),
+            None => Ok(Minutes::open(&s.owner.root().join("minutes"))?),
+        })
+        .await
+    }
+
+    /// Explicitly bind one original legacy gate for this active session only.
+    pub async fn minutes_reassociate(
+        &self,
+        project: MinutesProject,
+    ) -> Result<MinutesView, AppError> {
+        self.blocking(move |s| {
+            if !s.checks_available {
+                return Err(AppError::Unavailable);
+            }
+            let fixture = Minutes::open(&s.owner.root().join("minutes"))?.reassociate(project)?;
+            let view = fixture.view();
+            if view.gate.is_none() {
+                return Err(AppError::Stale);
+            }
+            s.rebound_minutes = Some(fixture);
+            Ok(view)
+        })
+        .await
     }
 
     /// Inspect historical or current fixture evidence.

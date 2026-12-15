@@ -18,19 +18,21 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const NAMES: &[&str] = &["format.mjs", "format.test.mjs"];
-const SEED: &[u8] = b"export function formatMinutes(minutes) { return String(minutes) }\n";
-const SEED_TEST: &[u8] = b"// Add regression tests here.\n";
-const LOCAL_DRAFT: &[u8] =
+pub(crate) const NAMES: &[&str] = &["format.mjs", "format.test.mjs"];
+pub(crate) const SEED: &[u8] =
+    b"export function formatMinutes(minutes) { return String(minutes) }\n";
+pub(crate) const SEED_TEST: &[u8] = b"// Add regression tests here.\n";
+pub(crate) const LOCAL_DRAFT: &[u8] =
     b"export function formatMinutes(minutes) { return String(minutes) }\n// Local draft\n";
 const IMPLEMENTATION: &str = "export function formatMinutes(minutes) {\n  const pad = (value) => String(value).padStart(2, '0')\n  return pad(Math.floor(minutes / 60)) + ':' + pad(minutes % 60)\n}\n";
 const REGRESSION: &str = "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {formatMinutes} from './format.mjs'\ntest('zero', () => assert.equal(formatMinutes(0), '00:00'))\ntest('hour boundary', () => assert.equal(formatMinutes(65), '01:05'))\ntest('upper boundary', () => assert.equal(formatMinutes(5999), '99:59'))\n";
-const CHECK_DEADLINE: Duration = Duration::from_secs(8);
+pub(crate) const CHECK_DEADLINE: Duration = Duration::from_secs(8);
 
 /// A private synthetic fixture and a durable authorization history.
 #[derive(Clone, Debug)]
 pub struct Minutes {
     root: PathBuf,
+    binding: Option<std::sync::Arc<crate::legacy::Binding>>,
 }
 
 impl Minutes {
@@ -48,7 +50,19 @@ impl Minutes {
             Err(err) => return Err(err.into()),
         }
         verify_root(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            binding: None,
+        })
+    }
+
+    /// Reconnect only the original operational project for this in-memory session.
+    pub fn reassociate(mut self, project: MinutesProject) -> Result<Self, MinutesError> {
+        verify_root(&self.root)?;
+        let _owner = journal::lease(&self.root)?;
+        let binding = crate::legacy::bind(&self.root, project)?;
+        self.binding = Some(std::sync::Arc::new(binding));
+        Ok(self)
     }
 
     /// Create the fixed local fixture once and record the scoped base.
@@ -100,7 +114,19 @@ impl Minutes {
     fn read_view(&self) -> Result<MinutesView, MinutesError> {
         verify_root(&self.root)?;
         let Some(record) = journal::load(&self.root)? else {
-            return crate::legacy::view(&self.root);
+            let mut view = crate::legacy::view(&self.root)?;
+            if view.reassociation_available
+                && let Some(binding) = &self.binding
+            {
+                if binding.current(&self.root).is_ok() {
+                    view.gate = Some(binding.gate);
+                    view.status = MinutesStatus::Review;
+                    view.reassociation_available = false;
+                } else {
+                    view.status = MinutesStatus::Invalidated;
+                }
+            }
+            return Ok(view);
         };
         let mut view = MinutesView::new(MinutesStatus::Paused);
         view.project = Some(record.project);
@@ -339,6 +365,9 @@ impl Minutes {
     ) -> Result<MinutesView, MinutesError> {
         verify_root(&self.root)?;
         let _owner = journal::lease(&self.root)?;
+        if let Some(binding) = &self.binding {
+            return binding.consume(&self.root, gate, choice, cancel, runtime);
+        }
         let mut history = journal::load(&self.root)?.ok_or(MinutesError::Stale)?;
         let Phase::Evaluated(evaluation) = history.phase()? else {
             return Err(MinutesError::Stale);
@@ -450,7 +479,7 @@ fn hash(bytes: &[u8]) -> String {
     Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
 }
 
-fn read_bytes(path: &Path, bound: u64) -> Result<Vec<u8>, MinutesError> {
+pub(crate) fn read_bytes(path: &Path, bound: u64) -> Result<Vec<u8>, MinutesError> {
     let input: File = journal::plain_file(path, bound)?;
     let mut buffer = Vec::new();
     input.take(bound + 1).read_to_end(&mut buffer)?;

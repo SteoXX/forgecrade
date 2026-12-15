@@ -436,7 +436,8 @@ pub struct PlanTurn {
 }
 
 impl PlanTurn {
-    pub(crate) fn valid(&self) -> bool {
+    /// Validate bounded runtime identifiers, worktree name and timestamps.
+    pub fn valid(&self) -> bool {
         fn runtime_id(id: &str) -> bool {
             (1..=100).contains(&id.len())
                 && id

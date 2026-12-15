@@ -17,6 +17,7 @@ enum Action {
     Read,
     Register,
     Start(MinutesProject),
+    Reassociate(MinutesProject),
     Decide(MinutesGate, Choice),
 }
 
@@ -41,6 +42,7 @@ pub(crate) fn Minutes(
                 let result = match action {
                     Action::Read => source.minutes_view().await,
                     Action::Register => source.minutes_register().await,
+                    Action::Reassociate(project) => source.minutes_reassociate(project).await,
                     Action::Start(project) => source.minutes_start(project).await,
                     Action::Decide(gate, choice) => source.minutes_decide(gate, choice).await,
                 };
@@ -104,6 +106,16 @@ pub(crate) fn Minutes(
                 if let Some(data) = data.as_ref() {
                     if let Some(project) = data.project {
                         ShaLine { value: project.base.to_string(), label: "Revisione di base" }
+                        if data.reassociation_available && checks_available {
+                            button { class: "btn outline", r#type: "button", disabled: busy,
+                                onclick: move |_| async move {
+                                    if confirm("Riassocia Minutes", format!("Verifica il progetto originale sulla base {} e abilita la decisione per questa sessione. La consegna richiede una conferma separata.", project.base)).await {
+                                        submit.call(Action::Reassociate(project));
+                                    }
+                                },
+                                "Riassocia il progetto originale"
+                            }
+                        }
                         if data.status == MinutesStatus::Registered {
                             button { class: "btn accent action-start", r#type: "button",
                                 disabled: busy || !checks_available,

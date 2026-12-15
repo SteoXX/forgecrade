@@ -1,4 +1,4 @@
-//! Read-only projection of the legacy JSON records and independently verified Git delivery.
+//! Historical records are inert until the original project is explicitly rebound.
 
 use crate::journal;
 use crate::{
@@ -94,7 +94,7 @@ struct Gate {
     destination: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Decision {
     action: Choice,
@@ -286,8 +286,9 @@ pub(crate) fn view(root: &Path) -> Result<MinutesView, MinutesError> {
         if crate::service::now()? >= gate.expires_at {
             view.status = MinutesStatus::Expired;
         }
-        // Unconsumed legacy approvals are observational only. Issuing the
-        // previous runtime's action would require its original worktree authority.
+        view.reassociation_available = cfg!(target_os = "linux")
+            && view.status == MinutesStatus::Paused
+            && legacy_repository(root, &registry).is_ok();
         return Ok(view);
     };
     if choice.run != gate.run
@@ -376,5 +377,187 @@ mod tests {
             Reason::Tests.description(),
             "Test di regressione insufficienti"
         );
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Binding {
+    pub(crate) gate: crate::MinutesGate,
+    snapshot: forgecrade_git::CheckoutSnapshot,
+}
+
+pub(crate) fn bind(root: &Path, project: MinutesProject) -> Result<Binding, MinutesError> {
+    use crate::service::{LOCAL_DRAFT, NAMES, SEED, SEED_TEST, read_bytes};
+    if journal::load(root)?.is_some() || !cfg!(target_os = "linux") || project.run.is_nil() {
+        return Err(MinutesError::Stale);
+    }
+    let observed = view(root)?;
+    if !observed.reassociation_available
+        || observed.project != Some(project)
+        || journal::read::<bool>(root, "failed.json")?.is_some()
+    {
+        return Err(MinutesError::Stale);
+    }
+    let registry = journal::read::<Registry>(root, "registry.json")?.ok_or(MinutesError::Stale)?;
+    let repo = legacy_repository(root, &registry)?;
+    let gate = journal::read::<Gate>(root, "gate.json")?.ok_or(MinutesError::Stale)?;
+    let evidence = journal::read::<Evidence>(root, "evidence.json")?.ok_or(MinutesError::Stale)?;
+    let review = journal::read::<Review>(root, "review.json")?.ok_or(MinutesError::Stale)?;
+    let author = &evidence.implementation;
+    let candidate = evidence.candidate;
+    if !review.pass
+        || review.reason.is_some()
+        || !author.valid()
+        || !review.turn.valid()
+        || author.completed_at > review.turn.started_at
+        || review.turn.completed_at > crate::service::now()?
+        || !proof(root, project.run, "minutes", project.base, author, "DONE")
+        || !proof(
+            root,
+            project.run,
+            "inspect",
+            candidate,
+            &review.turn,
+            &format!("APPROVE {candidate}"),
+        )
+        || repo.read_flat(project.base.as_str(), NAMES)? != [SEED, SEED_TEST]
+        || read_bytes(&repo.path().join(NAMES[0]), 6000)? != LOCAL_DRAFT
+        || read_bytes(&repo.path().join(NAMES[1]), 6000)? != SEED_TEST
+        || repo
+            .diff(project.base.as_str(), candidate.as_str())?
+            .trim_end_matches('\n')
+            != evidence.diff.trim_end_matches('\n')
+    {
+        return Err(MinutesError::Stale);
+    }
+    let tree = |role: &str, turn: &PlanTurn| {
+        root.join(role)
+            .join("t3-runtime/worktrees/repo")
+            .join(&turn.worktree)
+    };
+    let mut paths = repo.minutes_paths(
+        project.run,
+        project.base.as_str(),
+        candidate.as_str(),
+        [&tree("minutes", author), &tree("inspect", &review.turn)],
+    )?;
+    paths.extend(NAMES.iter().map(|name| repo.path().join(name)));
+    paths.extend(
+        ["registry", "start", "review", "gate", "evidence"]
+            .map(|name| root.join(format!("{name}.json"))),
+    );
+    for role in ["minutes", "inspect"] {
+        for suffix in ["intent", "receipt"] {
+            paths.push(
+                root.join("t3-receipts")
+                    .join(format!("{}-{role}.{suffix}", project.run)),
+            );
+        }
+    }
+    let snapshot = forgecrade_git::CheckoutSnapshot::capture(&paths)?;
+    let gate = crate::MinutesGate {
+        project,
+        candidate,
+        expires_at: gate.expires_at,
+    };
+    if crate::service::now()? >= gate.expires_at {
+        return Err(MinutesError::Stale);
+    }
+    Ok(Binding { gate, snapshot })
+}
+
+impl Binding {
+    pub(crate) fn current(&self, root: &Path) -> Result<Repository, MinutesError> {
+        self.snapshot.unchanged()?;
+        let verified = bind(root, self.gate.project)?;
+        if verified.gate != self.gate {
+            return Err(MinutesError::Stale);
+        }
+        self.snapshot.unchanged()?;
+        let registry =
+            journal::read::<Registry>(root, "registry.json")?.ok_or(MinutesError::Stale)?;
+        legacy_repository(root, &registry)
+    }
+
+    pub(crate) fn consume(
+        &self,
+        root: &Path,
+        gate: crate::MinutesGate,
+        choice: Choice,
+        cancel: &tokio_util::sync::CancellationToken,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<MinutesView, MinutesError> {
+        use crate::service::{CHECK_DEADLINE, NAMES, now};
+        use forgecrade_git::{Attribution, Delivery};
+        use std::io::Write;
+        if gate != self.gate || cancel.is_cancelled() {
+            return Err(MinutesError::Stale);
+        }
+        let repo = self.current(root)?;
+        let delivery = if choice == Choice::Approve {
+            let files = repo.read_flat(gate.candidate.as_str(), NAMES)?;
+            let [module, tests] = files.as_slice() else {
+                return Err(MinutesError::Stale);
+            };
+            let report = runtime.block_on(forgecrade_runtime::run_minutes(
+                module,
+                tests,
+                CHECK_DEADLINE,
+                cancel.child_token(),
+            ));
+            let evidence = view(root)?.evidence.ok_or(MinutesError::Stale)?;
+            if !report.accepted || report.exit != evidence.exit || report.summary != evidence.output
+            {
+                return Err(MinutesError::Stale);
+            }
+            Some(Delivery::new(
+                "main",
+                gate.project.base.as_str(),
+                gate.candidate.as_str(),
+                Attribution::Minutes {
+                    run: gate.project.run,
+                },
+                gate.expires_at,
+                self.snapshot.clone(),
+            )?)
+        } else {
+            None
+        };
+        self.current(root)?;
+        let at = now()?;
+        if at >= gate.expires_at || cancel.is_cancelled() {
+            return Err(MinutesError::Stale);
+        }
+        let decision = Decision {
+            action: choice,
+            run: gate.project.run,
+            base: gate.project.base,
+            candidate: gate.candidate,
+            expires_at: gate.expires_at,
+            destination: DESTINATION.into(),
+            at,
+        };
+        let mut stage = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(&mut stage, &decision).map_err(|_| MinutesError::State)?;
+        stage.flush()?;
+        stage.as_file().sync_all()?;
+        self.snapshot.unchanged()?;
+        if now()? >= gate.expires_at || cancel.is_cancelled() {
+            return Err(MinutesError::Stale);
+        }
+        stage
+            .persist_noclobber(root.join("decision.json"))
+            .map_err(|_| MinutesError::Stale)?;
+        std::fs::File::open(root)?.sync_all()?;
+        if let Some(delivery) = delivery {
+            let _ = repo.publish_rebound_minutes(&delivery, || {
+                if cancel.is_cancelled() {
+                    u64::MAX
+                } else {
+                    now().unwrap_or(u64::MAX)
+                }
+            });
+        }
+        view(root)
     }
 }

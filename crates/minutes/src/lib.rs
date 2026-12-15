@@ -109,6 +109,8 @@ pub struct MinutesView {
     pub veto: Option<ReviewVeto>,
     /// Decision scope, present only for a currently valid review.
     pub gate: Option<MinutesGate>,
+    /// A historical gate requires explicit verification of its original project.
+    pub reassociation_available: bool,
     /// The original working files no longer match their initial local draft.
     pub draft_changed: bool,
 }
@@ -121,6 +123,7 @@ impl MinutesView {
             evidence: None,
             veto: None,
             gate: None,
+            reassociation_available: false,
             draft_changed: false,
         }
     }
