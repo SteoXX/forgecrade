@@ -86,7 +86,7 @@ pub(super) fn render(
     let (label, tone) = workflow_label(flow.phase);
     let mode_label = match flow.mode {
         WorkMode::Local => "Worker locali",
-        WorkMode::T3 => "T3 Code",
+        WorkMode::T3 => "T3 Code · storico in sola lettura",
     };
     rsx! {
         section { class: "workflow-section", aria_label: "Stato di esecuzione",
@@ -101,7 +101,7 @@ pub(super) fn render(
             if let Some(reason) = flow.reason() {
                 p { class: "notice warning", "{hold_label(reason)}" }
             }
-            if matches!(flow.phase, ApprovalPhase::Running) {
+            if flow.mode==WorkMode::Local && matches!(flow.phase, ApprovalPhase::Running) {
                 button {
                     r#type: "button", class: "btn outline action-start",
                     disabled: !control_enabled,
@@ -121,7 +121,7 @@ pub(super) fn render(
                             run,
                             gate,
                             mode,
-                            disabled,
+                            disabled: disabled || flow.mode==WorkMode::T3,
                             on_action,
                         }
                     }

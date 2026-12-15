@@ -324,6 +324,14 @@ impl Session {
             )?;
             return Ok(Prepared::Recorded);
         }
+        if let Command::Pause(id) | Command::Decide(id, ..) = &command
+            && find_run(&project, *id)?
+                .workflow
+                .as_ref()
+                .is_some_and(|flow| flow.mode == WorkMode::T3)
+        {
+            return Err(AppError::Unavailable);
+        }
         if let Command::Pause(run) = command {
             return Ok(Prepared::Workflow(
                 root,

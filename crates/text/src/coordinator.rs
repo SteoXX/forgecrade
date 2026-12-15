@@ -174,6 +174,19 @@ impl TextWorkflow {
         if cancel.is_cancelled() {
             return Err(TextError::Stopped);
         }
+        self.blocking(move |this| {
+            let view = this.read(scope)?;
+            if scope
+                .run(&view)?
+                .workflow
+                .as_ref()
+                .is_some_and(|flow| flow.mode == WorkMode::T3)
+            {
+                return Err(TextError::Unavailable);
+            }
+            Ok(())
+        })
+        .await?;
         // Journal fences both non-executing commands without acquiring the worker lock.
         if matches!(
             &action,
@@ -304,6 +317,9 @@ impl TextWorkflow {
             let Some(flow) = scope.run(&view)?.workflow.as_ref() else {
                 return Ok(view);
             };
+            if flow.mode == WorkMode::T3 {
+                return Ok(view);
+            }
             match flow.phase {
                 ApprovalPhase::Paused {
                     reason: WorkHold::Stopping,
