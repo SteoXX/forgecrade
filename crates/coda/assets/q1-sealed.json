@@ -1,0 +1,420 @@
+[
+  {
+    "criterion": "status",
+    "args": [
+      "--status",
+      "open"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 0,
+      "stdout": {
+        "ids": [
+          "z7",
+          "g4",
+          "a1",
+          "k8"
+        ],
+        "minutes": 11
+      }
+    }
+  },
+  {
+    "criterion": "status",
+    "args": [
+      "--status",
+      "done"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 0,
+      "stdout": {
+        "ids": [
+          "b2",
+          "m9"
+        ],
+        "minutes": 5
+      }
+    }
+  },
+  {
+    "criterion": "status",
+    "args": [
+      "--status",
+      "open"
+    ],
+    "input": [
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 0,
+      "stdout": {
+        "ids": [
+          "g4"
+        ],
+        "minutes": 0
+      }
+    }
+  },
+  {
+    "criterion": "empty",
+    "args": [
+      "--status",
+      "done"
+    ],
+    "input": [
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 0,
+      "stdout": {
+        "ids": [],
+        "minutes": 0
+      }
+    }
+  },
+  {
+    "criterion": "empty",
+    "args": [
+      "--status",
+      "open"
+    ],
+    "input": [],
+    "expected": {
+      "exitCode": 0,
+      "stdout": {
+        "ids": [],
+        "minutes": 0
+      }
+    }
+  },
+  {
+    "criterion": "usage",
+    "args": [
+      "--status",
+      "waiting"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 2,
+      "stdout": ""
+    }
+  },
+  {
+    "criterion": "usage",
+    "args": [
+      "--unexpected",
+      "open"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 2,
+      "stdout": ""
+    }
+  },
+  {
+    "criterion": "usage",
+    "args": [
+      "--status"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 2,
+      "stdout": ""
+    }
+  },
+  {
+    "criterion": "usage",
+    "args": [
+      "--status",
+      ""
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 2,
+      "stdout": ""
+    }
+  },
+  {
+    "criterion": "usage",
+    "args": [
+      "--status",
+      "open",
+      "more"
+    ],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 2,
+      "stdout": ""
+    }
+  }
+]

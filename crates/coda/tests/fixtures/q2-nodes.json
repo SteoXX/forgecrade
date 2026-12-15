@@ -1,0 +1,58 @@
+[
+  {
+    "checkIds": [
+      "unit"
+    ],
+    "criteria": [
+      "owner"
+    ],
+    "id": "by-owner",
+    "needs": [],
+    "reads": [],
+    "writes": [
+      "src/select.mjs",
+      "test/select.test.mjs"
+    ]
+  },
+  {
+    "checkIds": [
+      "unit"
+    ],
+    "criteria": [
+      "empty"
+    ],
+    "id": "count",
+    "needs": [
+      "by-owner"
+    ],
+    "reads": [
+      "src/select.mjs"
+    ],
+    "writes": [
+      "src/summary.mjs",
+      "test/summary.test.mjs"
+    ]
+  },
+  {
+    "checkIds": [
+      "cli"
+    ],
+    "criteria": [
+      "legacy",
+      "usage",
+      "owner"
+    ],
+    "id": "owner-cli",
+    "needs": [
+      "count"
+    ],
+    "reads": [
+      "src/select.mjs",
+      "src/summary.mjs"
+    ],
+    "writes": [
+      "cli.mjs",
+      "test/cli.test.mjs"
+    ]
+  }
+]

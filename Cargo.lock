@@ -252,6 +252,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-coda"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-git",
+ "forgecrade-preview",
+ "forgecrade-runtime",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "forgecrade-domain"
 version = "1.0.0-rc.1"
 dependencies = [

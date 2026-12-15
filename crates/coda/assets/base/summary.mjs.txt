@@ -1,0 +1,3 @@
+export function ids(jobs) {
+  return jobs.map(({ id }) => id)
+}

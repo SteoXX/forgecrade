@@ -1,0 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { select } from './src/select.mjs'
+import { ids } from './src/summary.mjs'
+
+const jobs = JSON.parse(readFileSync(0, 'utf8'))
+for (const id of ids(select(jobs))) console.log(id)
