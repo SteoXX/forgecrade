@@ -50,6 +50,11 @@ setInterval(() => {
         }
         ready(document.querySelector('.workflow-section .action-start'),'launch-library')
     }
+    const minutesStart=button('Avvia Minutes T3 offline')
+    if (minutesStart && !minutesStart.disabled && !seen.has('authorize-minutes')) {
+        minutesStart.focus()
+        if (document.activeElement===minutesStart) report('authorize-minutes')
+    }
     const authorizeInvoice=button('Avvia Invoice T3 offline')
     if (authorizeInvoice && !authorizeInvoice.disabled && !seen.has('authorize-invoice')) {
         authorizeInvoice.focus()

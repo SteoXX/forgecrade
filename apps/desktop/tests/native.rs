@@ -1603,3 +1603,78 @@ fn native_invoice_resume_retains_cancel_control() -> TestResult<()> {
     assert_eq!(runtime.block_on(client.invoice_snapshot())?, Some(done));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar, native_probe and Linux sandbox"]
+fn pinned_minutes_roles_reopen_before_decision() -> TestResult<()> {
+    use forgecrade_application::{MinutesStatus, minutes_profile::Minutes};
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let bundle = PathBuf::from(env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?);
+    let display = IsolatedDisplay::start(root)?;
+    let mut desktop = Desktop::launch(&display, root, Some("minutes"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    display.click(window, 476, 99)?;
+    display.click(window, 147, 452)?;
+    observed(&mut desktop, root, "authorize-minutes")?;
+    let state = desktop.state.join("minutes");
+    let fixture = Minutes::open(&state)?;
+    display.focus_and_key(window, "Return")?;
+    let consent = wait_for("Minutes consent", || {
+        display.visible_window(desktop.child.id(), "^Autorizza Minutes T3 offline")
+    })?;
+    assert_eq!(fixture.view().status, MinutesStatus::Registered);
+    display.focus_and_key(consent, "alt+y")?;
+    let title = "^Seleziona T3 Code 0.1.16 per Minutes";
+    let chooser = wait_for("Minutes runtime", || {
+        display.visible_window(desktop.child.id(), title)
+    })?;
+    select_directory(&display, chooser, desktop.child.id(), title, &bundle)?;
+    let until = Instant::now() + Duration::from_secs(180);
+    let gate = loop {
+        desktop.running()?;
+        let view = fixture.view();
+        if let Some(gate) = view.gate {
+            break gate;
+        }
+        if Instant::now() >= until
+            || !matches!(
+                view.status,
+                MinutesStatus::Registered | MinutesStatus::Running | MinutesStatus::Paused
+            )
+        {
+            return Err(format!("Minutes state {:?}", view.status).into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    desktop.stop()?;
+    let ledger = state.join("rust-journal-v1.json");
+    let durable = fs::read_to_string(&ledger)?;
+    assert!(durable.contains("\"roles\""));
+    let mut desktop = Desktop::launch(&display, root, Some("minutes"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    display.click(window, 476, 99)?;
+    thread::sleep(Duration::from_secs(1));
+    display.click(window, 152, 571)?;
+    display.focus_and_key(window, "Tab")?;
+    display.focus_and_key(window, "Return")?;
+    let modal = wait_for("Minutes decision", || {
+        display.visible_window(desktop.child.id(), "^Approva consegna locale$")
+    })?;
+    assert_eq!(fs::read_to_string(&ledger)?, durable);
+    display.focus_and_key(modal, "alt+y")?;
+    wait_for("Minutes delivery", || {
+        Ok((fixture.view().status == MinutesStatus::Delivered).then_some(()))
+    })?;
+    assert_eq!(
+        git_at(
+            &state.join("repo"),
+            &["rev-parse", "refs/forgecrade/private/minutes"]
+        )?,
+        gate.candidate.as_str()
+    );
+    desktop.stop()?;
+    Ok(())
+}

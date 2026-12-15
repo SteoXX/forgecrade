@@ -106,6 +106,7 @@ fn Probe() -> Element {
                     | "compose-library"
                     | "launch-library"
                     | "authorize-invoice"
+                    | "authorize-minutes"
                     | "invoice-ready"
                     | "invoice-confirm"
                     | "uncertain"
