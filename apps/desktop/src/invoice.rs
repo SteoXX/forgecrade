@@ -43,6 +43,7 @@ pub(crate) fn Invoice(
     let mut failure = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut revision = use_signal(|| 0u64);
+    let mut reads = use_signal(|| 0u64);
     let mut time = use_signal(now);
     let mut inbox = use_signal(|| false);
     let submit = use_callback(move |action: Action| {
@@ -60,8 +61,12 @@ pub(crate) fn Invoice(
         if (concurrent && *control_pending.peek()) || (!concurrent && *working.peek()) {
             return;
         }
-        let epoch = revision.peek().wrapping_add(1);
-        revision.set(epoch);
+        let reading = matches!(action, Action::Read);
+        if !reading {
+            revision += 1;
+        }
+        reads += 1;
+        let ticket = *reads.peek();
         if concurrent {
             control_pending.set(true);
         } else {
@@ -70,10 +75,23 @@ pub(crate) fn Invoice(
         failure.set(None);
         spawn(async move {
             let result = apply(&handle, action).await;
-            if epoch == *revision.peek() {
+            if !reading || ticket == *reads.peek() {
                 match result {
-                    Ok(next) => plan.set(next),
+                    Ok(next) if ticket == *reads.peek() => plan.set(next),
+                    Ok(_) => {}
                     Err(error) => failure.set(Some(error.to_string())),
+                }
+            }
+            if !reading {
+                // Invalidate every snapshot started before the mutation finished.
+                reads += 1;
+                let final_read = *reads.peek();
+                let latest = handle.invoice_snapshot().await;
+                if final_read == *reads.peek() {
+                    match latest {
+                        Ok(next) => plan.set(next),
+                        Err(error) => failure.set(Some(error.to_string())),
+                    }
                 }
             }
             if concurrent {
@@ -104,9 +122,9 @@ pub(crate) fn Invoice(
             if (*working.peek() || *control_pending.peek())
                 && let Some(handle) = client.peek().clone()
             {
-                let epoch = *revision.peek();
+                let epoch = *reads.peek();
                 if let Ok(next) = handle.invoice_snapshot().await
-                    && epoch == *revision.peek()
+                    && epoch == *reads.peek()
                     && (*working.peek() || *control_pending.peek())
                     && *plan.peek() != next
                 {
