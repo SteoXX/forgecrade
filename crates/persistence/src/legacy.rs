@@ -1,7 +1,28 @@
 //! Version-one backup digest. The order of object members forms part of the
 //! original JSON.stringify contract, independently of SQLite page layout.
 use crate::{Store, StoreError, sha256};
-use forgecrade_domain::ProjectView;
+use forgecrade_domain::{
+    AttemptRecord, ProjectView, WorkGate, WorkHold, WorkMode, WorkPlan, WorkflowStatus,
+};
+
+// Property insertion order of the v1 intake reducer, independent of the
+// current desktop wire format. Optional fields were absent until set.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V1Workflow<'a> {
+    mode: WorkMode,
+    plan: &'a WorkPlan,
+    attempts: &'a [AttemptRecord],
+    launch_version: u64,
+    started_at: u64,
+    status: WorkflowStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<WorkGate>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending_delivery: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<WorkHold>,
+}
 use rusqlite::Connection;
 
 fn rows(db: &Connection, sql: &str) -> Result<String, StoreError> {
@@ -49,8 +70,19 @@ fn state(view: &ProjectView) -> Result<String, StoreError> {
         if run.proposal.is_some() {
             field!(proposal);
         }
-        if run.workflow.is_some() {
-            field!(workflow);
+        if let Some(flow) = &run.workflow {
+            let legacy = V1Workflow {
+                mode: flow.mode,
+                plan: &flow.plan,
+                attempts: &flow.attempts,
+                launch_version: flow.launch_version,
+                started_at: flow.started_at,
+                status: flow.status(),
+                gate: flow.gate(),
+                pending_delivery: flow.pending_delivery(),
+                reason: flow.reason(),
+            };
+            fields.push(format!(r#""workflow":{}"#, serde_json::to_string(&legacy)?));
         }
         if run.authorization.is_some() {
             field!(authorization);
