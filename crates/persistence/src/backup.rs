@@ -2,7 +2,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, backup::Backup as SqliteBackup};
+use rusqlite::{
+    Connection, OpenFlags, TransactionBehavior, backup::Backup as SqliteBackup, types::ValueRef,
+};
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
@@ -98,11 +100,11 @@ impl Store {
                 return Err(StoreError::Invalid("snapshot requires a dependent journal"));
             }
         }
-        tx.commit()?;
         let actual = inspect_file(&file, &validate_invoice)?;
         if expected != actual {
             return Err(StoreError::Invalid("snapshot inventory mismatch"));
         }
+        tx.commit()?;
         OpenOptions::new().write(true).open(&file)?.sync_all()?;
         let (sha256, bytes) = verify_bytes(&file, io::sink())?;
         let summary = make_summary(actual, sha256, bytes);
@@ -247,6 +249,7 @@ struct Inventory {
     runs: u64,
     task: usize,
     invoice: u64,
+    row_digest: [u8; 32],
 }
 
 fn inspect_file(
@@ -265,7 +268,7 @@ fn inspect(
     if schema != SCHEMA_VERSION {
         return Err(StoreError::UnsupportedSchema(i64::from(schema)));
     }
-    schema::desktop_version(db)?;
+    let has_desktop = schema::desktop_version(db)?.is_some();
     let integrity: String = db.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
     let foreign_rows = db.prepare("PRAGMA foreign_key_check")?.exists([])?;
     if integrity != "ok" || foreign_rows {
@@ -283,7 +286,72 @@ fn inspect(
         runs,
         task,
         invoice,
+        row_digest: snapshot_row_digest(db, has_desktop)?,
     })
+}
+
+// The SQLite backup uses a second connection to the recorded path while the
+// application connection holds its write reservation. A replaced pathname can
+// point that reader at another valid database. Compare all durable state,
+// including rows whose values are not rendered by the semantic replay.
+fn snapshot_row_digest(db: &Connection, has_desktop: bool) -> Result<[u8; 32], StoreError> {
+    const JOURNALS: &[&str] = &[
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
+        "SELECT project,id,version,body FROM runs ORDER BY project,id",
+        "SELECT project,key,run,hash FROM operations ORDER BY project,key",
+        "SELECT sequence,project,run,version,at,kind,status,sha,actor,approval
+         FROM audit ORDER BY sequence",
+        "SELECT sequence,body,key,hash FROM task_events ORDER BY sequence",
+        "SELECT sequence,body FROM plan_events ORDER BY sequence",
+        "SELECT id,root,name,identity,at,key FROM project_registry ORDER BY id",
+        "SELECT project,version,at,key,body FROM project_events ORDER BY project,version",
+    ];
+    const DESKTOP: &[&str] = &[
+        "SELECT singleton,version FROM forgecrade_desktop_schema ORDER BY singleton",
+        "SELECT project,platform,path FROM forgecrade_desktop_project_directory ORDER BY project",
+    ];
+
+    let mut hash = Sha256::new();
+    let desktop = if has_desktop { DESKTOP } else { &[] };
+    for sql in JOURNALS.iter().chain(desktop) {
+        hash_bytes(&mut hash, sql.as_bytes())?;
+        let mut statement = db.prepare(sql)?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            hash.update([1]); // Row follows.
+            for index in 0..columns {
+                match row.get_ref(index)? {
+                    ValueRef::Null => hash.update([0]),
+                    ValueRef::Integer(value) => {
+                        hash.update([1]);
+                        hash.update(value.to_le_bytes());
+                    }
+                    ValueRef::Real(value) => {
+                        hash.update([2]);
+                        hash.update(value.to_bits().to_le_bytes());
+                    }
+                    ValueRef::Text(value) => {
+                        hash.update([3]);
+                        hash_bytes(&mut hash, value)?;
+                    }
+                    ValueRef::Blob(value) => {
+                        hash.update([4]);
+                        hash_bytes(&mut hash, value)?;
+                    }
+                }
+            }
+        }
+        hash.update([0]); // End of table.
+    }
+    Ok(hash.finalize().into())
+}
+
+fn hash_bytes(hash: &mut Sha256, bytes: &[u8]) -> Result<(), StoreError> {
+    let len = u64::try_from(bytes.len()).map_err(|_| StoreError::Invalid("snapshot row size"))?;
+    hash.update(len.to_le_bytes());
+    hash.update(bytes);
+    Ok(())
 }
 
 fn make_summary(inventory: Inventory, sha256: String, bytes: u64) -> BackupSummary {

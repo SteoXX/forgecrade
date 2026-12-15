@@ -11,6 +11,8 @@ use std::{
 use tempfile::TempDir;
 
 const MAX_DB: u64 = 256 * 1024 * 1024;
+const DESKTOP_DATABASE: &str = "forgecrade.sqlite";
+const LEGACY_DATABASE: &str = "state.sqlite";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -79,6 +81,7 @@ pub(crate) fn bounded(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Boundary {
     state: Stamp,
+    database_name: &'static str,
     database: Stamp,
     wal: Option<Stamp>,
     shm: Option<Stamp>,
@@ -89,23 +92,33 @@ impl Boundary {
     fn capture(state: &Path) -> io::Result<Self> {
         canonical(state)?;
         let folder = fs::symlink_metadata(state)?;
-        if folder.mode() & 0o077 != 0 || plain(&state.join("state.sqlite-journal"))?.is_some() {
-            return Err(io::Error::other(
-                "state is not private or contains a rollback journal",
-            ));
+        if folder.mode() & 0o077 != 0 {
+            return Err(io::Error::other("state is not private"));
         }
-        let database = plain(&state.join("state.sqlite"))?
-            .filter(|file| file.bytes > 0 && file.bytes <= MAX_DB)
-            .ok_or_else(|| io::Error::other("missing or oversized state database"))?;
-        let wal = plain(&state.join("state.sqlite-wal"))?;
+        let (database_name, database) = match (
+            plain(&state.join(DESKTOP_DATABASE))?,
+            plain(&state.join(LEGACY_DATABASE))?,
+        ) {
+            (Some(database), None) => (DESKTOP_DATABASE, database),
+            (None, Some(database)) => (LEGACY_DATABASE, database),
+            _ => return Err(io::Error::other("missing or ambiguous state database")),
+        };
+        if database.bytes == 0 || database.bytes > MAX_DB {
+            return Err(io::Error::other("empty or oversized state database"));
+        }
+        if plain(&state.join(format!("{database_name}-journal")))?.is_some() {
+            return Err(io::Error::other("state contains a rollback journal"));
+        }
+        let wal = plain(&state.join(format!("{database_name}-wal")))?;
         if wal.is_some_and(|wal| wal.bytes > MAX_DB) {
             return Err(io::Error::other("state WAL exceeds size limit"));
         }
         Ok(Self {
             state: Stamp::new(&folder),
+            database_name,
             database,
             wal,
-            shm: plain(&state.join("state.sqlite-shm"))?,
+            shm: plain(&state.join(format!("{database_name}-shm")))?,
             desktop_lock: plain(&state.join("desktop.lock"))?,
         })
     }
@@ -191,13 +204,15 @@ impl Snapshot {
             stamp.same_open(&from)
         }
         exact(
-            &self.source.join("state.sqlite"),
+            &self.source.join(self.boundary.database_name),
             &self.database(),
             self.boundary.database,
         )?;
         if let Some(wal) = self.boundary.wal.filter(|wal| wal.bytes != 0) {
             exact(
-                &self.source.join("state.sqlite-wal"),
+                &self
+                    .source
+                    .join(format!("{}-wal", self.boundary.database_name)),
                 &self.scratch.path().join("copy.sqlite-wal"),
                 wal,
             )?;
@@ -270,6 +285,43 @@ mod tests {
         snapshot.verify().map_err(|why| format!("{why:?}"))?;
         writer.execute("INSERT INTO example VALUES ('newer')", [])?;
         assert_eq!(snapshot.verify(), Err(Reason::SnapshotUnavailable));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_wal_is_copied_independently_and_two_database_names_are_ambiguous()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = state.path().canonicalize()?;
+        let desktop = root.join(DESKTOP_DATABASE);
+        let writer = Connection::open(&desktop)?;
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('desktop WAL');")?;
+        // Stray legacy sidecars must never be associated with the native store.
+        fs::write(root.join(format!("{LEGACY_DATABASE}-wal")), b"foreign WAL")?;
+        fs::write(root.join(format!("{LEGACY_DATABASE}-shm")), b"foreign SHM")?;
+        let main_before = fs::read(&desktop)?;
+        let wal_path = root.join(format!("{DESKTOP_DATABASE}-wal"));
+        let shm_path = root.join(format!("{DESKTOP_DATABASE}-shm"));
+        let wal_before = fs::read(&wal_path)?;
+        let shm_before = fs::read(&shm_path)?;
+        let snapshot = Snapshot::open(&root).map_err(|why| format!("{why:?}"))?;
+        let copied = Connection::open(snapshot.database())?;
+        let projected: String =
+            copied.query_row("SELECT value FROM example", [], |row| row.get(0))?;
+        assert_eq!(projected, "desktop WAL");
+        assert_eq!(fs::read(&desktop)?, main_before);
+        assert_eq!(fs::read(wal_path)?, wal_before);
+        assert_eq!(fs::read(shm_path)?, shm_before);
+
+        fs::copy(desktop, root.join(LEGACY_DATABASE))?;
+        assert_eq!(snapshot.verify(), Err(Reason::SnapshotUnavailable));
+        drop(snapshot);
+        assert!(matches!(
+            Snapshot::open(&root),
+            Err(Reason::SnapshotUnavailable)
+        ));
         Ok(())
     }
 

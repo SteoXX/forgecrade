@@ -402,3 +402,46 @@ fn attaches_legacy_project_directory_only_once_after_matching_original_scope() -
     assert_eq!(store.read_project(root, entry.id)?.version, 3);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_a_different_database_reopened_during_backup() -> TestResult {
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("live.sqlite");
+    let replaced = dir.path().join("replacement.sqlite");
+    let displaced = dir.path().join("displaced.sqlite");
+
+    let mut store = Store::open(&path)?;
+    let intent = fixture_start()?;
+    store.fixture_request(&intent, 1000)?;
+    store.backup()?.save(&replaced)?;
+    let connection = Connection::open(&replaced)?;
+    // The alternate journal has identical rows, except for one valid operation
+    // receipt. Counts and semantic replay of the run and its audit still match.
+    connection.execute("UPDATE operations SET hash=?1", ["b".repeat(64)])?;
+    drop(connection);
+
+    let swapped = Cell::new(false);
+    let backup = store.backup_with_invoice::<serde_json::Value>(|_| {
+        if !swapped.replace(true) {
+            fs::rename(&path, &displaced)?;
+            // Keep the original open descriptors usable without exposing their
+            // WAL to the newly opened connection for the replacement path.
+            for extension in ["sqlite-wal", "sqlite-shm"] {
+                let current = path.with_extension(extension);
+                if current.exists() {
+                    fs::rename(current, displaced.with_extension(extension))?;
+                }
+            }
+            fs::rename(&replaced, &path)?;
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        backup,
+        Err(StoreError::Invalid("snapshot inventory mismatch"))
+    ));
+    Ok(())
+}
