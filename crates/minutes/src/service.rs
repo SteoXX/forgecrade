@@ -147,6 +147,19 @@ impl Minutes {
             }
             Phase::Evaluated(evaluation) => {
                 view.evidence = Some(evaluation.evidence.clone());
+                if let Some(Event::Evaluated {
+                    roles: Some(roles), ..
+                }) = record.events.get(1)
+                    && let Some(rejection) = roles.review.receipt.output().strip_prefix("REJECT ")
+                {
+                    let reason = rejection.split_once(' ').and_then(|(_, code)| {
+                        serde_json::from_value(serde_json::Value::String(code.into())).ok()
+                    });
+                    view.veto = Some(crate::ReviewVeto {
+                        sha: evaluation.evidence.candidate,
+                        reason,
+                    });
+                }
                 view.status = self.evaluated_status(&record, &evaluation, &mut view);
             }
         }
@@ -222,9 +235,34 @@ impl Minutes {
     ) -> Result<MinutesView, MinutesError> {
         let minutes = self.clone();
         let runtime = Handle::current();
-        tokio::task::spawn_blocking(move || minutes.execute(project, &cancel, &runtime, || {}))
+        tokio::task::spawn_blocking(move || {
+            minutes.execute(project, &cancel, &runtime, None, || {})
+        })
+        .await
+        .map_err(|_| MinutesError::Interrupted)?
+    }
+
+    /// Authorize exactly one isolated author and one independent reviewer.
+    ///
+    /// # Errors
+    /// An unavailable runtime or uncertain result cannot fall back to local execution.
+    pub async fn start_offline(
+        &self,
+        project: MinutesProject,
+        bundle: PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<MinutesView, MinutesError> {
+        let _guard = cancel.clone().drop_guard();
+        let minutes = self.clone();
+        let peer = forgecrade_t3::OfflineCheck::prepare(bundle, &cancel)
             .await
-            .map_err(|_| MinutesError::Interrupted)?
+            .map_err(|_| MinutesError::Interrupted)?;
+        let runtime = Handle::current();
+        tokio::task::spawn_blocking(move || {
+            minutes.execute(project, &cancel, &runtime, Some(&peer), || {})
+        })
+        .await
+        .map_err(|_| MinutesError::Interrupted)?
     }
 
     fn execute(
@@ -232,6 +270,7 @@ impl Minutes {
         project: MinutesProject,
         cancel: &CancellationToken,
         runtime: &Handle,
+        peer: Option<&forgecrade_t3::OfflineCheck>,
         boundary: impl Fn(),
     ) -> Result<MinutesView, MinutesError> {
         let guard = || {
@@ -269,8 +308,10 @@ impl Minutes {
         }
         let implementer = Uuid::new_v4();
         let reviewer = Uuid::new_v4();
+        let at = now()?;
         history.events.push(Event::Started {
-            at: now()?,
+            offline: peer.is_some(),
+            at,
             implementer,
             reviewer,
         });
@@ -283,17 +324,82 @@ impl Minutes {
         let [seed, seed_test] = files.as_slice() else {
             return Err(MinutesError::State);
         };
+        let dispatch = |peer: &forgecrade_t3::OfflineCheck,
+                        id: Uuid,
+                        role: &str,
+                        sha: Sha,
+                        token: u64|
+         -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            {
+                let _ = (peer, id, role, sha, token);
+                Err(MinutesError::Interrupted)
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                use forgecrade_t3::{
+                    DispatchLease, DispatchVersion, ProviderError, RoleProof, TurnIntent,
+                };
+                guard().map_err(checked)?;
+                let intent = TurnIntent::new(
+                    &format!("{id}-{role}"),
+                    sha.as_str(),
+                    DispatchVersion::Scoped,
+                )
+                .map_err(|_| MinutesError::State)?;
+                let lease = DispatchLease::new(token, at.saturating_add(300_000))
+                    .map_err(|_| MinutesError::State)?;
+                let state = tempfile::Builder::new()
+                    .prefix("forgecrade-minutes-")
+                    .tempdir_in("/tmp")?;
+                IsolatedRepository::create(&state.path().join("repo"))?.reproduce_flat(
+                    repo.repository(),
+                    sha.as_str(),
+                    NAMES,
+                )?;
+                let (root, snapshot, stop) = (self.root.clone(), history.clone(), cancel.clone());
+                let (receipt, edits) = runtime
+                    .block_on(peer.role(
+                        state,
+                        intent.clone(),
+                        lease,
+                        cancel.child_token(),
+                        move || {
+                            journal::still_current(&root, &snapshot)
+                                .map_err(|_| ProviderError::Conflict)?;
+                            if stop.is_cancelled() {
+                                return Err(ProviderError::Cancelled);
+                            }
+                            Ok(())
+                        },
+                    ))
+                    .map_err(|_| MinutesError::Interrupted)?;
+                Ok((RoleProof { intent, receipt }, edits))
+            }
+        };
+        let author_result = peer
+            .map(|peer| dispatch(peer, implementer, "minutes", project.base, 1))
+            .transpose()?;
+        let (implementation, regression) = match &author_result {
+            Some((_, edits)) => match edits.as_slice() {
+                [code, tests] if code == IMPLEMENTATION && tests == REGRESSION => {
+                    (code.as_str(), tests.as_str())
+                }
+                _ => return Err(MinutesError::State),
+            },
+            None => (IMPLEMENTATION, REGRESSION),
+        };
         let hashes = [hash(seed), hash(seed_test)];
         let edits = [
             Edit {
                 path: NAMES[0],
                 before: &hashes[0],
-                text: IMPLEMENTATION,
+                text: implementation,
             },
             Edit {
                 path: NAMES[1],
                 before: &hashes[1],
-                text: REGRESSION,
+                text: regression,
             },
         ];
         let result = repo
@@ -344,6 +450,15 @@ impl Minutes {
         if cancel.is_cancelled() {
             return Err(MinutesError::Interrupted);
         }
+        let roles = if let (Some(peer), Some((author, _))) = (peer, author_result) {
+            let (review, edits) = dispatch(peer, reviewer, "inspect", candidate, 2)?;
+            if !edits.is_empty() {
+                return Err(MinutesError::State);
+            }
+            Some(Box::new(forgecrade_t3::MinutesProof { author, review }))
+        } else {
+            None
+        };
         let evidence = MinutesEvidence {
             candidate,
             diff,
@@ -364,7 +479,12 @@ impl Minutes {
         history.events.push(Event::Evaluated {
             at: now()?,
             evidence,
-            passed: report.accepted && red,
+            passed: report.accepted
+                && red
+                && roles
+                    .as_ref()
+                    .is_none_or(|r| r.review.receipt.output() == format!("APPROVE {candidate}")),
+            roles,
         });
         journal::save(&self.root, &history)?;
         Ok(self.view())
@@ -592,6 +712,91 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn independent_veto_survives_reopen_and_never_grants_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use forgecrade_t3::{DispatchVersion, MinutesProof, RoleProof, TurnIntent};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("minutes");
+        let fixture = Minutes::open(&root)?;
+        let project = fixture.register()?.project.ok_or(MinutesError::State)?;
+        let mut history = journal::load(&root)?.ok_or(MinutesError::State)?;
+        let (implementer, reviewer) = (Uuid::new_v4(), Uuid::new_v4());
+        let candidate = "a".repeat(40).parse::<Sha>()?;
+        let proof = |id: Uuid,
+                     role: &str,
+                     sha: Sha,
+                     output: String,
+                     at: u64|
+         -> Result<RoleProof, Box<dyn std::error::Error>> {
+            Ok(RoleProof {
+                intent: TurnIntent::new(
+                    &format!("{id}-{role}"),
+                    sha.as_str(),
+                    DispatchVersion::Scoped,
+                )?,
+                receipt: serde_json::from_value(serde_json::json!({"output":output,"turn":{
+                "projectId":"fixture","threadId":format!("thread-{id}"),"runId":id,"inputSha":sha,"worktree":format!("factory-{id}"),
+                "startedAt":at,"completedAt":at+1}}))?,
+            })
+        };
+        let roles = MinutesProof {
+            author: proof(implementer, "minutes", project.base, "DONE".into(), 2)?,
+            review: proof(
+                reviewer,
+                "inspect",
+                candidate,
+                format!("REJECT {candidate} TESTS"),
+                4,
+            )?,
+        };
+        history.events.push(Event::Started {
+            implementer,
+            reviewer,
+            at: 1,
+            offline: true,
+        });
+        history.events.push(Event::Evaluated {
+            roles: Some(Box::new(roles)),
+            at: 6,
+            evidence: MinutesEvidence {
+                candidate,
+                diff: "fixture".into(),
+                exit: 0,
+                output: String::new(),
+            },
+            passed: false,
+        });
+        journal::save(&root, &history)?;
+        let view = Minutes::open(&root)?.view();
+        assert_eq!(view.status, MinutesStatus::Failed);
+        assert_eq!(
+            view.veto,
+            Some(crate::ReviewVeto {
+                sha: candidate,
+                reason: Some(crate::VetoReason::Tests)
+            })
+        );
+        assert!(view.gate.is_none());
+        let gate = MinutesGate {
+            project,
+            candidate,
+            expires_at: now()? + 1000,
+        };
+        assert!(
+            fixture
+                .decide(gate, Choice::Approve, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(journal::load(&root)?, Some(history.clone()));
+        if let Event::Evaluated { passed, .. } = &mut history.events[1] {
+            *passed = true;
+        }
+        assert!(history.phase().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancellation_after_started_fences_each_git_boundary() -> Result<(), MinutesError> {
         for stop in [1, 2, 3, 6, 12, 13] {
             let temp = tempfile::tempdir()?;
@@ -602,7 +807,7 @@ mod tests {
             let result = tokio::task::spawn_blocking(move || {
                 let cancel = CancellationToken::new();
                 let count = std::cell::Cell::new(0);
-                let result = fixture.execute(project, &cancel, &rt, || {
+                let result = fixture.execute(project, &cancel, &rt, None, || {
                     count.set(count.get() + 1);
                     if count.get() == stop {
                         cancel.cancel();
@@ -630,6 +835,7 @@ mod tests {
         let project = fixture.register()?.project.ok_or(MinutesError::State)?;
         let mut history = journal::load(&root)?.ok_or(MinutesError::State)?;
         history.events.push(Event::Started {
+            offline: false,
             at: now()?,
             implementer: Uuid::new_v4(),
             reviewer: Uuid::new_v4(),

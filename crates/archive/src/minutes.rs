@@ -330,11 +330,15 @@ struct NativeJournal {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum NativeEvent {
     Started {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        offline: bool,
         at: u64,
         implementer: uuid::Uuid,
         reviewer: uuid::Uuid,
     },
     Evaluated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<Box<forgecrade_t3::MinutesProof>>,
         at: u64,
         evidence: NativeEvidence,
         passed: bool,
@@ -382,6 +386,7 @@ impl NativeJournal {
         }
         let [
             NativeEvent::Started {
+                offline,
                 at,
                 implementer,
                 reviewer,
@@ -404,6 +409,7 @@ impl NativeJournal {
         }
         let [
             NativeEvent::Evaluated {
+                roles,
                 at: evaluated_at,
                 evidence,
                 passed,
@@ -430,6 +436,24 @@ impl NativeJournal {
                     })
                 })
             });
+        if *offline != roles.is_some() {
+            return Err(ArchiveError::Invalid("native Minutes roles"));
+        }
+        if let Some(roles) = roles {
+            let approved = roles
+                .approved(
+                    *implementer,
+                    *reviewer,
+                    self.project.base.as_str(),
+                    evidence.candidate.as_str(),
+                    *at,
+                    *evaluated_at,
+                )
+                .map_err(|_| ArchiveError::Invalid("native Minutes roles"))?;
+            if *passed && !approved {
+                return Err(ArchiveError::Invalid("native Minutes roles"));
+            }
+        }
         if evaluated_at < at
             || evidence.candidate == self.project.base
             || evidence.diff.is_empty()

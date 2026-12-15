@@ -12,11 +12,12 @@ use crate::projects::{
 };
 use crate::visual::{Badge, Glyph, Icon, IconButton};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
     Read,
     Register,
     Start(MinutesProject),
+    Offline(MinutesProject, std::path::PathBuf),
     Reassociate(MinutesProject),
     Decide(MinutesGate, Choice),
 }
@@ -48,6 +49,9 @@ pub(crate) fn Minutes(
                     Action::Register => source.minutes_register().await,
                     Action::Reassociate(project) => source.minutes_reassociate(project).await,
                     Action::Start(project) => source.minutes_start(project).await,
+                    Action::Offline(project, bundle) => {
+                        source.minutes_offline(project, bundle).await
+                    }
                     Action::Decide(gate, choice) => source.minutes_decide(gate, choice).await,
                 };
                 match result {
@@ -161,6 +165,16 @@ pub(crate) fn Minutes(
                         if data.status == MinutesStatus::Registered {
                             MinutesStart { busy, checks_available,
                                 start: move |_| submit.call(Action::Start(project))
+                            }
+                            if checks_available && forgecrade_application::T3Diagnostic::SUPPORTED {
+                                button {r#type:"button",class:"btn",disabled:busy,onclick:move |_|{
+                                    spawn(async move{
+                                        if confirm("Autorizza Minutes T3 offline","Due turni isolati senza rete in 5 minuti. L’autore modifica solo i due file della fixture. Il revisore verifica il candidato prima della tua decisione.".into()).await
+                                        && let Some(bundle)=crate::projects::choose_directory("Seleziona T3 Code 0.1.16 per Minutes").await{
+                                            submit.call(Action::Offline(project,bundle));
+                                        }
+                                    });
+                                },"Avvia Minutes T3 offline"}
                             }
                         }
                     }

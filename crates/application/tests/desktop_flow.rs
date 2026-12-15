@@ -1833,3 +1833,41 @@ async fn desktop_invoice_reopens_exact_offline_consent_and_gate()
     assert_eq!(reopened.invoice_snapshot().await?, Some(done));
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn minutes_offline_reopens_review_and_archives_two_roles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("state");
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    let client = Client::open_at(root.clone()).await?;
+    let project = client.minutes_register().await?.project.ok_or("project")?;
+    let view = client.minutes_offline(project, bundle.into()).await?;
+    let gate = view.gate.ok_or("review")?;
+    let ledger = root.join("minutes/rust-journal-v1.json");
+    let bytes = fs::read(&ledger)?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let roles = &document["events"][1]["roles"];
+    assert_eq!(roles["author"]["receipt"]["output"], "DONE");
+    assert_eq!(
+        roles["review"]["receipt"]["output"],
+        format!("APPROVE {}", gate.candidate)
+    );
+    drop(client);
+    let client = Client::open_at(root.clone()).await?;
+    assert_eq!(client.minutes_view().await?, view);
+    assert_eq!(fs::read(&ledger)?, bytes);
+    assert_eq!(
+        client.minutes_decide(gate, Choice::Approve).await?.status,
+        MinutesStatus::Delivered
+    );
+    let snapshot = client.archive_capture().await?;
+    let copy = client.archive_restore(snapshot.digest).await?;
+    assert!(matches!(
+        Client::open_at(root.join("restored").join(copy.folder)).await,
+        Err(AppError::HistoricalState)
+    ));
+    Ok(())
+}

@@ -28,11 +28,15 @@ pub(crate) struct Journal {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
     Started {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        offline: bool,
         at: u64,
         implementer: Uuid,
         reviewer: Uuid,
     },
     Evaluated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<Box<forgecrade_t3::MinutesProof>>,
         at: u64,
         evidence: MinutesEvidence,
         passed: bool,
@@ -69,6 +73,7 @@ impl Journal {
         }
         let [
             Event::Started {
+                offline,
                 at,
                 implementer,
                 reviewer,
@@ -87,6 +92,7 @@ impl Journal {
         }
         let [
             Event::Evaluated {
+                roles,
                 at: evaluated_at,
                 evidence,
                 passed,
@@ -100,6 +106,24 @@ impl Journal {
                 Err(MinutesError::State)
             };
         };
+        if *offline != roles.is_some() {
+            return Err(MinutesError::State);
+        }
+        if let Some(roles) = roles {
+            let approved = roles
+                .approved(
+                    *implementer,
+                    *reviewer,
+                    self.project.base.as_str(),
+                    evidence.candidate.as_str(),
+                    *at,
+                    *evaluated_at,
+                )
+                .map_err(|_| MinutesError::State)?;
+            if *passed && !approved {
+                return Err(MinutesError::State);
+            }
+        }
         if evaluated_at < at
             || evidence.candidate == self.project.base
             || !valid_evidence(evidence)

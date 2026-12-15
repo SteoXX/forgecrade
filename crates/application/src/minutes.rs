@@ -72,6 +72,22 @@ impl Client {
             .await?)
     }
 
+    /// Explicit consent for the two confined Minutes turns. Never uses an account.
+    pub async fn minutes_offline(
+        &self,
+        project: MinutesProject,
+        bundle: std::path::PathBuf,
+    ) -> Result<MinutesView, AppError> {
+        if self.cancellation.is_cancelled() || !self.blocking(|s| Ok(s.checks_available)).await? {
+            return Err(AppError::Unavailable);
+        }
+        Ok(self
+            .minutes()
+            .await?
+            .start_offline(project, bundle, self.cancellation.child_token())
+            .await?)
+    }
+
     /// Apply a decision only to the exact candidate being reviewed.
     pub async fn minutes_decide(
         &self,
