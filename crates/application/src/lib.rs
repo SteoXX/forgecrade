@@ -198,6 +198,30 @@ pub struct Client {
 }
 
 impl Client {
+    /// Open an isolated benchmark with the exact verified synthetic Catalog graph.
+    /// The optional notification channel injects reply loss on successful delivery.
+    pub async fn open_catalog_at(
+        root: PathBuf,
+        source: forgecrade_git::Repository,
+        lost_reply: Option<tokio::sync::mpsc::Sender<()>>,
+    ) -> Result<Self, AppError> {
+        let mut client = Self::open_at(root).await?;
+        let text = Arc::unwrap_or_clone(client.text);
+        client.text = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                let text = text.with_catalog(&source)?;
+                match lost_reply {
+                    Some(channel) => text.lose_catalog_reply(channel),
+                    None => Ok(text),
+                }
+            })
+            .await
+            .map_err(|_| AppError::Storage)?
+            .map_err(|_| AppError::Unavailable)?,
+        );
+        Ok(client)
+    }
+
     /// Open native private storage without searching the user's project directories.
     pub async fn open() -> Result<Self, AppError> {
         Self::open_at(forgecrade_platform::data_root().map_err(|_| AppError::Locked)?).await

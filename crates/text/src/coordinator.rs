@@ -33,6 +33,7 @@ pub struct TextWorkflow {
 
 #[derive(Debug, Clone)]
 struct CatalogSource {
+    lost_reply: Option<tokio::sync::mpsc::Sender<()>>,
     path: PathBuf,
     identity: String,
 }
@@ -96,9 +97,19 @@ impl TextWorkflow {
         }
         source.verify_catalog(forgecrade_git::CATALOG_BASE)?;
         self.catalog = Some(CatalogSource {
+            lost_reply: None,
             path: source.path().to_owned(),
             identity: source.identity().to_owned(),
         });
+        Ok(self)
+    }
+
+    /// Inject loss at the synthetic Catalog worker boundary after durable delivery.
+    pub fn lose_catalog_reply(mut self, lost: tokio::sync::mpsc::Sender<()>) -> Result<Self> {
+        self.catalog
+            .as_mut()
+            .ok_or(TextError::Unavailable)?
+            .lost_reply = Some(lost);
         Ok(self)
     }
 
@@ -242,7 +253,18 @@ impl TextWorkflow {
             self.execute(&control).await
         };
         match result {
-            Ok(()) => self.blocking(move |this| this.read(scope)).await,
+            Ok(()) => {
+                if approved.is_some()
+                    && let Some(lost) = self
+                        .catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.lost_reply.as_ref())
+                {
+                    lost.try_send(()).map_err(|_| TextError::State)?;
+                    return Err(TextError::State);
+                }
+                self.blocking(move |this| this.read(scope)).await
+            }
             Err(error) => {
                 let reason = if approved.is_some() {
                     WorkHold::Ambiguous

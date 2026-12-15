@@ -6,9 +6,10 @@ use std::{
 };
 
 use forgecrade_application::{
-    ApprovalPhase, AttemptId, Choice, CommandScope, Digest, IntakeRequest, OperationId, Priority,
-    Profile, ProjectAction, ProjectEventKind, ProjectId, ProjectView, RunId, Sha, TextOperation,
-    TextSelection, WorkFile, WorkGate, WorkMode, WorkTask, WorkVerdict, propose_work,
+    AppError, ApprovalPhase, AttemptId, Choice, Client, Command, CommandScope, Digest,
+    IntakeRequest, OperationId, Priority, Profile, ProjectAction, ProjectEventKind, ProjectId,
+    ProjectView, RunId, Sha, TextOperation, TextSelection, WorkFile, WorkGate, WorkMode, WorkTask,
+    WorkVerdict, propose_work,
 };
 use forgecrade_git::{CATALOG_BASE, Edit, IsolatedRepository, Repository};
 use forgecrade_persistence::Store;
@@ -56,6 +57,7 @@ pub struct ForgeCatalogArm {
     pub decision_ms: u64,
     pub restart_ms: u64,
     pub dropped: u8,
+    pub uncertain: bool,
     pub deliveries: u8,
 }
 
@@ -387,25 +389,36 @@ async fn forge_arm() -> Result<ForgeCatalogArm> {
     .await??;
     let evidence = qualify(candidate, &snapshot, token.clone()).await?;
 
-    let decision = ProjectAction::Decide {
-        scope: scope(project, view.version),
-        run,
-        gate: proof.gate,
-        choice: Choice::Approve,
-    };
-    let decision_started = Instant::now();
-    // Discard the response at the client boundary after the synthetic effect.
-    // The restarted reader observes the existing decision and never sends it again.
-    drop(worker.apply(root, decision, token).await?);
-    let decision_ms = elapsed(decision_started);
     drop(worker);
+    let (sender, mut losses) = tokio::sync::mpsc::channel(1);
+    let client =
+        Client::open_catalog_at(copy.state.clone(), copy.repo.clone(), Some(sender)).await?;
+    let shown = client
+        .execute(Command::Select(project))
+        .await?
+        .selected
+        .ok_or(PilotError::Evidence)?;
+    if shown != view {
+        return Err(PilotError::Evidence);
+    }
+    let decision_started = Instant::now();
+    let result = client
+        .execute_for(&shown, Command::Decide(run, proof.gate, Choice::Approve))
+        .await;
+    let decision_ms = elapsed(decision_started);
+    let uncertain = matches!(result, Err(AppError::Uncertain));
+    drop(client);
+    let dropped = u8::from(losses.try_recv().is_ok());
+    if !uncertain || dropped != 1 || losses.try_recv().is_ok() {
+        return Err(PilotError::Evidence);
+    }
     let restart_started = Instant::now();
-    let (copy, reopened) = tokio::task::spawn_blocking(move || {
-        let worker = copy.worker()?;
-        Ok::<_, PilotError>((copy, worker))
-    })
-    .await??;
-    let recovered = reopened.reconcile(root, project, run).await?;
+    let reopened = Client::open_catalog_at(copy.state.clone(), copy.repo.clone(), None).await?;
+    let recovered = reopened
+        .execute(Command::Select(project))
+        .await?
+        .selected
+        .ok_or(PilotError::Evidence)?;
     let restart_ms = elapsed(restart_started);
     let attempts = proof.attempts.len();
     let deliveries = tokio::task::spawn_blocking(move || {
@@ -420,7 +433,8 @@ async fn forge_arm() -> Result<ForgeCatalogArm> {
         gate_ms,
         decision_ms,
         restart_ms,
-        dropped: 1,
+        dropped,
+        uncertain,
         deliveries,
     })
 }

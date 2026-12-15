@@ -41,6 +41,7 @@ fn scale_emits_two_independently_qualified_catalog_arms() -> Result<(), Box<dyn 
     assert_eq!(forge["attempts"], 5);
     assert_eq!(forge["deliveries"], 1);
     assert_eq!(forge["dropped"], 1);
+    assert_eq!(forge["uncertain"], true);
     assert!(
         forge["reservationOverlapMs"]
             .as_u64()
