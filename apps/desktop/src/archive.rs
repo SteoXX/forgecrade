@@ -242,7 +242,7 @@ pub(crate) fn ArchiveControls(disabled: bool) -> Element {
                     "Impronta SHA-256 dell'archivio"
                     input {
                         name: "history-digest", required: true,
-                        pattern: "[0-9a-f]{64}", maxlength: "64",
+                        pattern: crate::SHA256_PATTERN, maxlength: "64",
                         disabled: disabled || busy, spellcheck: "false",
                         value: digest(),
                         oninput: move |event| digest.set(event.value()),

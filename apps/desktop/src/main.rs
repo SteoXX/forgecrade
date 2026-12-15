@@ -26,6 +26,9 @@ use std::rc::Rc;
 use tracing_subscriber::{Layer, filter::Targets, prelude::*};
 use visual::{Brand, CSS, Glyph, Icon, IconButton};
 
+// RSX interprets braces in inline strings as interpolation.
+const SHA256_PATTERN: &str = "[0-9a-f]{64}";
+
 const INDEX: &str = r#"<!doctype html>
 <html lang="it">
 <head>

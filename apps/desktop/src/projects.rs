@@ -156,7 +156,7 @@ fn Restore(send: Callback<Request>, disabled: bool) -> Element {
                     "Impronta SHA-256 del backup"
                     input {
                         name: "digest", required: true, maxlength: "64",
-                        pattern: "[0-9a-f]{64}",
+                        pattern: crate::SHA256_PATTERN,
                         disabled, spellcheck: "false",
                         aria_invalid: invalid(),
                         oninput: move |_| invalid.set(false),
@@ -859,6 +859,22 @@ const fn audit_label(kind: ProjectEventKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_restore_dialogs_render_the_complete_digest_quantifier() {
+        fn forms() -> Element {
+            use_context_provider(|| Signal::new(None::<forgecrade_application::Client>));
+            use_context_provider(|| Signal::new(false));
+            rsx! {
+                Restore { send: Callback::new(|_| {}), disabled: false }
+                crate::archive::ArchiveControls { disabled: false }
+            }
+        }
+        let mut dom = VirtualDom::new(forms);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert_eq!(html.matches(r#"pattern="[0-9a-f]{64}""#).count(), 2);
+    }
 
     #[test]
     fn backup_digest_requires_exact_lowercase_hex() {
