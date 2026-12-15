@@ -179,6 +179,35 @@ fn legacy_repository(root: &Path, registry: &Registry) -> Result<Repository, Min
     Ok(repository)
 }
 
+pub(crate) fn replay_decision(
+    root: &Path,
+    gate: crate::MinutesGate,
+    choice: Choice,
+) -> Result<Option<MinutesView>, MinutesError> {
+    let Some(record) = journal::read::<Decision>(root, "decision.json")? else {
+        return Ok(None);
+    };
+    if record.action != choice
+        || record.run != gate.project.run
+        || record.base != gate.project.base
+        || record.candidate != gate.candidate
+        || record.expires_at != gate.expires_at
+        || record.destination != DESTINATION
+    {
+        return Err(MinutesError::Stale);
+    }
+    let current = view(root)?;
+    if current.project != Some(gate.project)
+        || !matches!(
+            (choice, current.status),
+            (Choice::Approve, MinutesStatus::Delivered) | (Choice::Reject, MinutesStatus::Rejected)
+        )
+    {
+        return Err(MinutesError::Stale);
+    }
+    Ok(Some(current))
+}
+
 pub(crate) fn view(root: &Path) -> Result<MinutesView, MinutesError> {
     let Some(registry) = journal::read::<Registry>(root, "registry.json")? else {
         return Ok(MinutesView::new(MinutesStatus::Empty));

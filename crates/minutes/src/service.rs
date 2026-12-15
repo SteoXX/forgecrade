@@ -365,10 +365,16 @@ impl Minutes {
     ) -> Result<MinutesView, MinutesError> {
         verify_root(&self.root)?;
         let _owner = journal::lease(&self.root)?;
-        if let Some(binding) = &self.binding {
-            return binding.consume(&self.root, gate, choice, cancel, runtime);
-        }
-        let mut history = journal::load(&self.root)?.ok_or(MinutesError::Stale)?;
+        let Some(mut history) = journal::load(&self.root)? else {
+            if let Some(replayed) = crate::legacy::replay_decision(&self.root, gate, choice)? {
+                return Ok(replayed);
+            }
+            return self
+                .binding
+                .as_ref()
+                .ok_or(MinutesError::Stale)?
+                .consume(&self.root, gate, choice, cancel, runtime);
+        };
         let Phase::Evaluated(evaluation) = history.phase()? else {
             return Err(MinutesError::Stale);
         };

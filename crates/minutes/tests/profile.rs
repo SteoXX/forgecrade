@@ -368,6 +368,21 @@ async fn original_legacy_gate_requires_explicit_binding_and_unchanged_trees()
         MinutesStatus::Delivered
     );
     let decision = std::fs::read(root.join("decision.json"))?;
+    for session in [&rebound, &Minutes::open(&root)?] {
+        assert_eq!(
+            session
+                .decide(gate, Choice::Approve, Default::default())
+                .await?
+                .status,
+            MinutesStatus::Delivered
+        );
+        assert!(
+            session
+                .decide(gate, Choice::Reject, Default::default())
+                .await
+                .is_err()
+        );
+    }
     assert!(
         rebound
             .decide(gate, Choice::Reject, Default::default())
