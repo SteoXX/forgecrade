@@ -245,6 +245,17 @@ pub(crate) fn Invoice(
     let invoice_pending = request.is_some();
     let atlas_pending = atlas_expiry.is_some();
     let rows = queue_rows(inbox(), invoice_pending, atlas_pending);
+    let mut inbox_control = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let mut focused_row = use_signal(|| None::<usize>);
+    let transfer = inbox() && focused_row.peek().is_some_and(|index| !rows[index]);
+    use_effect(use_reactive!(|transfer| {
+        if transfer && let Some(control) = inbox_control.peek().clone() {
+            focused_row.set(None);
+            spawn(async move {
+                let _ = control.set_focus(true).await;
+            });
+        }
+    }));
     let inbox_count = queue_rows(true, invoice_pending, atlas_pending)
         .into_iter()
         .filter(|visible| *visible)
@@ -292,17 +303,17 @@ pub(crate) fn Invoice(
                 aside { aria_label: "Attività",
                     div { class: "fixture-tabs",
                         button { r#type: "button", aria_pressed: !inbox(), onclick: move |_| inbox.set(false), Icon { glyph: Glyph::Rows } "Coda {queue_count}" }
-                        button { r#type: "button", aria_pressed: inbox(), onclick: move |_| inbox.set(true), Icon { glyph: Glyph::Inbox } "Inbox {inbox_count}" }
+                        button { r#type: "button", aria_pressed: inbox(), onmounted:move |event|inbox_control.set(Some(event.data())), onclick: move |_| inbox.set(true), Icon { glyph: Glyph::Inbox } "Inbox {inbox_count}" }
                     }
                     if rows[0] {
-                        button { class: "fixture-row", r#type: "button", onclick: move |_| tab.set(if invoice_pending {Tab::Review} else {Tab::Plan}),
+                        button { class: "fixture-row", r#type: "button", onfocus:move |_|focused_row.set(Some(0)),onblur:move |_|focused_row.set(None),onclick: move |_| tab.set(if invoice_pending {Tab::Review} else {Tab::Plan}),
                             span { class: "mono active", "Invoice Toy" }
                             b { "Calcolo della fattura" }
                             small { class: "muted", "{invoice_label}" }
                         }
                     }
                     if rows[1] {
-                        button { class: "fixture-row", r#type: "button", onclick: move |_| open_atlas.call(()),
+                        button { class: "fixture-row", r#type: "button", onfocus:move |_|focused_row.set(Some(1)),onblur:move |_|focused_row.set(None),onclick: move |_| open_atlas.call(()),
                             span { class: "mono active", "Atlas Toy" }
                             b { "Genera la prova di esecuzione" }
                             small { class: "muted", "{atlas_label}" }

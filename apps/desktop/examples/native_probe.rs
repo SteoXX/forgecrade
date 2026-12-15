@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Some(client)
         }
-        "minutes" | "history" | "planning" | "restore" | "atlas" => None,
+        "invoice" | "inbox" | "history" | "minutes" | "planning" | "restore" | "atlas" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
@@ -49,6 +49,14 @@ fn Probe() -> Element {
         let code = include_str!("native_probe.js").replace(
             "/*restore*/false",
             if std::env::args().nth(1).as_deref() == Some("restore") {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let code = code.replace(
+            "/*inbox*/false",
+            if std::env::args().nth(1).as_deref() == Some("inbox") {
                 "true"
             } else {
                 "false"
@@ -74,6 +82,11 @@ fn Probe() -> Element {
                     | "quota"
                     | "limited"
                     | "cancel"
+                    | "reserved"
+                    | "cancelling"
+                    | "revoked"
+                    | "row"
+                    | "returned"
                     | "cancelled"
             ) {
                 tokio::fs::OpenOptions::new()

@@ -1032,3 +1032,142 @@ fn native_atlas_expiry_preserves_keyboard_position() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_invoice_reservation_cancel() -> TestResult<()> {
+    use forgecrade_application::invoice::{Invoice, Scenario, Status};
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let display = IsolatedDisplay::start(root)?;
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    drop(runtime.block_on(Client::open_at(state.clone()))?);
+    let fixture = Invoice::open(&state.join("forgecrade.sqlite"), &state.join("invoice"))?;
+    let (send, recv) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        fixture.run_observed(Scenario::Standard, None, |plan| {
+            if send.send(plan.turns).is_ok() {
+                let _ = wait.recv_timeout(WAIT);
+            }
+        })
+    });
+    let turns = recv.recv_timeout(WAIT)?;
+    let mut desktop = Desktop::launch(&display, root, Some("invoice"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    observed(&mut desktop, root, "reserved")?;
+    display.focus_and_key(window, "Return")?;
+    observed(&mut desktop, root, "cancelling")?;
+    release.send(())?;
+    let done = worker.join().map_err(|_| "dispatcher")??;
+    assert_eq!(done.status, Status::Cancelled);
+    assert_eq!(done.turns, turns);
+    assert!(done.reviews.is_empty() && done.integrated_sha.is_none());
+    observed(&mut desktop, root, "revoked")?;
+    desktop.stop()?;
+    let client = runtime.block_on(Client::open_at(state))?;
+    assert_eq!(runtime.block_on(client.invoice_snapshot())?, Some(done));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_invoice_inbox_keyboard() -> TestResult<()> {
+    use forgecrade_application::invoice::{Control, ControlAction, Invoice, Scenario, Status};
+    use forgecrade_persistence::{AuditActor, FixtureChoice, Store, TaskCommand};
+    let runtime = tokio::runtime::Runtime::new()?;
+    for atlas in [false, true] {
+        for outside in [false, true] {
+            let arena = tempfile::tempdir()?;
+            let root = arena.path();
+            let display = IsolatedDisplay::start(root)?;
+            let state = root.join("data/forgecrade/state");
+            let client = runtime.block_on(Client::open_at(state.clone()))?;
+            let db = state.join("forgecrade.sqlite");
+            let fixture = Invoice::open(&db, &state.join("invoice"))?;
+            let gate = if atlas {
+                let registered = runtime.block_on(client.task_register())?;
+                let TaskTransition::Registered { base_sha, .. } = registered.events[0].transition
+                else {
+                    return Err("registration".into());
+                };
+                let ready = runtime.block_on(client.task_start(base_sha))?;
+                let TaskTransition::AwaitingApproval { gate, .. } = &ready.events[4].transition
+                else {
+                    return Err("gate".into());
+                };
+                Some(gate.clone())
+            } else {
+                assert_eq!(
+                    fixture.run(Scenario::Standard, None)?.status,
+                    Status::AwaitingApproval
+                );
+                None
+            };
+            drop(client);
+            let mut desktop = Desktop::launch(&display, root, Some("inbox"))?;
+            let window = mapped(&display, &mut desktop)?;
+            display.click(window, 403, 34)?;
+            observed(&mut desktop, root, "row")?;
+            if outside {
+                for _ in 0..2 {
+                    display.focus_and_key(window, "shift+Tab")?;
+                }
+            }
+            if let Some(gate) = gate {
+                let at = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                Store::open(&db)?.task_command(
+                    &TaskCommand::Decide {
+                        key: "native-reject",
+                        gate: &gate,
+                        choice: FixtureChoice::Reject,
+                    },
+                    at,
+                    |_| {
+                        Ok(TaskTransition::Rejected {
+                            approval_id: gate.id,
+                            actor: AuditActor::LocalReviewer,
+                        })
+                    },
+                )?;
+            } else {
+                let plan = fixture.snapshot()?.ok_or("invoice")?;
+                fixture.control(Control::new(plan.seed.run, ControlAction::Cancel))?;
+            }
+            if outside {
+                observed(&mut desktop, root, "outside")?;
+            } else {
+                observed(&mut desktop, root, "returned")?;
+                display.focus_and_key(window, "Tab")?;
+                observed(&mut desktop, root, "advanced")?;
+            }
+            desktop.stop()?;
+            let client = runtime.block_on(Client::open_at(state))?;
+            if atlas {
+                assert!(matches!(
+                    runtime
+                        .block_on(client.task_snapshot())?
+                        .events
+                        .last()
+                        .map(|e| &e.transition),
+                    Some(TaskTransition::Rejected { .. })
+                ));
+            } else {
+                assert_eq!(
+                    runtime
+                        .block_on(client.invoice_snapshot())?
+                        .ok_or("plan")?
+                        .status,
+                    Status::Cancelled
+                );
+            }
+        }
+    }
+    Ok(())
+}

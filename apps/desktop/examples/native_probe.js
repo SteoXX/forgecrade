@@ -10,6 +10,29 @@ const visible = el => el && el.getClientRects().length > 0
 const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
 const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
 setInterval(() => {
+    const queue = button('Inbox ')
+    if (/*inbox*/false && queue) {
+        if (queue.textContent.includes('Inbox 1') && queue.getAttribute('aria-pressed') !== 'true') queue.click()
+        const row = document.querySelector('.fixture-row')
+        if (queue.getAttribute('aria-pressed') === 'true' && row && !seen.has('row')) {
+            row.focus()
+            if (document.activeElement === row) report('row')
+        }
+        if (seen.has('row') && !row && queue.textContent.includes('Inbox 0')) {
+            const active=document.activeElement
+            if (active===queue) report('returned')
+            if (active?.textContent.includes('Coda 2') && active.tagName==='BUTTON') report('outside')
+            if (seen.has('returned') && active!==queue && active!==document.body) report('advanced')
+        }
+    }
+    const modules=document.querySelector('.plan-list')
+    const stop=button('Annulla piano')
+    if (visible(modules) && modules.innerText.includes('Prenotato · tentativo 1') && stop && !stop.disabled && !seen.has('reserved')) {
+        stop.focus()
+        report('reserved')
+    }
+    if (modules?.innerText.includes('Annullamento in corso · tentativo 1')) report('cancelling')
+    if (modules?.innerText.includes('Annullato · tentativo 1') && !stop) report('revoked')
     if (document.body.innerText.includes('Quota esaurita.')) report('quota')
     if (document.body.innerText.includes('Limite di frequenza raggiunto.')) report('limited')
     if (document.body.innerText.includes('Tentativo annullato.')) report('cancelled')

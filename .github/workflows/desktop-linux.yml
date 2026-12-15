@@ -67,6 +67,7 @@ jobs:
           cargo test -p forgecrade-desktop --test native --all-features --locked native_planner_recovery -- --ignored --exact
           cargo test -p forgecrade-desktop --test native --all-features --locked native_inert_restore -- --ignored --exact
           cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_expiry_preserves_keyboard_position -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_invoice_ -- --ignored --test-threads=1
       - name: Test documentation examples
         run: cargo test --workspace --doc --all-features --locked
       - name: Test workspace with Nextest
