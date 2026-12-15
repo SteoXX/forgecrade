@@ -260,6 +260,17 @@ impl Repository {
         })
     }
 
+    /// Reconcile Minutes by its exact attributed ref and expected two-file revision.
+    pub fn confirm_minutes(&self, run: Uuid, candidate: &str, base: &str) -> Result<(), GitError> {
+        self.confirm_observed(Attribution::Minutes { run }, candidate, || {
+            if self.parents(candidate)? != [base] {
+                return Err(GitError::Unverified);
+            }
+            self.read_flat(candidate, &["format.mjs", "format.test.mjs"])?;
+            Ok(())
+        })
+    }
+
     fn confirm_observed(
         &self,
         attribution: Attribution,

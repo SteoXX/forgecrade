@@ -89,6 +89,14 @@ impl IsolatedRepository {
     /// The provided path is the repository itself, whose worktrees use sibling UUID paths.
     /// No existing directory is overwritten. On failure, the directory may be retained.
     pub fn create(path: &Path) -> Result<Self, GitError> {
+        Self::create_on_branch(path, "main")
+    }
+
+    /// Initialize a fresh isolated fixture with an explicit initial local branch.
+    pub fn create_on_branch(path: &Path, branch: &str) -> Result<Self, GitError> {
+        if !crate::repository::valid_branch(branch) {
+            return Err(GitError::InvalidInput);
+        }
         let parent = path.parent().ok_or(GitError::InvalidInput)?;
         let run_root = canonical_dir(parent)?;
         let filename = path.file_name().ok_or(GitError::InvalidInput)?;
@@ -103,7 +111,7 @@ impl IsolatedRepository {
                 "--object-format=sha1",
                 "-q",
                 "-b",
-                "main",
+                branch,
             ],
             &[],
         )?;
@@ -150,15 +158,50 @@ impl IsolatedRepository {
         &self.repository
     }
 
-    /// Seed the empty fixture from a bounded set of ordinary flat files.
+    /// Seed the empty fixture from a bounded set of ordinary files.
     pub fn seed(&self, files: &[(&str, &[u8])], message: &str) -> Result<String, GitError> {
-        if message.is_empty() || message.contains(['\n', '\r', '\0']) || message.len() > 240 {
+        self.seed_as(files, message, "Forgecrade", "workflow@example.invalid")
+    }
+
+    /// Seed the fixture with its stable upstream author identity.
+    ///
+    /// The commit date is 2001-01-01 UTC. This preserves reference SHA values
+    /// for fixtures whose commits are part of the approval protocol.
+    pub fn seed_as(
+        &self,
+        files: &[(&str, &[u8])],
+        message: &str,
+        author: &str,
+        email: &str,
+    ) -> Result<String, GitError> {
+        if message.is_empty()
+            || message.contains(['\n', '\r', '\0'])
+            || message.len() > 240
+            || [author, email].into_iter().any(|field| {
+                field.is_empty()
+                    || field.len() > 100
+                    || field.contains(['\n', '\r', '\0', '<', '>'])
+            })
+        {
             return Err(GitError::InvalidInput);
         }
         let _owner = self.lock()?;
         self.empty()?;
         let tree = self.seed_files(files)?;
-        let commit = self.commit_tree(&tree, &[], message)?;
+        let commit = self.line([
+            "-c",
+            &format!("user.name={author}"),
+            "-c",
+            &format!("user.email={email}"),
+            "commit-tree",
+            &tree,
+            "-m",
+            message,
+        ])?;
+        let observed = self.repository.commit(&commit, default_deadline())?;
+        if observed.tree != tree || !observed.parents.is_empty() {
+            return Err(GitError::Unverified);
+        }
         self.start_branch(&commit)?;
         Ok(commit)
     }
@@ -307,6 +350,17 @@ impl IsolatedRepository {
     ) -> Result<GitEvidence, GitError> {
         let _owner = self.lock()?;
         self.record_checked(worktree, node, paths)
+    }
+
+    /// Retain the verified aggregate commit under its private attempt ref.
+    pub fn retain(&self, id: Uuid, sha: &str) -> Result<GitEvidence, GitError> {
+        let _owner = self.lock()?;
+        self.verify_tree(sha)?;
+        self.run(["update-ref", "--no-deref", &attempt_ref(id), sha, ""], &[])?;
+        Ok(GitEvidence {
+            sha: sha.to_owned(),
+            attempt_id: id,
+        })
     }
 
     /// Read the durable private attempt ref and verify it identifies the expected commit.
@@ -514,12 +568,30 @@ impl IsolatedRepository {
         }
         for &(name, bytes) in files {
             validate_relative_path(name)?;
-            if name.contains('/') || !names.insert(name) || bytes.len() as u64 > FILE_LIMIT {
+            if !names.insert(name) || bytes.len() as u64 > FILE_LIMIT {
                 return Err(GitError::InvalidInput);
             }
         }
         for &(name, bytes) in files {
             let path = self.repository.path.join(name);
+            let mut parent = self.repository.path.clone();
+            for component in name
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent)
+                .split('/')
+                .filter(|part| !part.is_empty())
+            {
+                parent.push(component);
+                match create_dir(&parent) {
+                    Ok(()) => {}
+                    Err(GitError::Io(error))
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        canonical_dir(&parent)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             private_file().open(path)?.write_all(bytes)?;
             let sha = self.write_object(ObjectKind::Blob, bytes)?;
             self.run(
@@ -531,11 +603,18 @@ impl IsolatedRepository {
     }
 
     fn start_branch(&self, commit: &str) -> Result<(), GitError> {
-        self.run(
-            ["update-ref", "--no-deref", "refs/heads/main", commit, ""],
-            &[],
-        )?;
-        if self.repository.head("main")? != commit {
+        let head = self.repository.metadata.join("HEAD");
+        regular(&head, 1024)?;
+        let head = line(fs::read(head)?)?;
+        let branch = head
+            .strip_prefix("ref: refs/heads/")
+            .ok_or(GitError::Unverified)?;
+        if !crate::repository::valid_branch(branch) {
+            return Err(GitError::Unverified);
+        }
+        let reference = format!("refs/heads/{branch}");
+        self.run(["update-ref", "--no-deref", &reference, commit, ""], &[])?;
+        if self.repository.head(branch)? != commit {
             return Err(GitError::Unverified);
         }
         Ok(())
@@ -589,7 +668,7 @@ impl IsolatedRepository {
 pub(crate) struct VerifiedFile {
     pub(crate) path: String,
     pub(crate) sha: String,
-    executable: bool,
+    pub(crate) executable: bool,
 }
 
 pub(crate) fn verify_tree(repo: &Repository, sha: &str) -> Result<Vec<VerifiedFile>, GitError> {

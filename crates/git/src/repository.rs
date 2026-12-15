@@ -229,6 +229,33 @@ impl Repository {
         Ok(result)
     }
 
+    /// Read exactly the named ordinary files from a verified commit tree.
+    ///
+    /// The caller's path order determines the output. Extra contents, executable entries,
+    /// symlinks, submodules and duplicate paths fail validation.
+    pub fn read_exact_snapshot(&self, sha: &str, paths: &[&str]) -> Result<Vec<Vec<u8>>, GitError> {
+        let files = crate::fixture::verify_tree(self, sha)?;
+        if files.len() != paths.len()
+            || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
+            || files.iter().any(|file| file.executable)
+        {
+            return Err(GitError::Unverified);
+        }
+        let deadline = self.ready()?;
+        let bytes = paths
+            .iter()
+            .map(|&path| {
+                let file = files
+                    .iter()
+                    .find(|file| file.path == path)
+                    .ok_or(GitError::Missing)?;
+                self.object(ObjectKind::Blob, &file.sha, BLOB_LIMIT, deadline)
+            })
+            .collect::<Result<_, _>>()?;
+        self.revalidate()?;
+        Ok(bytes)
+    }
+
     /// Read a fully qualified local branch or ForgeCrade reference.
     pub fn exact_ref(&self, reference: &str) -> Result<String, GitError> {
         if !allowed_ref(reference) {
@@ -411,7 +438,7 @@ impl Repository {
 
     pub(crate) fn commit(&self, sha: &str, deadline: Instant) -> Result<Commit, GitError> {
         let bytes = self.object(ObjectKind::Commit, sha, METADATA_LIMIT, deadline)?;
-        let headers = bytes.split_terminator_byte(b'\n');
+        let headers = bytes.split(|byte| *byte == b'\n');
         let mut headers = headers.peekable();
         let tree = headers
             .next()
