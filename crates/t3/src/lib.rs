@@ -18,9 +18,9 @@ mod types;
 mod wire;
 
 pub use types::{
-    DispatchLease, DispatchVersion, Observation, ProviderCommand, ProviderError,
-    QUALIFIED_T3_VERSION, StopCode, ThreadCommand, TurnBinding, TurnIntent, TurnInterval,
-    TurnReceipt, WorktreeProof,
+    DispatchLease, DispatchVersion, MinutesProof, Observation, ProviderCommand, ProviderError,
+    QUALIFIED_T3_VERSION, RoleProof, StopCode, ThreadCommand, TurnBinding, TurnIntent,
+    TurnInterval, TurnReceipt, WorktreeProof,
 };
 
 use std::{

@@ -1004,9 +1004,17 @@ pub async fn fixture_sidecar(
     executable: &Path,
     limit: Option<crate::StopCode>,
 ) -> Result<(), ProviderError> {
-    if args == [OsString::from("app-server"), OsString::from("--stdio")] {
+    if let [server, stdio, role, sha] = args.as_slice()
+        && server == "app-server"
+        && stdio == "--stdio"
+    {
         private_namespace()?;
-        return super::fixture::planner_server(limit).await;
+        let role = role.to_str().ok_or(ProviderError::Scope)?;
+        let sha = sha
+            .to_str()
+            .filter(|s| crate::types::sha_valid(s))
+            .ok_or(ProviderError::Scope)?;
+        return super::fixture::planner_server(limit, role, sha).await;
     }
     if args == [OsString::from("peer")] {
         private_namespace()?;

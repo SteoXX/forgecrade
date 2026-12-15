@@ -45,7 +45,11 @@ impl Grant {
         root: PathBuf,
         checkout: PathBuf,
     ) -> Result<Relay, ProviderError> {
-        if self.intent.role() != "suggest" || self.claimed.swap(true, Ordering::AcqRel) {
+        if !matches!(
+            self.intent.role(),
+            "suggest" | "minutes" | "inspect" | "module" | "examples" | "audit"
+        ) || self.claimed.swap(true, Ordering::AcqRel)
+        {
             return Err(ProviderError::Conflict);
         }
         tokio::task::spawn_blocking(move || {
@@ -56,19 +60,36 @@ impl Grant {
             })?;
             let files =
                 crate::bridge::file_grants(self.intent.role())?.ok_or(ProviderError::Scope)?;
+            let outputs = root.join("role-output");
+            if files.iter().any(|f| f.writable) {
+                forgecrade_platform::private_directory()
+                    .create(&outputs)
+                    .map_err(|_| ProviderError::Storage)?;
+            }
             for file in files {
                 let info = checkout
                     .join(file.name)
                     .symlink_metadata()
                     .map_err(|_| ProviderError::Scope)?;
-                if file.writable || !info.is_file() {
+                use std::os::unix::fs::MetadataExt;
+                if !info.is_file() || info.nlink() != 1 || info.len() > 65536 {
                     return Err(ProviderError::Scope);
+                }
+                // Only a private scratch copy can ever be mounted writable.
+                if file.writable {
+                    std::fs::copy(checkout.join(file.name), outputs.join(file.name))
+                        .map_err(|_| ProviderError::Storage)?;
                 }
             }
             self.lease.check()?;
+            let role = self.intent.role().to_owned();
+            let sha = self.intent.sha().to_owned();
             let bridge = CodexBridge::new(&root, &checkout, self.intent, None)?;
             Ok(Relay {
                 files,
+                role,
+                sha,
+                outputs,
                 bridge: Arc::new(Mutex::new(bridge)),
                 lease: self.lease,
                 verify: self.verify,
@@ -82,6 +103,9 @@ impl Grant {
 }
 
 pub(super) struct Relay {
+    pub(super) role: String,
+    pub(super) sha: String,
+    pub(super) outputs: PathBuf,
     stop: Arc<std::sync::OnceLock<crate::StopCode>>,
     pub(super) files: [crate::bridge::FileGrant; 2],
     claim: Claim,

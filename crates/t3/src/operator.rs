@@ -156,6 +156,59 @@ impl OfflineCheck {
             std::sync::Arc::new(claim),
         )
         .await
+        .map(|(receipt, _)| receipt)
+    }
+
+    /// Run one leased synthetic writer or reviewer against a freshly reproduced
+    /// private checkout. Only declared scratch outputs survive process shutdown.
+    ///
+    /// # Errors
+    /// Rejects unexpected roles, revoked claims, uncertain results and unbounded output.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn role(
+        &self,
+        state: tempfile::TempDir,
+        intent: crate::TurnIntent,
+        lease: crate::DispatchLease,
+        cancel: CancellationToken,
+        claim: impl Fn() -> Result<(), crate::ProviderError> + Send + Sync + 'static,
+    ) -> Result<(crate::TurnReceipt, Vec<String>), crate::ProviderError> {
+        use crate::ProviderError;
+        if !matches!(
+            intent.role(),
+            "minutes" | "inspect" | "module" | "examples" | "audit"
+        ) {
+            return Err(ProviderError::Scope);
+        }
+        let grants = crate::bridge::file_grants(intent.role())?.ok_or(ProviderError::Scope)?;
+        lease.check()?;
+        let (receipt, state) = linux::suggest(
+            &self.staged,
+            state,
+            intent,
+            lease,
+            "Execute the authorized synthetic role only.".into(),
+            cancel,
+            std::sync::Arc::new(claim),
+        )
+        .await?;
+        let mut edits = Vec::new();
+        for grant in grants.into_iter().filter(|f| f.writable) {
+            let path = state.path().join("role-output").join(grant.name);
+            let meta = tokio::fs::symlink_metadata(&path)
+                .await
+                .map_err(|_| ProviderError::Storage)?;
+            if !meta.is_file() || meta.len() > 65536 {
+                return Err(ProviderError::Scope);
+            }
+            edits.push(
+                tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(|_| ProviderError::Storage)?,
+            );
+        }
+        lease.check()?;
+        Ok((receipt, edits))
     }
 
     /// Runs one fixture and returns its verified turn count. State and Git
@@ -580,7 +633,7 @@ mod linux {
         message: String,
         cancel: CancellationToken,
         claim: crate::broker::Claim,
-    ) -> Result<TurnReceipt, ProviderError> {
+    ) -> Result<(TurnReceipt, tempfile::TempDir), ProviderError> {
         let fixture = Fixture {
             repo: state.path().join("repo"),
             seed: intent.sha().to_owned(),
@@ -646,7 +699,7 @@ mod linux {
             .await
             .map_err(|_| ProviderError::Scope)?;
         lease.check()?;
-        Ok(receipt)
+        Ok((receipt, fixture.state))
     }
 
     pub(super) async fn invoice(

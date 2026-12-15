@@ -389,6 +389,88 @@ impl TurnReceipt {
     }
 }
 
+/// Durable, versioned intent paired with the exact terminal evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleProof {
+    /// Original authorized attempt and input revision.
+    pub intent: TurnIntent,
+    /// Correlated provider result.
+    pub receipt: TurnReceipt,
+}
+
+impl RoleProof {
+    /// Check an independently reconstructed reservation and its time window.
+    ///
+    /// # Errors
+    /// Refuses mismatched identity, input, interval or output grammar.
+    pub fn verify(
+        &self,
+        id: Uuid,
+        role: &str,
+        sha: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ProviderError> {
+        let expected = TurnIntent::new(&format!("{id}-{role}"), sha, DispatchVersion::Scoped)?;
+        if id.is_nil()
+            || self.intent != expected
+            || self.receipt.turn.started_at < start
+            || self.receipt.turn.completed_at > end
+        {
+            return Err(ProviderError::Conflict);
+        }
+        self.receipt.validate(&expected)
+    }
+}
+
+/// Evidence for the two reserved turns of the confined Minutes fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MinutesProof {
+    /// Author on the registered base.
+    pub author: RoleProof,
+    /// Independent review of the tested commit.
+    pub review: RoleProof,
+}
+
+impl MinutesProof {
+    /// Validate the two authorized identities in order and return the review verdict.
+    ///
+    /// # Errors
+    /// Rejects inconsistent, reused or expired evidence.
+    pub fn approved(
+        &self,
+        author: Uuid,
+        reviewer: Uuid,
+        base: &str,
+        candidate: &str,
+        at: u64,
+        evaluated: u64,
+    ) -> Result<bool, ProviderError> {
+        let first = self.author.receipt.turn();
+        let second = self.review.receipt.turn();
+        if author == reviewer
+            || first.thread_id() == second.thread_id()
+            || first.run_id() == second.run_id()
+            || first.worktree() == second.worktree()
+            || evaluated >= at.saturating_add(300_000)
+        {
+            return Err(ProviderError::Conflict);
+        }
+        self.author
+            .verify(author, "minutes", base, at, second.started_at())?;
+        self.review.verify(
+            reviewer,
+            "inspect",
+            candidate,
+            first.completed_at(),
+            evaluated,
+        )?;
+        Ok(self.review.receipt.output() == format!("APPROVE {candidate}"))
+    }
+}
+
 /// An observation does not authorize dispatch or a Git mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {

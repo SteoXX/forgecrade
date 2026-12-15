@@ -574,9 +574,90 @@ fn turn_shape(id: Uuid, status: &str, started_at: u64, completed_at: Option<u64>
     })
 }
 
-/// Compiled substitute for a read-only app-server. No runtime metadata or
-/// credentials are mounted here. The broker owns all receipt writes.
-pub(crate) async fn planner_server(limit: Option<crate::StopCode>) -> Result<(), ProviderError> {
+const IMPLEMENTATION: &str = "export function formatMinutes(minutes) {\n  const pad = (value) => String(value).padStart(2, '0')\n  return pad(Math.floor(minutes / 60)) + ':' + pad(minutes % 60)\n}\n";
+const REGRESSION: &str = "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport {formatMinutes} from './format.mjs'\ntest('zero', () => assert.equal(formatMinutes(0), '00:00'))\ntest('hour boundary', () => assert.equal(formatMinutes(65), '01:05'))\ntest('upper boundary', () => assert.equal(formatMinutes(5999), '99:59'))\n";
+const TRIM: &str = "export function format(value) { return value.trim() }\n";
+const EXAMPLES: &str = r#"import test from 'node:test'
+import assert from 'node:assert/strict'
+import {format} from './index.mjs'
+test('case 0',()=>assert.equal(format("  LuNa  BLU "),"LuNa  BLU"))
+test('case 1',()=>assert.equal(format("  Alba  "),"Alba"))
+test('case 2',()=>assert.equal(format(""),""))
+"#;
+
+async fn role_answer(role: &str, sha: &str) -> Result<String, ProviderError> {
+    async fn edit(name: &str, expected: &str, value: &str) -> Result<(), ProviderError> {
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+            .await
+            .map_err(|_| ProviderError::Scope)?;
+        if tokio::fs::read(name)
+            .await
+            .map_err(|_| ProviderError::Scope)?
+            != expected.as_bytes()
+        {
+            return Err(ProviderError::Scope);
+        }
+        file.set_len(0).await.map_err(|_| ProviderError::Storage)?;
+        file.write_all(value.as_bytes())
+            .await
+            .map_err(|_| ProviderError::Storage)?;
+        file.sync_all().await.map_err(|_| ProviderError::Storage)
+    }
+    let empty = "// Add regression tests here.\n";
+    match role {
+        "suggest" => return Ok(r#"{"ops":["trim"],"files":"index"}"#.into()),
+        "minutes" => {
+            edit(
+                "format.mjs",
+                "export function formatMinutes(minutes) { return String(minutes) }\n",
+                IMPLEMENTATION,
+            )
+            .await?;
+            edit("format.test.mjs", empty, REGRESSION).await?;
+        }
+        "module" => {
+            edit(
+                "index.mjs",
+                "export function format(value) { return value }\n",
+                TRIM,
+            )
+            .await?
+        }
+        "examples" => edit("index.test.mjs", empty, EXAMPLES).await?,
+        "audit" | "inspect" => {
+            let (file, suite, module, tests) = if role == "audit" {
+                ("index.mjs", "index.test.mjs", TRIM, EXAMPLES)
+            } else {
+                ("format.mjs", "format.test.mjs", IMPLEMENTATION, REGRESSION)
+            };
+            let code = tokio::fs::read(file)
+                .await
+                .map_err(|_| ProviderError::Scope)?;
+            let spec = tokio::fs::read(suite)
+                .await
+                .map_err(|_| ProviderError::Scope)?;
+            return Ok(if code != module.as_bytes() {
+                format!("REJECT {sha} LOGIC")
+            } else if spec != tests.as_bytes() {
+                format!("REJECT {sha} TESTS")
+            } else {
+                format!("APPROVE {sha}")
+            });
+        }
+        _ => return Err(ProviderError::Scope),
+    }
+    Ok("DONE".into())
+}
+
+/// Compiled substitute with the role's exact mounts and no ambient credentials.
+pub(crate) async fn planner_server(
+    limit: Option<crate::StopCode>,
+    role: &str,
+    sha: &str,
+) -> Result<(), ProviderError> {
     let cwd = std::env::current_dir().map_err(|_| ProviderError::Scope)?;
     if std::env::var_os("FORGECRADE_OFFLINE_ROOT").is_some()
         || cwd.join(".git").exists()
@@ -585,9 +666,12 @@ pub(crate) async fn planner_server(limit: Option<crate::StopCode>) -> Result<(),
     {
         return Err(ProviderError::Scope);
     }
-    for file in ["index.mjs", "index.test.mjs"] {
-        let path = cwd.join(file);
-        if !path.is_file() || std::fs::OpenOptions::new().write(true).open(path).is_ok() {
+    let grants = crate::bridge::file_grants(role)?.ok_or(ProviderError::Scope)?;
+    for file in grants {
+        let path = cwd.join(file.name);
+        if !path.is_file()
+            || std::fs::OpenOptions::new().write(true).open(path).is_ok() != file.writable
+        {
             return Err(ProviderError::Scope);
         }
     }
@@ -615,11 +699,11 @@ pub(crate) async fn planner_server(limit: Option<crate::StopCode>) -> Result<(),
             if args.cwd != cwd {
                 return Err(ProviderError::Scope);
             }
-            write_frame(
-                &mut stdout,
-                &json!({"id":id,"result":thread_result(&thread,&cwd,"gpt-6-luna")}),
-            )
-            .await?;
+            let mut result = thread_result(&thread, &cwd, "gpt-6-luna");
+            if grants.iter().any(|g| g.writable) {
+                result["sandbox"]["type"] = json!("workspaceWrite");
+            }
+            write_frame(&mut stdout, &json!({"id":id,"result":result})).await?;
         } else {
             let args: TurnStart = parse(request.params)?;
             if args.cwd.as_ref() != Some(&cwd) || args.thread_id != thread || args.input.is_empty()
@@ -652,7 +736,7 @@ pub(crate) async fn planner_server(limit: Option<crate::StopCode>) -> Result<(),
                 .await?;
                 return Ok(());
             }
-            let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":r#"{"ops":["trim"],"files":"index"}"#,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
+            let item = json!({"type":"agentMessage","id":Uuid::new_v4(),"text":role_answer(role,sha).await?,"phase":"final_answer","moderation":null,"memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":start,"completedAtMs":end});
             write_frame(&mut stdout,&json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item,"completedAtMs":end}})).await?;
             write_frame(&mut stdout,&json!({"method":"turn/completed","params":{"threadId":thread,"turn":turn_shape(turn,"completed",start,Some(end))}})).await?;
         }

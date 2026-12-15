@@ -403,16 +403,27 @@ fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Chi
             // Only the two committed files are visible. No journal, Git database,
             // credential store, host home, runtime control socket or host network.
             for grant in binding.files {
-                if grant.writable {
-                    return Err(ProviderError::Scope);
-                }
                 let path = checkout.join(grant.name);
-                child.arg("--ro-bind").arg(&path).arg(&path);
+                if grant.writable {
+                    child
+                        .arg("--bind")
+                        .arg(binding.outputs.join(grant.name))
+                        .arg(&path);
+                } else {
+                    child.arg("--ro-bind").arg(&path).arg(&path);
+                }
             }
             return child
                 .arg("--chdir")
                 .arg(checkout)
-                .args(["--", SIDECAR, "app-server", "--stdio"])
+                .args([
+                    "--",
+                    SIDECAR,
+                    "app-server",
+                    "--stdio",
+                    &binding.role,
+                    &binding.sha,
+                ])
                 .spawn()
                 .map_err(|_| ProviderError::Unavailable);
         }
