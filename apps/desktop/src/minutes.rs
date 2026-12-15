@@ -29,6 +29,7 @@ pub(crate) fn Minutes(
     let mut view = use_signal(|| None::<MinutesView>);
     let mut failure = use_signal(|| None::<String>);
     let mut clock = use_signal(now);
+    let mut gate_focus = use_signal(|| false);
     let submit = use_callback(move |action: Action| {
         if *working.peek() {
             return;
@@ -145,9 +146,18 @@ pub(crate) fn Minutes(
                             div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Consegna locale" }
                             code { "{minutes_profile::DESTINATION}" }
                             if clock().is_none_or(|value| value >= gate.expires_at) {
-                                p { role: "status", class: "warning", "Approvazione scaduta" }
+                                p { role: "status", class: "warning", tabindex: "-1",
+                                    onmounted: move |event| async move {
+                                        if gate_focus.replace(false) {
+                                            let _ = event.data().set_focus(true).await;
+                                        }
+                                    },
+                                    "Approvazione scaduta"
+                                }
                             } else if data.status == MinutesStatus::Review && !busy {
                                 div { class: "actions",
+                                    onfocusin: move |_| gate_focus.set(true),
+                                    onfocusout: move |_| gate_focus.set(false),
                                     button {
                                         class: "btn accent", r#type: "button",
                                         onclick: move |_| async move {
