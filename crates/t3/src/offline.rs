@@ -350,7 +350,18 @@ fn bind_profile(runtime: &Path, profile: FixtureProfile) -> Result<(), ProviderE
     Ok(())
 }
 
-fn runtime_lock(path: &Path) -> Result<File, ProviderError> {
+// Shared by the broker and supervisor until both have joined their children.
+// A concurrent fork can retain an extra descriptor until exec. Explicitly
+// release the lock when the last runtime owner leaves, even in that interval.
+pub(crate) struct RuntimeLock(File);
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn runtime_lock(path: &Path) -> Result<RuntimeLock, ProviderError> {
     let mut existing = OpenOptions::new();
     existing.read(true).write(true);
     let lock = match OpenOptions::new()
@@ -376,7 +387,7 @@ fn runtime_lock(path: &Path) -> Result<File, ProviderError> {
         Err(_) => return Err(ProviderError::Storage),
     };
     lock.try_lock().map_err(|_| ProviderError::Conflict)?;
-    Ok(lock)
+    Ok(RuntimeLock(lock))
 }
 
 // The supervisor keeps the state lock through reaping even if its async
@@ -390,7 +401,7 @@ struct RuntimeProcess {
 impl RuntimeProcess {
     fn spawn(
         mut command: std::process::Command,
-        lock: Arc<File>,
+        lock: Arc<RuntimeLock>,
         socket: Arc<tempfile::TempDir>,
         prepared: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProviderError> {
@@ -947,4 +958,22 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, ProviderE
         .arg(root)
         .args(args);
     collect(&mut command, Duration::from_secs(3)).await
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    #[test]
+    fn only_last_owner_releases_lock_even_with_a_duplicate_descriptor() {
+        let area = tempfile::tempdir().unwrap();
+        let path = area.path().join("runtime.lock");
+        let supervisor = Arc::new(runtime_lock(&path).unwrap());
+        let broker = Arc::clone(&supervisor);
+        let duplicate = supervisor.0.try_clone().unwrap();
+        drop(supervisor);
+        assert!(matches!(runtime_lock(&path), Err(ProviderError::Conflict)));
+        drop(broker);
+        let _next_owner = runtime_lock(&path).unwrap();
+        drop(duplicate);
+    }
 }

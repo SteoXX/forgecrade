@@ -1,7 +1,6 @@
 //! Host-side broker for the strictly offline, compiled fixture peer.
 
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -38,7 +37,7 @@ impl Broker {
         socket_area: Arc<tempfile::TempDir>,
         state: PathBuf,
         executable: PathBuf,
-        owner: Arc<File>,
+        owner: Arc<crate::offline::RuntimeLock>,
         prepared: Arc<tempfile::TempDir>,
     ) -> Result<Self, ProviderError> {
         let listener = UnixListener::bind(path).map_err(|_| ProviderError::Transport)?;
@@ -338,8 +337,7 @@ mod tests {
         let state = socket.path().join("unused");
         let not_executable = state.join("must-not-run");
         let lock_path = socket.path().join("lock");
-        let lock = Arc::new(File::create(&lock_path).unwrap());
-        lock.try_lock().unwrap();
+        let lock = Arc::new(crate::offline::runtime_lock(&lock_path).unwrap());
         let mut broker = Broker::start(
             &addr,
             Arc::clone(&socket),
