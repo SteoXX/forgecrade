@@ -18,6 +18,27 @@ setInterval(() => {
         cancel.focus()
         report('cancel')
     }
+    if (/*restore*/false) {
+        const panel = document.querySelector('#archive-restore-panel')
+        if (panel?.hidden && !seen.has('open')) {
+            seen.add('open')
+            document.querySelector('[aria-controls="archive-restore-panel"]').click()
+        }
+        const capture = button('Crea archivio storico')
+        if (capture && !capture.disabled && !seen.has('archive')) {
+            capture.focus()
+            report('archive')
+        }
+        const digest = panel?.querySelector('.sha-line code')?.textContent
+        const input = panel?.querySelector('[name="history-digest"]')
+        if (digest && /^[a-f0-9]{64}$/.test(digest) && input && !seen.has('restore')) {
+            input.value = digest
+            input.dispatchEvent(new Event('input',{bubbles:true}))
+            button('Ripristina archivio separatamente').focus()
+            report('restore')
+        }
+        if (contains('status','Nessuna sessione riavviata')) report('restored')
+    }
     const diff = button('Diff del candidato')
     if (diff && !seen.has('diff')) {
         seen.add('diff')

@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Some(client)
         }
-        "minutes" | "history" | "planning" => None,
+        "minutes" | "history" | "planning" | "restore" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
@@ -46,7 +46,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[component]
 fn Probe() -> Element {
     let _ = use_future(|| async {
-        let mut observer = document::eval(include_str!("native_probe.js"));
+        let code = include_str!("native_probe.js").replace(
+            "/*restore*/false",
+            if std::env::args().nth(1).as_deref() == Some("restore") {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let mut observer = document::eval(&code);
         while let Ok(stage) = observer.recv::<String>().await {
             if matches!(
                 stage.as_str(),
@@ -60,6 +68,9 @@ fn Probe() -> Element {
                     | "retry"
                     | "settled"
                     | "advanced"
+                    | "archive"
+                    | "restore"
+                    | "restored"
                     | "quota"
                     | "limited"
                     | "cancel"

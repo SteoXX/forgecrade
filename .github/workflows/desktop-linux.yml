@@ -65,6 +65,7 @@ jobs:
         run: |
           cargo build -p forgecrade-desktop --example native_probe --all-features --locked
           cargo test -p forgecrade-desktop --test native --all-features --locked native_planner_recovery -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_inert_restore -- --ignored --exact
       - name: Test documentation examples
         run: cargo test --workspace --doc --all-features --locked
       - name: Test workspace with Nextest

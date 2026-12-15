@@ -929,3 +929,32 @@ fn native_planner_recovery() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_inert_restore() -> TestResult<()> {
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    let client = runtime.block_on(Client::open_at(state.clone()))?;
+    let before = runtime.block_on(client.atlas())?;
+    drop(client);
+    let display = IsolatedDisplay::start(root)?;
+    let mut desktop = Desktop::launch(&display, root, Some("restore"))?;
+    let window = mapped(&display, &mut desktop)?;
+    for stage in ["archive", "restore"] {
+        observed(&mut desktop, root, stage)?;
+        display.focus_and_key(window, "Return")?;
+    }
+    observed(&mut desktop, root, "restored")?;
+    desktop.stop()?;
+    let copies = fs::read_dir(state.join("restored"))?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(copies.len(), 1);
+    let copy = copies[0].path();
+    assert!(copy.join("HISTORY.json").is_file());
+    assert!(runtime.block_on(Client::open_at(copy)).is_err());
+    let client = runtime.block_on(Client::open_at(state))?;
+    assert_eq!(runtime.block_on(client.atlas_workspace())?, before);
+    Ok(())
+}
