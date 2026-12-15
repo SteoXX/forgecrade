@@ -400,3 +400,272 @@ fn wait_for_stage_after(
         Ok(None)
     })
 }
+
+fn git_at(path: &Path, args: &[&str]) -> TestResult<String> {
+    let output = command("/usr/bin/git")
+        .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("synthetic Git operation failed").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+async fn prepare_text(root: &Path) -> TestResult<forgecrade_application::ProjectView> {
+    use forgecrade_application::{Command as Action, IntakeRequest, Priority, Profile};
+    let repo = root.join("Testo");
+    fs::create_dir(&repo)?;
+    git_at(&repo, &["init", "--template=", "-b", "main"])?;
+    fs::write(
+        repo.join("index.mjs"),
+        "export function format(value) { return value }\n",
+    )?;
+    fs::write(
+        repo.join("index.test.mjs"),
+        "// Add regression tests here.\n",
+    )?;
+    git_at(&repo, &["add", "index.mjs", "index.test.mjs"])?;
+    git_at(&repo, &["commit", "-m", "fixture"])?;
+    let client = Client::open_at(root.join("data/forgecrade/state")).await?;
+    let project = client
+        .execute(Action::Register(repo))
+        .await?
+        .selected
+        .ok_or("registration")?;
+    let configured = client
+        .execute_for(&project, Action::Configure(Profile::Test))
+        .await?;
+    assert!(configured.checks_available);
+    let head = &configured.branches[0];
+    let request = IntakeRequest {
+        branch: head.branch.clone(), sha: head.sha, profile: Profile::Test,
+        request: "Per le etichette della biblioteca togli gli spazi esterni e converti il testo in minuscolo.".into(),
+        criteria: r#""  LuNa  BLU " → "luna  blu""#.into(), question: String::new(),
+        priority: Priority::Normal, seconds: 15,
+    };
+    Ok(client
+        .execute_for(
+            &configured.selected.ok_or("configuration")?,
+            Action::Start(request),
+        )
+        .await?
+        .selected
+        .ok_or("intake")?)
+}
+
+fn mapped(display: &IsolatedDisplay, desktop: &mut Desktop) -> TestResult<u32> {
+    let window = wait_for("desktop session", || {
+        desktop.running()?;
+        display.visible_window(desktop.child.id(), "^Forgecrade$")
+    })?;
+    display.check_geometry(window)?;
+    // Native mapping precedes WebKit's first interactive render.
+    thread::sleep(Duration::from_secs(1));
+    Ok(window)
+}
+
+fn latest_text(desktop: &mut Desktop) -> TestResult<String> {
+    desktop.running()?;
+    let db = Connection::open_with_flags(
+        desktop.state.join("forgecrade.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(Duration::from_millis(200))?;
+    Ok(db.query_row("SELECT COALESCE(json_extract(body,'$.step.reason'),json_extract(body,'$.step.kind'),json_extract(body,'$.action')) FROM project_events ORDER BY version DESC LIMIT 1", [], |row| row.get(0))?)
+}
+
+fn text_case(cancel: bool) -> TestResult<()> {
+    use forgecrade_application::{
+        ApprovalPhase, Command as Action, ProjectEventKind, WorkHold, work_ref,
+    };
+    let arena = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let project = runtime.block_on(prepare_text(arena.path()))?;
+    let run = project.runs[0].id;
+    let repo = arena.path().join("Testo");
+    let display = IsolatedDisplay::start(arena.path())?;
+    let mut desktop = Desktop::start(&display, arena.path())?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 99, 180)?;
+    thread::sleep(Duration::from_millis(500));
+    display.focus_and_key(window, "End")?;
+    display.click(window, 395, 560)?;
+    for key in ["Tab", "space", "Tab", "Return"] {
+        display.focus_and_key(window, key)?;
+    }
+    wait_for("durable suggestion", || {
+        Ok((latest_text(&mut desktop)? == "suggested").then_some(()))
+    })?;
+    thread::sleep(Duration::from_millis(250));
+    display.focus_and_key(window, "End")?;
+    display.click(window, 410, 612)?;
+    if cancel {
+        wait_for("stop acknowledgement", || {
+            if latest_text(&mut desktop)? == "stopped" {
+                return Ok(Some(()));
+            }
+            display.focus_and_key(window, "End")?;
+            for y in [430, 366, 302, 494, 558] {
+                display.click(window, 404, y)?;
+                if matches!(latest_text(&mut desktop)?.as_str(), "stopping" | "stopped") {
+                    break;
+                }
+            }
+            Ok(None)
+        })?;
+    } else {
+        wait_for("candidate gate", || {
+            Ok((latest_text(&mut desktop)? == "gate").then_some(()))
+        })?;
+        thread::sleep(Duration::from_secs(2));
+        display.focus_and_key(window, "End")?;
+        display.click(window, 411, 171)?;
+        thread::sleep(Duration::from_secs(2));
+        let dialog = wait_for("verified approval dialog", || {
+            desktop.running()?;
+            if let Some(dialog) =
+                display.visible_window(desktop.child.id(), "^Integra nella ref locale$")?
+            {
+                return Ok(Some(dialog));
+            }
+            display.focus_and_key(window, "End")?;
+            display.click(window, 404, 224)?;
+            Ok(None)
+        })?;
+        display.focus_and_key(dialog, "alt+y")?;
+        // Simulate losing the window immediately after the Git effect.
+        let reference = repo.join(".git").join(work_ref(run));
+        wait_for("private delivery", || {
+            desktop.running()?;
+            Ok(reference.is_file().then_some(()))
+        })?;
+    }
+    desktop.stop()?;
+    let mut reopened = Desktop::start(&display, arena.path())?;
+    let window = mapped(&display, &mut reopened)?;
+    display.click(window, 99, 180)?;
+    wait_for("terminal journal after restart", || {
+        let expected = if cancel { "stopped" } else { "delivered" };
+        Ok((latest_text(&mut reopened)? == expected).then_some(()))
+    })?;
+    reopened.stop()?;
+    let view = runtime
+        .block_on(async {
+            Client::open_at(desktop.state.clone())
+                .await?
+                .execute(Action::Select(project.id))
+                .await
+        })?
+        .selected
+        .ok_or("selection")?;
+    for kind in [
+        ProjectEventKind::Suggest,
+        ProjectEventKind::Launch,
+        if cancel {
+            ProjectEventKind::Pause
+        } else {
+            ProjectEventKind::Decide
+        },
+    ] {
+        assert_eq!(
+            view.audit.iter().filter(|event| event.kind == kind).count(),
+            1
+        );
+    }
+    let flow = view.runs[0].workflow.as_ref().ok_or("workflow")?;
+    let references = git_at(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/forgecrade/private",
+        ],
+    )?;
+    if cancel {
+        assert_eq!(flow.reason(), Some(WorkHold::Stopped));
+        assert!(references.is_empty());
+    } else {
+        let ApprovalPhase::Delivered(gate) = flow.phase else {
+            return Err("delivery".into());
+        };
+        assert_eq!(references, gate.candidate.as_str());
+    }
+    assert_eq!(
+        git_at(&repo, &["rev-parse", "HEAD"])?,
+        project.runs[0].sha().as_str()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Linux Text sandbox and private Xvfb"]
+fn sandbox_text_suggestion_delivery_and_restart() -> TestResult<()> {
+    text_case(false)
+}
+
+#[test]
+#[ignore = "requires the Linux Text sandbox and private Xvfb"]
+fn sandbox_text_suggestion_cancellation() -> TestResult<()> {
+    text_case(true)
+}
+
+#[test]
+#[ignore = "requires the Linux Minutes sandbox and private Xvfb"]
+fn sandbox_minutes_review_is_observational_after_restart() -> TestResult<()> {
+    use forgecrade_application::{MinutesStatus, minutes_profile::Minutes};
+    let arena = tempfile::tempdir()?;
+    let display = IsolatedDisplay::start(arena.path())?;
+    let mut desktop = Desktop::start(&display, arena.path())?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    display.click(window, 476, 99)?;
+    display.click(window, 147, 452)?;
+    let root = desktop.state.join("minutes");
+    let minutes = Minutes::open(&root)?;
+    wait_for("registered Minutes", || {
+        Ok((minutes.view().status == MinutesStatus::Registered).then_some(()))
+    })?;
+    display.click(window, 163, 515)?;
+    let ready = wait_for("reviewed Minutes", || {
+        desktop.running()?;
+        let view = minutes.view();
+        Ok((view.status == MinutesStatus::Review).then_some(view))
+    })?;
+    desktop.stop()?;
+    let journal = root.join("rust-journal-v1.json");
+    let before = fs::read(&journal)?;
+    let mut reopened = Desktop::start(&display, arena.path())?;
+    let window = mapped(&display, &mut reopened)?;
+    display.click(window, 403, 34)?;
+    display.click(window, 476, 99)?;
+    thread::sleep(Duration::from_secs(1));
+    display.click(window, 152, 571)?;
+    display.focus_and_key(window, "Tab")?;
+    display.focus_and_key(window, "Return")?;
+    let modal = wait_for("Minutes approval dialog", || {
+        display.visible_window(reopened.child.id(), "^Approva consegna locale$")
+    })?;
+    display.focus_and_key(modal, "Escape")?;
+    reopened.stop()?;
+    assert_eq!(fs::read(journal)?, before);
+    assert_eq!(minutes.view(), ready);
+    assert!(
+        !root
+            .join("repo/.git/refs/forgecrade/private/minutes")
+            .exists()
+    );
+    Ok(())
+}
