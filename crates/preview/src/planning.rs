@@ -101,15 +101,14 @@ where
         let intent = make_intent(&root, input, deadline)?;
         let key = intent.context.key();
         ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
-        if !worker.reserve(&intent)? {
+        if !worker.reserve(&intent, deadline)? {
             return Ok(Err(worker.response(&key, false)?));
         }
         Ok::<_, Refusal>(Ok((worker, root, intent, key)))
     });
-    let prepared = tokio::time::timeout_at(async_deadline, prepared)
-        .await
-        .map_err(|_| Refusal::PlanningTimeout)?
-        .map_err(|_| Refusal::IncompatibleReplay)??;
+    // Keep ownership through COMMIT. A commit that crosses the deadline
+    // must be settled as a refusal, never abandoned as an unowned intent.
+    let prepared = prepared.await.map_err(|_| Refusal::IncompatibleReplay)??;
     let (mut worker, root, intent, key) = match prepared {
         Ok(job) => job,
         Err(response) => return Ok(response),

@@ -893,3 +893,29 @@ async fn deadline_includes_blocking_peer_setup_and_preserves_receipt() {
         }
     ));
 }
+
+#[tokio::test]
+async fn writer_contention_cannot_reserve_after_planning_expiry() {
+    let f = Fixture::new();
+    let mut journal = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
+    let manifest = fs::read_to_string(&f.manifest)
+        .unwrap()
+        .replace("180000", "800");
+    fs::write(&f.manifest, manifest).unwrap();
+    let lock = f.database();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let result = plan_preview(&mut journal, &f.root, f.input(), |_| async {
+        panic!("no dispatch")
+    })
+    .await;
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert!(matches!(result, Err(Refusal::PlanningTimeout)));
+    drop(journal);
+    let _reopened = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
+    assert_eq!(
+        lock.query_row("SELECT count(*) FROM preview_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

@@ -255,47 +255,53 @@ impl PreviewJournal {
         })
     }
 
-    pub(crate) fn reserve(&mut self, intent: &Intent) -> Result<bool> {
+    pub(crate) fn reserve(&mut self, intent: &Intent, deadline: Instant) -> Result<bool> {
         let key = intent.context.key();
-        self.transact(&key.run_id, TransactionBehavior::Immediate, |db, latest| {
-            if let Some(prior) = read(db, &key)? {
-                ensure(prior.intent == *intent, Refusal::RevisionConflict)?;
-                return Ok(false);
-            }
-            ensure(
-                key.revision == latest.unwrap_or_default() + 1,
-                Refusal::RevisionConflict,
-            )?;
-            if let Some(revision) = latest {
-                let previous = read(
-                    db,
-                    &PreviewKey {
-                        revision,
-                        run_id: key.run_id.clone(),
-                    },
-                )?
-                .ok_or(Refusal::RevisionConflict)?
-                .intent;
+        self.transact_until(
+            &key.run_id,
+            TransactionBehavior::Immediate,
+            Some(deadline),
+            |db, latest| {
+                if let Some(prior) = read(db, &key)? {
+                    ensure(prior.intent == *intent, Refusal::RevisionConflict)?;
+                    return Ok(false);
+                }
                 ensure(
-                    previous.root_scope == intent.root_scope
-                        && previous.repository_identity == intent.repository_identity
-                        && previous.project == intent.project
-                        && previous.branch == intent.branch
-                        && previous.context.case.case_id == intent.context.case.case_id,
+                    key.revision == latest.unwrap_or_default() + 1,
                     Refusal::RevisionConflict,
                 )?;
-            }
-            attempt_budget(
-                db,
-                &key.run_id,
-                intent.manifest.limits.max_attempts,
-                1,
-                false,
-            )?;
-            append(db, &key, Phase::Intent, intent)?;
-            read(db, &key)?;
-            Ok(true)
-        })
+                if let Some(revision) = latest {
+                    let previous = read(
+                        db,
+                        &PreviewKey {
+                            revision,
+                            run_id: key.run_id.clone(),
+                        },
+                    )?
+                    .ok_or(Refusal::RevisionConflict)?
+                    .intent;
+                    ensure(
+                        previous.root_scope == intent.root_scope
+                            && previous.repository_identity == intent.repository_identity
+                            && previous.project == intent.project
+                            && previous.branch == intent.branch
+                            && previous.context.case.case_id == intent.context.case.case_id,
+                        Refusal::RevisionConflict,
+                    )?;
+                }
+                attempt_budget(
+                    db,
+                    &key.run_id,
+                    intent.manifest.limits.max_attempts,
+                    1,
+                    false,
+                )?;
+                ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
+                append(db, &key, Phase::Intent, intent)?;
+                read(db, &key)?;
+                Ok(true)
+            },
+        )
     }
 
     pub(crate) fn finish(&mut self, key: &PreviewKey, outcome: &Outcome) -> Result<Response> {
@@ -426,19 +432,58 @@ impl PreviewJournal {
         treatment: TransactionBehavior,
         use_db: impl FnOnce(&Connection, Option<u64>) -> Result<T>,
     ) -> Result<T> {
+        self.transact_until(run, treatment, None, use_db)
+    }
+
+    fn transact_until<T>(
+        &mut self,
+        run: &PreviewId,
+        treatment: TransactionBehavior,
+        deadline: Option<Instant>,
+        use_db: impl FnOnce(&Connection, Option<u64>) -> Result<T>,
+    ) -> Result<T> {
         let mut connection = self.db.lock().map_err(|_| Refusal::IncompatibleReplay)?;
-        let tx = connection
-            .transaction_with_behavior(treatment)
-            .map_err(sqlite_error)?;
-        let (continuous, latest): (bool, Option<i64>) = tx.query_row(
+        let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        let normal = Duration::from_secs(3);
+        if let Some(left) = remaining {
+            ensure(left.as_millis() > 0, Refusal::PlanningTimeout)?;
+            connection
+                .busy_timeout(left.min(normal))
+                .map_err(sqlite_error)?;
+        }
+        let result = (|| {
+            let tx = connection
+                .transaction_with_behavior(treatment)
+                .map_err(|err| {
+                    if remaining.is_some_and(|left| left <= normal)
+                        && matches!(
+                            err.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        )
+                    {
+                        Refusal::PlanningTimeout
+                    } else {
+                        sqlite_error(err)
+                    }
+                })?;
+            let (continuous, latest): (bool, Option<i64>) = tx.query_row(
             "SELECT count(*) = coalesce(max(sequence),0), max(revision) FROM preview_events WHERE run=?",
             [run.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(sqlite_error)?;
-        ensure(continuous, Refusal::IncompatibleReplay)?;
-        let result = use_db(&tx, latest.map(positive).transpose()?)?;
-        tx.commit().map_err(sqlite_error)?;
-        Ok(result)
+            ensure(continuous, Refusal::IncompatibleReplay)?;
+            let result = use_db(&tx, latest.map(positive).transpose()?)?;
+            ensure(
+                deadline.is_none_or(|end| Instant::now() < end),
+                Refusal::PlanningTimeout,
+            )?;
+            tx.commit().map_err(sqlite_error)?;
+            Ok(result)
+        })();
+        if remaining.is_some() {
+            connection.busy_timeout(normal).map_err(sqlite_error)?;
+        }
+        result
     }
 }
 
