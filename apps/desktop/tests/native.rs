@@ -1250,3 +1250,34 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_invoice_historical_runtime_is_observational() -> TestResult<()> {
+    use forgecrade_application::invoice::{self, PlanEvent};
+    use forgecrade_persistence::Store;
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../crates/invoice/tests/fixtures/legacy-plans.json"
+    ))?;
+    let capture = cases
+        .into_iter()
+        .find(|c| c["name"] == "t3-reviewed")
+        .ok_or("T3 capture")?;
+    let events: Vec<PlanEvent> = serde_json::from_value(capture["events"].clone())?;
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let display = IsolatedDisplay::start(root)?;
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    drop(runtime.block_on(Client::open_at(state.clone()))?);
+    let db = state.join("forgecrade.sqlite");
+    Store::open(&db)?.update_invoice(|_| Ok(events.clone()), invoice::validate_history)?;
+    let mut desktop = Desktop::launch(&display, root, Some("invoice"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    observed(&mut desktop, root, "historical")?;
+    desktop.stop()?;
+    assert_eq!(Store::open(&db)?.invoice_events::<PlanEvent>()?, events);
+    assert!(!state.join("invoice/repo").exists());
+    Ok(())
+}

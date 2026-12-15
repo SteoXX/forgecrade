@@ -564,10 +564,10 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                 onclick: move |_| submit.call(Action::Reconcile), "Verifica consegna"
             }
         }
-        if local && let Some(gate) = &plan.gate {
+        if let Some(gate) = &plan.gate {
             Gate {
                 gate: gate.clone(),
-                enabled: !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
+                enabled: local && !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
                 approve_enabled: clear_to_approve,
                 time,
                 submit,

@@ -25,6 +25,9 @@ setInterval(() => {
             if (seen.has('returned') && active!==queue && active!==document.body) report('advanced')
         }
     }
+    if (contains('status','Piano T3 in sola lettura') && visible(document.querySelector('.gate-summary')) &&
+        !button('Approva integrazione') && !button('Rifiuta integrazione') && !button('Riprendi piano') && !button('Annulla piano') && !button('Sospendi piano') &&
+        !button('Riconcilia piano') && !button('Verifica consegna')) report('historical')
     const modules=document.querySelector('.plan-list')
     const stop=button('Annulla piano')
     if (visible(modules) && modules.innerText.includes('Prenotato · tentativo 1') && stop && !stop.disabled && !seen.has('reserved')) {
