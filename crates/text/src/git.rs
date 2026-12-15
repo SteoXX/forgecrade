@@ -1,0 +1,350 @@
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::Instant,
+};
+
+use forgecrade_domain::{
+    IntakeRun, PlanBinding, Sha, WorkAttempt, WorkGate, WorkMode, WorkTask, WorkVerdict,
+};
+use forgecrade_git::{
+    Attribution, CheckoutSnapshot, Delivery, Edit, GitEvidence, IsolatedRepository, Repository,
+    Worktree,
+};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{
+    Result, TextError,
+    coordinator::{create_private_dir, now},
+    spec,
+};
+
+type FilePair = [Vec<u8>; 2];
+
+pub(crate) struct WorkRepository {
+    source: Repository,
+    isolated: IsolatedRepository,
+    names: [&'static str; 2],
+    mutation: Mutex<()>,
+}
+
+pub(crate) fn read_source(
+    repo: &Repository,
+    run: &IntakeRun,
+    names: [&str; 2],
+) -> Result<FilePair> {
+    repo.require_local()?;
+    let branch = run.request.branch.as_str();
+    if repo.head(branch)? != run.sha().as_str() {
+        return Err(TextError::Source);
+    }
+    let inputs = read_pair(repo, run.sha(), names)?;
+    if repo.head(branch)? != run.sha().as_str() {
+        return Err(TextError::Source);
+    }
+    Ok(inputs)
+}
+
+pub(crate) fn binding(run: &IntakeRun) -> Result<&PlanBinding> {
+    run.workflow
+        .as_ref()
+        .and_then(|flow| flow.plan.binding.as_deref())
+        .ok_or(TextError::State)
+}
+
+fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2]) -> Result<FilePair> {
+    let pair: FilePair = repo
+        .read_flat(sha.as_str(), &names)?
+        .try_into()
+        .map_err(|_| TextError::Source)?;
+    for bytes in &pair {
+        spec::checked_text(bytes)?;
+    }
+    Ok(pair)
+}
+
+impl WorkRepository {
+    pub(crate) fn create(root: &Path, source: Repository, run: &IntakeRun) -> Result<Self> {
+        let run_dir = root.join(run.id.as_str());
+        create_private_dir(&run_dir)?;
+        let names = spec::names(&binding(run)?.selection)?;
+        let isolated = IsolatedRepository::create(&run_dir.join("repo"))?;
+        let work = Self {
+            source,
+            isolated,
+            names,
+            mutation: Mutex::new(()),
+        };
+        work.original(run)?;
+        work.isolated
+            .reproduce_flat(&work.source, run.sha().as_str(), &work.names)?;
+        Ok(work)
+    }
+
+    pub(crate) fn open(
+        root: &Path,
+        source: Repository,
+        run: &IntakeRun,
+        _deadline: Instant,
+    ) -> Result<Self> {
+        let names = spec::names(&binding(run)?.selection)?;
+        let isolated = IsolatedRepository::open(&root.join(run.id.as_str()).join("repo"))?;
+        Ok(Self {
+            source,
+            isolated,
+            names,
+            mutation: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn mutation(&self) -> Result<MutexGuard<'_, ()>> {
+        self.mutation.lock().map_err(|_| TextError::State)
+    }
+
+    pub(crate) fn original(&self, run: &IntakeRun) -> Result<FilePair> {
+        let inputs = read_source(&self.source, run, self.names)?;
+        if spec::source_kind(self.names, &inputs[0], &inputs[1])? != binding(run)?.source {
+            return Err(TextError::Source);
+        }
+        Ok(inputs)
+    }
+
+    pub(crate) fn candidate(&self, commit: Sha) -> Result<FilePair> {
+        read_pair(self.isolated.repository(), commit, self.names)
+    }
+
+    pub(crate) fn combine(&self, parents: &[Sha]) -> Result<Sha> {
+        match parents {
+            [parent] => {
+                self.candidate(*parent)?;
+                Ok(*parent)
+            }
+            [left, right] => Ok(self
+                .isolated
+                .join(&[left.as_str(), right.as_str()])?
+                .parse()?),
+            _ => Err(TextError::State),
+        }
+    }
+
+    pub(crate) fn checkout(&self, attempt: &WorkAttempt) -> Result<Worktree> {
+        Ok(self
+            .isolated
+            .checkout(uuid(attempt.id.as_str())?, attempt.input.as_str())?)
+    }
+
+    pub(crate) fn record(
+        &self,
+        checkout: &Worktree,
+        attempt: &WorkAttempt,
+        previous: &[u8],
+        text: &str,
+    ) -> Result<Sha> {
+        spec::checked_text(text.as_bytes())?;
+        let path = spec::output(attempt.task, self.names).ok_or(TextError::State)?;
+        let before = forgecrade_domain::Digest::from_bytes(Sha256::digest(previous).into());
+        let edit = Edit {
+            path,
+            before: before.as_str(),
+            text,
+        };
+        let message = format!(
+            "{} {} {}",
+            task_name(attempt.task),
+            attempt.number,
+            attempt.id
+        );
+        let evidence = self.isolated.record(checkout, &message, &[edit])?;
+        Ok(evidence.sha.parse()?)
+    }
+
+    pub(crate) fn verify_checkout(&self, attempt: &WorkAttempt, commit: Sha) -> Result<Worktree> {
+        Ok(self.isolated.verify_worktree(
+            uuid(attempt.id.as_str())?,
+            attempt.input.as_str(),
+            commit.as_str(),
+        )?)
+    }
+
+    pub(crate) fn verify(&self, run: &IntakeRun) -> Result<()> {
+        self.verified_paths(run).map(|_| ())
+    }
+
+    fn verified_paths(&self, run: &IntakeRun) -> Result<Vec<std::path::PathBuf>> {
+        let original = self.original(run)?;
+        let flow = run.workflow.as_ref().ok_or(TextError::State)?;
+        if flow.mode != WorkMode::Local || run.planning.as_ref().is_some_and(|p| p.turn.is_some()) {
+            return Err(TextError::Unavailable);
+        }
+        let repo = self.isolated.repository();
+        if self.candidate(run.sha())? != original {
+            return Err(TextError::Source);
+        }
+        let mut paths = Vec::new();
+        for attempt in &flow.attempts {
+            let outcome = attempt.outcome.as_ref().ok_or(TextError::State)?;
+            if outcome.turn.is_some() {
+                return Err(TextError::Unavailable);
+            }
+            let candidate = self.candidate(outcome.commit)?;
+            paths.extend(
+                self.verify_checkout(attempt, outcome.commit)?
+                    .snapshot_paths()?,
+            );
+            if let [left, right] = attempt.parents.as_slice() {
+                let parents = repo.parents(attempt.input.as_str())?;
+                if parents != [left.as_str(), right.as_str()]
+                    || !verify_join(
+                        &original,
+                        &self.candidate(*left)?,
+                        &self.candidate(*right)?,
+                        &self.candidate(attempt.input)?,
+                    )
+                {
+                    return Err(TextError::State);
+                }
+            }
+            if outcome.verdict == WorkVerdict::Written {
+                self.isolated.verify_evidence(&GitEvidence {
+                    sha: outcome.commit.to_string(),
+                    attempt_id: uuid(attempt.id.as_str())?,
+                })?;
+                let expected = spec::output(attempt.task, self.names).ok_or(TextError::State)?;
+                if repo.parents(outcome.commit.as_str())? != [attempt.input.as_str()]
+                    || repo.changed_paths(attempt.input.as_str(), outcome.commit.as_str())?
+                        != [expected]
+                {
+                    return Err(TextError::State);
+                }
+                if attempt.task == WorkTask::Examples && attempt.number > 1 {
+                    let before = self.candidate(attempt.input)?;
+                    if !forgecrade_runtime::corrected_suite(
+                        &binding(run)?.selection,
+                        &before[1],
+                        &candidate[1],
+                    ) {
+                        return Err(TextError::State);
+                    }
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    pub(crate) fn diff(&self, base: Sha, candidate: Sha) -> Result<String> {
+        Ok(self
+            .isolated
+            .repository()
+            .diff(base.as_str(), candidate.as_str())?)
+    }
+
+    pub(crate) fn publish(
+        &self,
+        run: &IntakeRun,
+        gate: WorkGate,
+        authorized: impl Fn() -> bool,
+    ) -> Result<()> {
+        let flow = run.workflow.as_ref().ok_or(TextError::State)?;
+        let [.., qa, review] = flow.attempts.as_slice() else {
+            return Err(TextError::State);
+        };
+        if flow.phase != forgecrade_domain::ApprovalPhase::Approved(gate)
+            || qa.task != WorkTask::Qa
+            || review.task != WorkTask::Review
+            || qa.id == review.id
+            || qa.input != gate.candidate
+            || review.input != gate.candidate
+            || !qa.outcome.as_ref().is_some_and(|out| {
+                out.commit == gate.candidate
+                    && out.verdict == WorkVerdict::Passed
+                    && out.exit == Some(0)
+            })
+            || !review.outcome.as_ref().is_some_and(|out| {
+                out.commit == gate.candidate && out.verdict == WorkVerdict::Approved
+            })
+        {
+            return Err(TextError::State);
+        }
+        let paths = self.verified_paths(run)?;
+        let snapshot = CheckoutSnapshot::capture(&paths)?;
+        // Check the bytes again after capturing the checkout timestamps.
+        self.verify(run)?;
+        let delivery = Delivery::new(
+            run.branch.as_str(),
+            run.sha().as_str(),
+            gate.candidate.as_str(),
+            Attribution::Text {
+                run: uuid(run.id.as_str())?,
+                gate: uuid(gate.id.as_str())?,
+            },
+            gate.expires_at,
+            snapshot,
+        )?;
+        let clock = || {
+            if authorized() {
+                now().unwrap_or(gate.expires_at)
+            } else {
+                gate.expires_at
+            }
+        };
+        self.isolated
+            .publish_flat(&self.source, &delivery, &self.names, clock)?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm(&self, run: &IntakeRun, gate: WorkGate) -> Result<()> {
+        self.source.confirm_text(
+            uuid(run.id.as_str())?,
+            uuid(gate.id.as_str())?,
+            gate.candidate.as_str(),
+            &self.names,
+        )?;
+        Ok(())
+    }
+}
+
+fn uuid(text: &str) -> Result<Uuid> {
+    text.parse().map_err(|_| TextError::State)
+}
+
+fn task_name(task: WorkTask) -> &'static str {
+    match task {
+        WorkTask::Trim => "trim",
+        WorkTask::Spaces => "spaces",
+        WorkTask::Upper => "upper",
+        WorkTask::Lower => "lower",
+        WorkTask::Examples => "examples",
+        WorkTask::Qa => "qa",
+        WorkTask::Review => "review",
+    }
+}
+
+fn verify_join(base: &FilePair, left: &FilePair, right: &FilePair, actual: &FilePair) -> bool {
+    (0..2).all(|i| {
+        if left[i] == right[i] || right[i] == base[i] {
+            actual[i] == left[i]
+        } else if left[i] == base[i] {
+            actual[i] == right[i]
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_merge_rejects_an_extra_change_or_a_conflicting_parent() {
+        let base = [b"a".to_vec(), b"b".to_vec()];
+        let left = [b"c".to_vec(), b"b".to_vec()];
+        let right = [b"a".to_vec(), b"d".to_vec()];
+        let combined = [b"c".to_vec(), b"d".to_vec()];
+        assert!(verify_join(&base, &left, &right, &combined));
+        assert!(!verify_join(&base, &left, &right, &left));
+        let conflicting = [b"e".to_vec(), b"b".to_vec()];
+        assert!(!verify_join(&base, &left, &conflicting, &left));
+    }
+}

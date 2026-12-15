@@ -21,6 +21,10 @@ dbg_macro = "deny"
 allow_attributes_without_reason = "deny"
 
 [workspace.dependencies]
+forgecrade-task = { version = "=1.0.0-rc.1", path = "crates/task" }
+forgecrade-pilot = { version = "=1.0.0-rc.1", path = "crates/pilot" }
+forgecrade-archive = { version = "=1.0.0-rc.1", path = "crates/archive" }
+forgecrade-minutes = { version = "=1.0.0-rc.1", path = "crates/minutes" }
 forgecrade-coda = { version = "=1.0.0-rc.1", path = "crates/coda" }
 arboard = { version = "3.6", default-features = false }
 forgecrade-domain = { version = "=1.0.0-rc.1", path = "crates/domain" }
