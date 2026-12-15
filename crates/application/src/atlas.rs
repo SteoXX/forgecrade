@@ -8,13 +8,17 @@ use std::path::Path;
 
 const PROJECT: FixtureProject = FixtureProject::AtlasDemo;
 
-fn binding(run: &FixtureRun) -> FixtureBinding {
+fn title(run: &FixtureRun) -> String {
     let name = match run.task {
         FixtureTask::ExportOrders => "export-orders",
         FixtureTask::ThemeTokens => "theme-tokens",
         FixtureTask::VerifyCache => "verify-cache",
     };
-    let title = format!("atlas-demo-{} {name} {}", run.run_id, run.base_sha);
+    format!("atlas-demo-{} {name} {}", run.run_id, run.base_sha)
+}
+
+fn binding(run: &FixtureRun) -> FixtureBinding {
+    let title = title(run);
     let id = Digest::from_bytes(Sha256::digest(title.as_bytes()).into()).to_string();
     FixtureBinding {
         thread_id: format!(
@@ -40,14 +44,96 @@ fn submit_once(path: &Path, run: &FixtureRun) -> std::io::Result<()> {
     file.sync_all()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyReceipt {
+    head: Sha,
+    thread: LegacyThread,
+    error: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyThread {
+    title: String,
+    branch: String,
+    worktree_path: String,
+    project_id: FixtureProject,
+    thread_id: String,
+    latest_run_id: String,
+    status: String,
+    provider_instance_id: String,
+    run_count: u32,
+    pending_request_count: u32,
+}
+
+fn read_receipt(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
+}
+
+fn legacy_matches(path: &Path, run: &FixtureRun, expected: &FixtureBinding) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let peer = parent.join("peer");
+    if !fs::symlink_metadata(&peer).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Some(receipt) = read_receipt(&peer.join(name))
+        .and_then(|bytes| serde_json::from_slice::<LegacyReceipt>(&bytes).ok())
+    else {
+        return false;
+    };
+    let thread = receipt.thread;
+    let suffix = format!("atlas-demo-{}", run.run_id);
+    let failed = run.task == FixtureTask::VerifyCache;
+    receipt.head == run.base_sha
+        && thread.project_id == PROJECT
+        && run.project_id == PROJECT
+        && thread.title == title(run)
+        && thread.branch == format!("fixture/{suffix}")
+        && thread.worktree_path == format!("/fixture/worktrees/{suffix}")
+        && thread.thread_id == expected.thread_id
+        && thread.latest_run_id == expected.runtime_run_id
+        && thread.provider_instance_id == "codex"
+        && thread.run_count == 1
+        && thread.pending_request_count == 0
+        && if failed {
+            thread.status == "failed" && receipt.error == "Synthetic failure"
+        } else {
+            thread.status == "completed" && receipt.error.is_null()
+        }
+}
+
 fn observe(path: &Path, run: &FixtureRun) -> FixtureObservation {
     let expected = binding(run);
-    let observed = fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() <= 1024)
-        .and_then(|_| fs::read(path).ok())
-        .and_then(|b| serde_json::from_slice::<FixtureBinding>(&b).ok());
-    if observed.as_ref() != Some(&expected) {
+    let valid = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            read_receipt(path)
+                .and_then(|b| serde_json::from_slice::<FixtureBinding>(&b).ok())
+                .as_ref()
+                == Some(&expected)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            legacy_matches(path, run, &expected)
+        }
+        Err(_) => false,
+    };
+    if !valid {
         return FixtureObservation::Uncertain;
     }
     FixtureObservation::Observed {
@@ -149,4 +235,52 @@ fn seed(root: &Path, store: &mut Store) -> Result<FixtureProjection, AppError> {
         }
     }
     Ok(store.fixture_projection(PROJECT)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_peer_requires_complete_correlated_evidence_without_resubmission() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut store = Store::open(&root.join("state.sqlite")).unwrap();
+        let input = FixtureStart {
+            project_id: PROJECT,
+            run_id: "run-048".into(),
+            task: FixtureTask::ExportOrders,
+            key: "start-run-048".into(),
+            base_sha: "c8f73ab000000000000000000000000000000000".parse().unwrap(),
+        };
+        let request = store.fixture_request(&input, now().unwrap()).unwrap();
+        let run = store
+            .fixture_claim(&request, now().unwrap())
+            .unwrap()
+            .unwrap();
+        let id = binding(&run);
+        fs::create_dir(root.join("peer")).unwrap();
+        let path = root.join("peer/atlas-demo-run-048.json");
+        let native = root.join("atlas-demo-run-048.json");
+        fs::write(&path, b"{").unwrap();
+        assert!(matches!(
+            observe(&native, &run),
+            FixtureObservation::Uncertain
+        ));
+        let mut receipt = serde_json::json!({"head":run.base_sha,"error":null,"thread":{
+            "title":title(&run),"projectId":"atlas-demo","branch":"fixture/atlas-demo-run-048",
+            "worktreePath":"/fixture/worktrees/atlas-demo-run-048","threadId":id.thread_id,
+            "latestRunId":id.runtime_run_id,"status":"completed","providerInstanceId":"codex",
+            "runCount":2,"pendingRequestCount":0}});
+        fs::write(&path, receipt.to_string()).unwrap();
+        assert!(matches!(
+            observe(&native, &run),
+            FixtureObservation::Uncertain
+        ));
+        receipt["thread"]["runCount"] = 1.into();
+        fs::write(&path, receipt.to_string()).unwrap();
+        let result = seed(root, &mut store).unwrap();
+        assert_eq!(result.runs[0].status, FixtureStatus::AwaitingApproval);
+        assert!(!native.exists());
+        assert_eq!(seed(root, &mut store).unwrap(), result);
+    }
 }
