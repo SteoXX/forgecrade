@@ -190,7 +190,13 @@ pub(super) fn recover(store: &mut Store, database: &std::path::Path) -> Result<(
                     && p.token == observation.token
                     && p.context == observation.context =>
                 {
-                    receipts::acknowledge(store, root, &path, event)?;
+                    // A contended acknowledgement can leave a receipt behind before the
+                    // operator cancels. The stored issue survives a later profile reset.
+                    if p.mode == WorkMode::Local && p.issue == Some(PlanningIssue::Cancelled) {
+                        std::fs::remove_file(&path).map_err(|_| AppError::Storage)?;
+                    } else {
+                        receipts::acknowledge(store, root, &path, event)?;
+                    }
                 }
                 Some(_) => return Err(AppError::Uncertain),
                 None if run.status == IntakeStatus::Planning && p.mode == WorkMode::Local => {

@@ -719,3 +719,461 @@ async fn mixed_legacy_and_native_journals_are_refused_before_recovery() {
         Err(AppError::Storage)
     ));
 }
+
+struct PlanningFixture {
+    _scratch: TempDir,
+    root: PathBuf,
+    source: PathBuf,
+    client: Client,
+    request: ProjectView,
+}
+
+impl PlanningFixture {
+    async fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap_or_else(|error| panic!("scratch: {error}"));
+        let source = repository(&scratch, "Planner");
+        let root = scratch.path().join("private");
+        let client = Client::open_at(root.clone())
+            .await
+            .unwrap_or_else(|error| panic!("open fixture: {error}"));
+        let registered = client
+            .execute(Command::Register(source.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("register fixture: {error}"));
+        let Some(view) = registered.selected else {
+            panic!("registration must select its project");
+        };
+        let configured = client
+            .execute_for(&view, Command::Configure(Profile::Test))
+            .await
+            .unwrap_or_else(|error| panic!("configure fixture: {error}"));
+        let mut request = intake(&configured, r#""  LuNa  BLU " → "luna  blu""#);
+        request.request =
+            "Per le etichette della biblioteca togli gli spazi esterni e converti il testo in minuscolo."
+                .to_owned();
+        let Some(view) = configured.selected else {
+            panic!("configuration must preserve project selection");
+        };
+        let started = client
+            .execute_for(&view, Command::Start(request))
+            .await
+            .unwrap_or_else(|error| panic!("submit fixture request: {error}"));
+        let Some(request) = started.selected else {
+            panic!("intake must preserve project selection");
+        };
+        Self {
+            _scratch: scratch,
+            root,
+            source,
+            client,
+            request,
+        }
+    }
+
+    async fn view(&self) -> ProjectView {
+        let snapshot = self
+            .client
+            .execute(Command::Refresh)
+            .await
+            .unwrap_or_else(|error| panic!("read planner state: {error}"));
+        snapshot
+            .selected
+            .unwrap_or_else(|| panic!("expected selected project"))
+    }
+
+    fn journal(&self) -> Vec<ProjectEvent> {
+        planning_journal(&self.root)
+    }
+
+    fn receipt(&self, attempt: AttemptId) -> PathBuf {
+        self.root
+            .join(format!("forgecrade.sqlite.suggest-{attempt}.json"))
+    }
+
+    fn assert_no_delivery(&self) {
+        assert!(git(&self.source, &["for-each-ref", "refs/forgecrade"]).is_empty());
+    }
+}
+
+fn planning_journal(root: &Path) -> Vec<ProjectEvent> {
+    let mut store = forgecrade_persistence::Store::open(&root.join("forgecrade.sqlite"))
+        .unwrap_or_else(|error| panic!("open disposable journal: {error}"));
+    let entry = store
+        .projects()
+        .unwrap_or_else(|error| panic!("read registrations: {error}"))
+        .remove(0);
+    store
+        .project_events(
+            entry.root.unwrap_or_else(|| panic!("missing scoped root")),
+            entry.id,
+        )
+        .unwrap_or_else(|error| panic!("read disposable journal: {error}"))
+}
+
+fn future_confirmation(view: &ProjectView, run: &IntakeRun, planning: &Planning) -> Confirmation {
+    let input = planner_input(run).unwrap_or_else(|issue| panic!("fixture input: {issue:?}"));
+    let WorkResolution::Proposal { proposal, .. } =
+        propose_work(view.id, run, &input.selection, Some(PlanSource::Standard))
+    else {
+        panic!("fixture must reach a proposal for a positive control");
+    };
+    Confirmation {
+        attempt: planning.id,
+        digest: suggestion_digest(planning, &proposal)
+            .unwrap_or_else(|error| panic!("fixture digest: {error}")),
+        selection: input.selection,
+    }
+}
+
+async fn planner_reserved(
+    fixture: &PlanningFixture,
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    planning: std::pin::Pin<&mut impl std::future::Future<Output = Result<Snapshot, AppError>>>,
+) -> ProjectView {
+    // Poll the real command until it publishes its reservation. Leave the
+    // worker continuation pending while acting on the visible reservation.
+    tokio::select! {
+        biased;
+        notification = changes.changed() => notification.unwrap_or_else(|error| panic!("watch planner: {error}")),
+        result = planning => panic!("worker finished before we observed its reservation: {result:?}"),
+    }
+    let pending = fixture.view().await;
+    assert_eq!(pending.runs[0].status, IntakeStatus::Planning);
+    pending
+}
+
+#[tokio::test]
+async fn cancelling_the_exact_planner_waiting_for_its_result_fences_confirmation() {
+    let fixture = PlanningFixture::new().await;
+    let run = fixture.request.runs[0].id;
+    let mut changes = fixture.client.subscribe();
+
+    let planning = fixture
+        .client
+        .execute_for(&fixture.request, Command::Suggest(run));
+    tokio::pin!(planning);
+    let pending = planner_reserved(&fixture, &mut changes, planning.as_mut()).await;
+    let active = &pending.runs[0];
+    assert_eq!(active.status, IntakeStatus::Planning);
+    let intent = active.planning.as_ref().unwrap();
+    let confirmation = future_confirmation(&pending, active, intent);
+    assert!(!fixture.receipt(intent.id).exists());
+
+    assert!(matches!(
+        fixture
+            .client
+            .execute_for(&pending, Command::CancelPlanner(run, AttemptId::new()))
+            .await,
+        Err(AppError::Stale)
+    ));
+    assert!(matches!(
+        fixture
+            .client
+            .execute_for(&pending, Command::Suggest(run))
+            .await,
+        Err(AppError::Stale)
+    ));
+    let cancelled = fixture
+        .client
+        .execute_for(&pending, Command::CancelPlanner(run, intent.id))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(cancelled.version, pending.version + 1);
+    assert_eq!(
+        cancelled.runs[0].planning.as_ref().unwrap().issue,
+        Some(PlanningIssue::Cancelled)
+    );
+    assert_eq!(planning.await.unwrap().selected.as_ref(), Some(&cancelled));
+    assert!(!fixture.receipt(intent.id).exists());
+    assert!(
+        fixture
+            .client
+            .execute_for(&cancelled, Command::ConfirmLaunch(run, confirmation))
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.view().await, cancelled);
+    let journal = fixture.journal();
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|row| matches!(row.data, ProjectAction::Suggest { .. }))
+            .count(),
+        1
+    );
+    assert!(!journal.iter().any(|row| matches!(
+        row.data,
+        ProjectAction::Suggested { .. } | ProjectAction::Launch { .. }
+    )));
+    fixture.assert_no_delivery();
+}
+
+async fn hold_planner_writer(
+    root: PathBuf,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    use forgecrade_persistence::{Store, StoreError, TaskCommand};
+    let (release, locked) = std::sync::mpsc::channel();
+    let (ready, acquired) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut store = Store::open(&root.join("forgecrade.sqlite"))
+            .unwrap_or_else(|error| panic!("open writer: {error}"));
+        // The task transaction acquires SQLite's reserved writer lock before
+        // evaluating this closure. Refuse the task without writing any state.
+        let result = store.task_command(
+            &TaskCommand::Register {
+                key: "test-writer-lock",
+            },
+            1,
+            |_| {
+                ready
+                    .send(())
+                    .map_err(|_| StoreError::Conflict("test reader dropped"))?;
+                locked
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .map_err(|_| StoreError::Conflict("test writer timed out"))?;
+                Err(StoreError::Conflict("test writer released"))
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(StoreError::Conflict("test writer released"))
+        ));
+    });
+    acquired
+        .await
+        .unwrap_or_else(|error| panic!("acquire test writer: {error}"));
+    (release, worker)
+}
+
+async fn planner_with_retained_receipt(fixture: &PlanningFixture) -> (ProjectView, ProjectAction) {
+    let mut changes = fixture.client.subscribe();
+    let planning = fixture.client.execute_for(
+        &fixture.request,
+        Command::Suggest(fixture.request.runs[0].id),
+    );
+    tokio::pin!(planning);
+    let pending = planner_reserved(fixture, &mut changes, planning.as_mut()).await;
+    let active = &pending.runs[0];
+    assert_eq!(active.status, IntakeStatus::Planning);
+    let attempt = active
+        .planning
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected active planner"))
+        .id;
+    let (release, holder) = hold_planner_writer(fixture.root.clone()).await;
+    // Keep the lock through all bounded acknowledgement retries.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), planning).await;
+    release
+        .send(())
+        .unwrap_or_else(|error| panic!("release test writer: {error}"));
+    holder
+        .await
+        .unwrap_or_else(|error| panic!("join test writer: {error}"));
+    assert!(
+        matches!(outcome, Ok(Err(AppError::Uncertain))),
+        "{outcome:?}"
+    );
+    let payload = fs::read(fixture.receipt(attempt))
+        .unwrap_or_else(|error| panic!("durable proposal was not retained: {error}"));
+    let receipt: ProjectAction = serde_json::from_slice(&payload)
+        .unwrap_or_else(|error| panic!("retained receipt must decode: {error}"));
+    assert!(matches!(
+        &receipt,
+        ProjectAction::Suggested {
+            observation: SuggestionObservation {
+                result: SuggestionResult::Proposal(_),
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(fixture.view().await, pending);
+    (pending, receipt)
+}
+
+#[tokio::test]
+async fn planner_acknowledges_the_retained_proposal_after_the_writer_releases() {
+    let fixture = PlanningFixture::new().await;
+    let mut changes = fixture.client.subscribe();
+    let planning = fixture.client.execute_for(
+        &fixture.request,
+        Command::Suggest(fixture.request.runs[0].id),
+    );
+    tokio::pin!(planning);
+    let pending = planner_reserved(&fixture, &mut changes, planning.as_mut()).await;
+    let active = pending.runs[0].planning.as_ref().unwrap();
+    let path = fixture.receipt(active.id);
+    let (release, holder) = hold_planner_writer(fixture.root.clone()).await;
+    let observe_receipt = async {
+        let captured = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match fs::read(&path) {
+                    Ok(body) => break body,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("read durable response: {error}"),
+                }
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        serde_json::from_slice::<ProjectAction>(&captured.unwrap()).unwrap()
+    };
+    let (after, retained) = tokio::join!(planning, observe_receipt);
+    let after = after.unwrap().selected.unwrap();
+    assert_eq!(after.version, pending.version + 1);
+    assert_eq!(after.runs[0].status, IntakeStatus::Ready);
+    assert!(matches!(retained, ProjectAction::Suggested { .. }));
+    assert_eq!(fixture.journal().last().unwrap().data, retained);
+    assert!(!path.exists());
+    fixture.assert_no_delivery();
+}
+
+#[tokio::test]
+async fn planner_sqlite_contention_preserves_one_verified_proposal_for_restart() {
+    let fixture = PlanningFixture::new().await;
+    let (pending, receipt) = planner_with_retained_receipt(&fixture).await;
+    let ProjectAction::Suggested { observation, .. } = &receipt else {
+        unreachable!()
+    };
+    let SuggestionResult::Proposal(proposal) = &observation.result else {
+        unreachable!()
+    };
+    let root = fixture.root.clone();
+    let PlanningFixture {
+        _scratch, client, ..
+    } = fixture;
+    drop(client);
+    let reopened = Client::open_at(root.clone()).await.unwrap();
+    let after = reopened
+        .execute(Command::Select(pending.id))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(after.version, pending.version + 1);
+    assert_eq!(after.runs[0].status, IntakeStatus::Ready);
+    assert_eq!(after.runs[0].proposal.as_ref(), Some(&proposal.plan));
+    assert_eq!(
+        after.runs[0].planning.as_ref().unwrap().digest,
+        Some(proposal.digest)
+    );
+    assert!(
+        !root
+            .join(format!("forgecrade.sqlite.suggest-{}.json", observation.id))
+            .exists()
+    );
+    let journal = planning_journal(&root);
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|row| matches!(row.data, ProjectAction::Suggested { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(journal.last().unwrap().data, receipt);
+    drop(reopened);
+    let again = Client::open_at(root).await.unwrap();
+    assert_eq!(
+        again
+            .execute(Command::Select(pending.id))
+            .await
+            .unwrap()
+            .selected,
+        Some(after)
+    );
+}
+
+#[tokio::test]
+async fn cancelling_after_planner_contention_keeps_the_cancelled_request_readable_on_restart() {
+    for reset_profile in [false, true] {
+        let fixture = PlanningFixture::new().await;
+        let (pending, receipt) = planner_with_retained_receipt(&fixture).await;
+        let ProjectAction::Suggested {
+            observation, run, ..
+        } = &receipt
+        else {
+            unreachable!()
+        };
+        let SuggestionResult::Proposal(proposal) = &observation.result else {
+            unreachable!()
+        };
+        let cancelled = fixture
+            .client
+            .execute_for(&pending, Command::CancelPlanner(*run, observation.id))
+            .await
+            .unwrap()
+            .selected
+            .unwrap();
+        assert_eq!(
+            cancelled.runs[0].planning.as_ref().unwrap().issue,
+            Some(PlanningIssue::Cancelled)
+        );
+        assert!(cancelled.runs[0].proposal.is_none());
+        let expected = if reset_profile {
+            let reset = fixture
+                .client
+                .execute_for(&cancelled, Command::Reset)
+                .await
+                .unwrap()
+                .selected
+                .unwrap();
+            assert_eq!(reset.runs[0].status, IntakeStatus::Superseded);
+            reset
+        } else {
+            cancelled
+        };
+        let root = fixture.root.clone();
+        let receipt_path = fixture.receipt(observation.id);
+        fixture.assert_no_delivery();
+        let PlanningFixture {
+            _scratch, client, ..
+        } = fixture;
+        drop(client);
+
+        // A sidecar with the same filename but a changed token is a separate
+        // integrity failure. Closing the true intent does not authorize discarding it.
+        let mut mismatch = receipt.clone();
+        if let ProjectAction::Suggested { observation, .. } = &mut mismatch {
+            observation.token += 1;
+        }
+        fs::write(&receipt_path, serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        assert!(matches!(
+            Client::open_at(root.clone()).await,
+            Err(AppError::Uncertain)
+        ));
+        assert!(receipt_path.exists());
+        fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+        let reopened = Client::open_at(root).await.unwrap();
+        assert!(!receipt_path.exists());
+        assert_eq!(
+            reopened
+                .execute(Command::Select(pending.id))
+                .await
+                .unwrap()
+                .selected
+                .as_ref(),
+            Some(&expected)
+        );
+        let stale = Confirmation {
+            attempt: observation.id,
+            digest: proposal.digest,
+            selection: proposal.selection.clone(),
+        };
+        assert!(
+            reopened
+                .execute_for(&expected, Command::ConfirmLaunch(*run, stale))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            reopened.execute(Command::Refresh).await.unwrap().selected,
+            Some(expected)
+        );
+    }
+}
