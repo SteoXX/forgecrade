@@ -166,31 +166,45 @@ impl Invoice {
         let chosen_limits = limits.unwrap_or_default();
         chosen_limits.validate()?;
         let repo = self.repo()?;
-        let started = self.update(|current, _| {
-            self.authority()?;
-            if let Some(plan) = current {
-                Self::local(plan)?;
-                if plan.seed.scenario != scenario
-                    || limits.is_some_and(|limits| Some(limits) != plan.seed.limits)
-                {
-                    return Err(InvoiceError::Conflict);
-                }
-                return Ok(Vec::new());
+        let compatible = |plan: &Plan| {
+            Self::local(plan)?;
+            if plan.seed.scenario != scenario
+                || limits.is_some_and(|limits| Some(limits) != plan.seed.limits)
+            {
+                return Err(InvoiceError::Conflict);
             }
-            let at = self.now()?;
-            Ok(vec![PlanEvent::Planned(Seed {
-                at,
-                run: Uuid::new_v4(),
-                base_sha: repo.seed(&|| self.authority())?,
-                graph: Graph::local(),
-                scenario,
-                limits: Some(chosen_limits),
-                runtime: None,
-                dispatch_version: None,
-                reviewer_lease: None,
-            })])
-        })?;
-        let current = Self::required(&started.events)?;
+            Ok(())
+        };
+
+        // Observing a compatible run needs no write lock. In particular a
+        // concurrent scheduler must be able to read a lease during Git work.
+        let current = if let Some(plan) = self.snapshot()? {
+            compatible(&plan)?;
+            plan
+        } else {
+            let started = self.update(|current, _| {
+                self.authority()?;
+                // Another scheduler may have created the seed since our read.
+                if let Some(plan) = current {
+                    compatible(plan)?;
+                    return Ok(Vec::new());
+                }
+                let at = self.now()?;
+                Ok(vec![PlanEvent::Planned(Seed {
+                    at,
+                    run: Uuid::new_v4(),
+                    base_sha: repo.seed(&|| self.authority())?,
+                    graph: Graph::local(),
+                    scenario,
+                    limits: Some(chosen_limits),
+                    runtime: None,
+                    dispatch_version: None,
+                    reviewer_lease: None,
+                })])
+            })?;
+            Self::required(&started.events)?
+        };
+        self.authority()?;
         let mut plan = self.recover(&repo, current)?;
         while plan.status == Status::Running && !plan.paused {
             let claim = self.update(|current, events| {
@@ -907,6 +921,26 @@ mod tests {
             Status::Approved
         );
         assert!(!ref_file.exists());
+    }
+
+    #[test]
+    fn concurrent_scheduler_reads_a_live_reservation_while_its_owner_holds_the_writer() {
+        let (_temp, invoice, _) = test_fixture().unwrap();
+        let repo = invoice.repo().unwrap();
+        let plan = reserve(&invoice, &repo, invoice.now().unwrap(), std::process::id()).unwrap();
+        // Keep the worker's write transaction open until the second scheduler
+        // has observed the committed lease using a separate connection.
+        invoice
+            .update(|_, _| {
+                assert_eq!(invoice.run(Scenario::Standard, None)?, plan);
+                assert!(matches!(
+                    invoice.run(Scenario::Conflict, None),
+                    Err(InvoiceError::Conflict)
+                ));
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(invoice.snapshot().unwrap(), Some(plan));
     }
 
     #[test]

@@ -139,15 +139,27 @@ impl Store {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
-        schema::version(&connection)?;
-        schema::desktop_version(&connection)?;
+        // A reader must not compete with an active writer just to reopen an
+        // up-to-date database. Inspect both versions in one read snapshot.
+        let current = {
+            let tx = connection.transaction()?;
+            let version = schema::version(&tx)?;
+            let desktop = schema::desktop_version(&tx)?;
+            tx.commit()?;
+            version == SCHEMA_VERSION && desktop.is_some()
+        };
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
-        schema::migrate(&mut connection)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        let actual: String =
-            connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if actual != "wal" {
-            return Err(StoreError::Invalid("WAL mode unavailable"));
+        if !current {
+            // Migration rechecks both versions after acquiring its writer lock.
+            schema::migrate(&mut connection)?;
+        }
+        let journal_mode =
+            || connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0));
+        if journal_mode()? != "wal" {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+            if journal_mode()? != "wal" {
+                return Err(StoreError::Invalid("WAL mode unavailable"));
+            }
         }
         Ok(Self {
             connection,

@@ -474,3 +474,18 @@ fn concurrent_first_open_converges_on_the_migrated_wal_database() -> TestResult 
     }
     Ok(())
 }
+
+#[test]
+fn current_wal_database_reopens_for_readers_during_a_write() -> TestResult {
+    let area = tempfile::tempdir()?;
+    let path = area.path().join("current.sqlite");
+    let store = Store::open(&path)?;
+    let writer = Connection::open(&path)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    // A current schema requires neither migration nor a journal mode change.
+    // Wait for this read before releasing the writer to make the race deterministic.
+    let reader = Store::open(&path)?;
+    assert_eq!(reader.schema_version()?, store.schema_version()?);
+    writer.execute_batch("ROLLBACK")?;
+    Ok(())
+}
