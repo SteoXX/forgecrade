@@ -359,6 +359,33 @@ impl Minutes {
             .is_ok()
     }
 
+    // Called with the journal lease and, for new retirements, the exact
+    // stopped session fenced and its checkpoint compared byte for byte.
+    fn retire(
+        &self,
+        id: Uuid,
+        after_rename: impl FnOnce() -> Result<(), MinutesError>,
+    ) -> Result<(), MinutesError> {
+        let pending = self.root.join(format!("pending-{id}"));
+        let retired = self.root.join(format!("retired-{id}"));
+        if pending.try_exists()? {
+            if retired.try_exists()? {
+                return Err(MinutesError::State);
+            }
+            fs::rename(&pending, &retired)?;
+            #[cfg(unix)]
+            File::open(&self.root)?.sync_all()?;
+            after_rename()?;
+        }
+        if retired.try_exists()? {
+            verify_root(&retired)?;
+            fs::remove_dir_all(retired)?;
+            #[cfg(unix)]
+            File::open(&self.root)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn pending_root(&self, id: Uuid) -> Result<PathBuf, MinutesError> {
         let parent = self.root.join(format!("pending-{id}"));
         verify_root(&parent)?;
@@ -702,7 +729,9 @@ impl Minutes {
                         return Err(MinutesError::State);
                     }
                     guard().map_err(checked)?;
-                    fs::remove_dir_all(pending)?;
+                    self.retire(id, || guard().map_err(checked))?;
+                } else if self.root.join(format!("retired-{id}")).try_exists()? {
+                    self.retire(id, || Ok(()))?;
                 }
                 Ok::<_, MinutesError>(())
             };
@@ -764,7 +793,7 @@ impl Minutes {
             }));
             journal::save(&self.root, &history)?;
             guard().map_err(checked)?;
-            fs::remove_dir_all(self.root.join(format!("pending-{implementer}")))?;
+            self.retire(implementer, || guard().map_err(checked))?;
         }
         let candidate = if let Some(candidate) =
             history.checkpoint.as_ref().and_then(|s| s.candidate)
@@ -895,7 +924,7 @@ impl Minutes {
                 let (_owner, review, _) = consume(&history, reviewer, "inspect", candidate)?;
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
                 guard().map_err(checked)?;
-                fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
+                self.retire(reviewer, || guard().map_err(checked))?;
             } else if !stage.claimed {
                 verify_candidate(
                     &repo,
@@ -960,7 +989,7 @@ impl Minutes {
                 }
                 checkpoint(&mut history, &|s| s.review = Some(review.clone()))?;
                 guard().map_err(checked)?;
-                fs::remove_dir_all(self.root.join(format!("pending-{reviewer}")))?;
+                self.retire(reviewer, || guard().map_err(checked))?;
             }
             let stage = history.checkpoint.as_ref().ok_or(MinutesError::State)?;
             let review = stage.review.clone().ok_or(MinutesError::Interrupted)?;
@@ -1500,7 +1529,21 @@ mod tests {
                 assert!(matches!(result, Err(MinutesError::Interrupted)));
                 let record = journal::load(&root)?.unwrap();
                 if step == 0 || step == 9 {
-                    assert_blocked(if step == 0 { implementer } else { reviewer })?;
+                    let id = if step == 0 { implementer } else { reviewer };
+                    assert_blocked(id)?;
+                    let retired = root.join(format!("retired-{id}"));
+                    let cut = CancellationToken::new();
+                    let result =
+                        Minutes::open(&root)?.execute(project, &cut, &rt, Some(&peer), || {
+                            if retired.is_dir() {
+                                cut.cancel();
+                            }
+                        });
+                    assert!(matches!(result, Err(MinutesError::Interrupted)));
+                    assert_eq!(record, journal::load(&root)?.unwrap());
+                    let original = fs::read_dir(&retired)?.next().unwrap()?.path();
+                    fs::remove_dir_all(original.join("t3-receipts"))?;
+                    assert!(!root.join(format!("pending-{id}")).exists());
                 }
                 if matches!(step, 0 | 2 | 6) {
                     let mut expired = Minutes::open(&root)?;
@@ -1552,6 +1595,8 @@ mod tests {
             assert_eq!(view.status, MinutesStatus::Review);
             assert!(!root.join(format!("pending-{implementer}")).exists());
             assert!(!root.join(format!("pending-{reviewer}")).exists());
+            assert!(!root.join(format!("retired-{implementer}")).exists());
+            assert!(!root.join(format!("retired-{reviewer}")).exists());
             assert_eq!(view, Minutes::open(&root)?.view());
 
             // Fail the actual attestation write on both turns. A receipt alone
