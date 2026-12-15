@@ -121,6 +121,42 @@ pub async fn observe_worker(
     observe(request, None, cancel).await
 }
 
+#[cfg(target_os = "linux")]
+async fn resolve_binary(
+    cancel: &CancellationToken,
+    operation: impl FnOnce() -> std::io::Result<PathBuf> + Send + 'static,
+) -> Result<Option<PathBuf>, Reason> {
+    tokio::select! {
+        biased;
+        ()=cancel.cancelled()=>Err(Reason::Timeout),
+        result=tokio::task::spawn_blocking(operation)=>Ok(result.ok().and_then(Result::ok)),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_resolution_can_be_cancelled_before_staging() {
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    let (release, latch) = std::sync::mpsc::channel();
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    let task = tokio::spawn(async move {
+        resolve_binary(&signal, move || {
+            ready.send(()).unwrap();
+            latch
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(std::io::Error::other)?;
+            Ok(PathBuf::new())
+        })
+        .await
+    });
+    entered.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    cancel.cancel();
+    assert!(matches!(task.await.unwrap(), Err(Reason::Timeout)));
+    release.send(()).unwrap();
+}
+
 /// Verify the operator-selected executable and all of its runtime assets before
 /// the first invocation. An unavailable or substituted bundle never falls back
 /// to an observation with weaker requirements.
@@ -135,9 +171,8 @@ pub async fn observe_worker_with_bundle(
         return ObserverReport::paused(Reason::Unavailable);
     };
     let path = binary.clone();
-    let canonical = tokio::select! {
-        ()=cancel.cancelled()=>return ObserverReport::paused(Reason::Timeout),
-        result=tokio::task::spawn_blocking(move|| path.canonicalize())=>result.ok().and_then(Result::ok),
+    let Ok(canonical) = resolve_binary(&cancel, move || path.canonicalize()).await else {
+        return ObserverReport::paused(Reason::Timeout);
     };
     if binary.file_name() != Some(std::ffi::OsStr::new("t3"))
         || !binary.is_absolute()

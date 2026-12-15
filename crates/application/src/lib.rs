@@ -196,6 +196,32 @@ fn now() -> Result<u64, AppError> {
         .ok_or(AppError::Storage)
 }
 
+async fn prepare_root(
+    operation: impl FnOnce() -> std::io::Result<PathBuf> + Send + 'static,
+) -> Result<PathBuf, AppError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|_| AppError::Storage)?
+        .map_err(state_error)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_root_keeps_session_timer_runnable() {
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    let (release, latch) = std::sync::mpsc::channel();
+    let worker = tokio::spawn(prepare_root(move || {
+        ready.send(()).unwrap();
+        latch
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(std::io::Error::other)?;
+        Ok(PathBuf::from("fixture"))
+    }));
+    entered.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    release.send(()).unwrap();
+    assert_eq!(worker.await.unwrap().unwrap(), PathBuf::from("fixture"));
+}
+
 fn state_error(error: std::io::Error) -> AppError {
     if error
         .get_ref()
@@ -258,10 +284,7 @@ impl Client {
 
     /// Open native private storage without searching the user's project directories.
     pub async fn open() -> Result<Self, AppError> {
-        let root = tokio::task::spawn_blocking(forgecrade_platform::data_root)
-            .await
-            .map_err(|_| AppError::Storage)?
-            .map_err(state_error)?;
+        let root = prepare_root(forgecrade_platform::data_root).await?;
         Self::open_at(root).await
     }
 
