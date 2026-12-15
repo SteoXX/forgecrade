@@ -66,4 +66,4 @@ FORGECRADE_OBSERVER_TEST_T3_BUNDLE=/percorso/al/bundle/t3-0.1.16-linux-x64 \
   recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt -- --ignored
 ```
 
-Il percorso esplicito del binario per l'osservazione è una scelta dell'operatore. Verificane prima la provenienza e l'impronta. L'observer controlla il percorso canonico, la versione dichiarata e le capacità della CLI. La diagnostica desktop applica separatamente il pin SHA-256 del proprio bundle.
+La CLI richiede il percorso canonico del binario `t3`. Come la diagnostica desktop, verifica gli SHA-256 del runtime e degli asset su una copia privata prima del primo avvio. Solo i file previsti entrano nella copia. Servono spazio temporaneo per le copie e supporto alla riserva di 16 GiB di spazio virtuale per gli isolate V8. Il limite old space è 384 MiB. Il test di trasporto inietta il peer sintetico direttamente in Rust e verifica anche che la procedura riservata al bundle qualificato lo rifiuti.

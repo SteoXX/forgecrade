@@ -2,7 +2,7 @@
 mod entry {
     use forgecrade_observer::{
         ObserverReport, ObserverRequest, OverlayRuntime, observe_worker,
-        observe_worker_with_overlay, overlay_entry,
+        observe_worker_with_bundle, overlay_entry,
     };
     use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
@@ -62,7 +62,7 @@ mod entry {
         let cancel = tokio_util::sync::CancellationToken::new();
         let observe = async {
             if let Some(configuration) = &configuration {
-                observe_worker_with_overlay(&request, configuration, cancel.clone()).await
+                observe_worker_with_bundle(&request, configuration, cancel.clone()).await
             } else {
                 observe_worker(&request, cancel.clone()).await
             }

@@ -24,26 +24,40 @@ pub(crate) enum BundleError {
     Sidecar,
 }
 
-/// Both the mount source and its ownership across asynchronous runtime reaping.
-pub(crate) struct PreparedFiles(Arc<tempfile::TempDir>);
+/// A private, digest-checked T3 runtime without any adjacent files from the
+/// supplied directory. Keep the handle alive until all consumers exit.
+#[must_use]
+pub struct VerifiedBundle(tempfile::TempDir);
 
-impl PreparedFiles {
-    pub(crate) async fn stage(
+impl VerifiedBundle {
+    /// Stage only the exact executable, resources and modules for Linux T3 0.1.16.
+    ///
+    /// # Errors
+    ///
+    /// Fails before launch on cancellation, changed inputs or a mismatched pin.
+    pub async fn stage(
         bundle: PathBuf,
-        sidecar: PathBuf,
         cancel: &CancellationToken,
-    ) -> Result<Self, BundleError> {
+    ) -> Result<Self, crate::ProviderError> {
         let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || Self::copy(&bundle, &sidecar, &cancel))
+        tokio::task::spawn_blocking(move || Self::copy(&bundle, &cancel))
             .await
-            .map_err(|_| BundleError::Unavailable)?
+            .map_err(|_| crate::ProviderError::Unavailable)?
+            .map_err(|error| match error {
+                BundleError::Cancelled => crate::ProviderError::Cancelled,
+                BundleError::Digest => crate::ProviderError::Protocol,
+                BundleError::Unavailable | BundleError::Sidecar => {
+                    crate::ProviderError::Unavailable
+                }
+            })
     }
 
-    fn copy(
-        bundle: &Path,
-        sidecar: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<Self, BundleError> {
+    /// The private mount source. Never bind the operator-supplied path directly.
+    pub fn path(&self) -> PathBuf {
+        self.0.path().join("bundle")
+    }
+
+    fn copy(bundle: &Path, cancel: &CancellationToken) -> Result<Self, BundleError> {
         check_cancel(cancel)?;
         let origin = directory(bundle).map_err(|_| BundleError::Unavailable)?;
         let private = tempfile::Builder::new()
@@ -93,6 +107,32 @@ impl PreparedFiles {
             return Err(BundleError::Digest);
         }
 
+        check_cancel(cancel)?;
+        Ok(Self(private))
+    }
+}
+
+/// Both the mount source and its ownership across asynchronous runtime reaping.
+pub(crate) struct PreparedFiles(Arc<tempfile::TempDir>);
+
+impl PreparedFiles {
+    pub(crate) async fn stage(
+        bundle: PathBuf,
+        sidecar: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<Self, BundleError> {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || Self::copy(&bundle, &sidecar, &cancel))
+            .await
+            .map_err(|_| BundleError::Unavailable)?
+    }
+
+    fn copy(
+        bundle: &Path,
+        sidecar: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Self, BundleError> {
+        let private = VerifiedBundle::copy(bundle, cancel)?.0;
         check_cancel(cancel)?;
         let file_name = sidecar.file_name().ok_or(BundleError::Sidecar)?;
         let parent = sidecar.parent().ok_or(BundleError::Sidecar)?;

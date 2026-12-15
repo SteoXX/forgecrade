@@ -470,6 +470,8 @@ mod broker;
 #[cfg(target_os = "linux")]
 mod bundle;
 #[cfg(target_os = "linux")]
+pub use bundle::VerifiedBundle;
+#[cfg(target_os = "linux")]
 mod fixture;
 #[cfg(target_os = "linux")]
 mod offline;

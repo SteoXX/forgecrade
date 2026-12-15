@@ -119,7 +119,42 @@ pub async fn observe_worker(
     observe(request, None, cancel).await
 }
 
-/// Observe the saved turn through the qualified T3 CLI in a Linux overlay.
+/// Verify the operator-selected executable and all of its runtime assets before
+/// the first invocation. An unavailable or substituted bundle never falls back
+/// to an observation with weaker requirements.
+#[cfg(target_os = "linux")]
+pub async fn observe_worker_with_bundle(
+    request: &ObserverRequest,
+    configuration: &OverlayRuntime,
+    cancel: CancellationToken,
+) -> ObserverReport {
+    let binary = &configuration.t3_binary;
+    let Some(source) = binary.parent() else {
+        return ObserverReport::paused(Reason::Unavailable);
+    };
+    if binary.file_name() != Some(std::ffi::OsStr::new("t3"))
+        || !binary.is_absolute()
+        || binary.canonicalize().as_ref().ok() != Some(binary)
+    {
+        return ObserverReport::paused(Reason::Unavailable);
+    }
+    let Ok(bundle) = forgecrade_t3::VerifiedBundle::stage(source.to_owned(), &cancel).await else {
+        return ObserverReport::paused(if cancel.is_cancelled() {
+            Reason::Timeout
+        } else {
+            Reason::Unavailable
+        });
+    };
+    let staged = OverlayRuntime {
+        t3_binary: bundle.path().join("t3"),
+        helper: configuration.helper.clone(),
+    };
+    observe_worker_with_overlay(request, &staged, cancel).await
+}
+
+/// Observe the saved turn through a caller-authenticated CLI in a Linux overlay.
+/// This lower-level transport also accepts explicitly injected synthetic peers.
+/// Use `observe_worker_with_bundle` for all operator-selected executables on Linux.
 /// The CLI reads a bounded copy and has no access to the original database,
 /// original checkout, provider, credentials or host network.
 pub async fn observe_worker_with_overlay(

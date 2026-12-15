@@ -62,7 +62,8 @@ async fn recovers_native_t3_0_1_16_synthetic_author_without_writing_receipt()
             .ok_or_else(|| io::Error::other("supply the qualified T3 0.1.16 directory"))?,
     )
     .canonicalize()?;
-    verify(false, Some(bundle)).await
+    let staged = forgecrade_t3::VerifiedBundle::stage(bundle, &Default::default()).await?;
+    verify(false, Some(staged.path())).await
 }
 
 async fn verify(
@@ -237,12 +238,12 @@ async fn verify(
         Reason::TurnUnconfirmed
     );
     if let Some(bundle) = native {
-        use forgecrade_observer::{OverlayRuntime, observe_worker_with_overlay};
+        use forgecrade_observer::{OverlayRuntime, observe_worker_with_bundle};
         let config = OverlayRuntime {
             t3_binary: bundle.join("t3"),
             helper: Path::new(env!("CARGO_BIN_EXE_forgecrade-observer")).canonicalize()?,
         };
-        let report = observe_worker_with_overlay(&request, &config, Default::default()).await;
+        let report = observe_worker_with_bundle(&request, &config, Default::default()).await;
         assert_eq!(report.reason, Reason::EvidenceVerified, "{report:?}");
         assert_eq!(
             report.commit.map(|sha| sha.to_string()).as_deref(),
@@ -300,6 +301,12 @@ async fn verify(
             t3_binary: binary,
             helper: Path::new(env!("CARGO_BIN_EXE_forgecrade-observer")).canonicalize()?,
         };
+        // A peer that advertises the expected version can be explicitly injected
+        // into this transport test, but must be rejected at the operator boundary.
+        let refused =
+            forgecrade_observer::observe_worker_with_bundle(&request, &config, Default::default())
+                .await;
+        assert_eq!(refused.reason, Reason::Unavailable);
         let observed = observe_worker_with_overlay(&request, &config, Default::default()).await;
         assert_eq!(observed.reason, Reason::EvidenceVerified, "{observed:?}");
         assert_eq!(
