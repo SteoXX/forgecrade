@@ -8,12 +8,14 @@ use forgecrade_t3::{
 use std::time::Duration;
 use tokio::runtime::Handle;
 
+#[cfg(test)]
+type AfterJob = Box<dyn Fn(&Plan) + Send + Sync>;
 type Peer = T3Adapter<OfflineT3Session>;
 
 /// One Invoice scheduler bound to a verified synthetic T3 peer.
 pub struct OfflineInvoice {
     #[cfg(test)]
-    after_job: Option<Box<dyn Fn(&Plan) + Send + Sync>>,
+    after_job: Option<AfterJob>,
     _temporary: Option<tempfile::TempDir>,
     invoice: Invoice,
     check: OfflineCheck,
