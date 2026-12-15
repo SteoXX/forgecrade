@@ -379,6 +379,22 @@ async fn restart_observes_attributed_delivery_without_republishing() -> Result<(
         gate,
         choice: Choice::Approve,
     };
+    let marker = worker
+        .workspace()?
+        .join(scope.run.as_str())
+        .join("repo/.git/forgecrade-owner-v1");
+    let original_marker = std::fs::read(&marker)?;
+    std::fs::remove_file(&marker)?;
+    let historical = worker
+        .reconcile(scope.root, scope.project, scope.run)
+        .await?;
+    assert_eq!(historical, gated);
+    assert!(matches!(
+        worker.preflight(scope, &decision),
+        Err(TextError::Unavailable)
+    ));
+    assert!(!marker.exists());
+    std::fs::write(&marker, original_marker)?;
     let approved = worker.append(scope, &decision)?.into_value();
     // Simulate process loss after the private Git effect and before Finish is recorded.
     let work = worker.verify_candidate(scope, &approved)?;
@@ -388,6 +404,7 @@ async fn restart_observes_attributed_delivery_without_republishing() -> Result<(
         })
     })?;
     drop(work);
+    std::fs::remove_file(&marker)?;
 
     let reopened = TextWorkflow::new(worker.database, worker.state);
     let observed = reopened

@@ -7,8 +7,8 @@ use forgecrade_domain::{
     IntakeRun, PlanBinding, Sha, WorkAttempt, WorkGate, WorkMode, WorkTask, WorkVerdict,
 };
 use forgecrade_git::{
-    Attribution, CheckoutSnapshot, Delivery, Edit, GitEvidence, IsolatedRepository, Repository,
-    Worktree,
+    Attribution, CheckoutSnapshot, Delivery, Edit, FixtureHistory, GitEvidence, IsolatedRepository,
+    Repository, Worktree,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -29,7 +29,7 @@ pub(crate) enum Profile {
 
 pub(crate) struct WorkRepository {
     source: Repository,
-    isolated: IsolatedRepository,
+    isolated: FixtureHistory,
     names: [&'static str; 2],
     mutation: Mutex<()>,
     pub(crate) profile: Profile,
@@ -87,6 +87,10 @@ fn read_pair(repo: &Repository, sha: Sha, names: [&str; 2], profile: Profile) ->
 }
 
 impl WorkRepository {
+    pub(crate) fn owned(&self) -> Result<&IsolatedRepository> {
+        self.isolated.owned().ok_or(TextError::Unavailable)
+    }
+
     pub(crate) fn create(
         root: &Path,
         source: Repository,
@@ -107,7 +111,7 @@ impl WorkRepository {
         let isolated = IsolatedRepository::create_on_branch(&run_dir.join("repo"), branch)?;
         let work = Self {
             source,
-            isolated,
+            isolated: isolated.into(),
             names,
             mutation: Mutex::new(()),
             profile,
@@ -115,10 +119,10 @@ impl WorkRepository {
         work.original(run)?;
         match profile {
             Profile::Flat => {
-                work.isolated
+                work.owned()?
                     .reproduce_flat(&work.source, run.sha().as_str(), &work.names)?
             }
-            Profile::Catalog => work.isolated.reproduce_catalog(&work.source)?,
+            Profile::Catalog => work.owned()?.reproduce_catalog(&work.source)?,
         }
         Ok(work)
     }
@@ -130,7 +134,7 @@ impl WorkRepository {
         profile: Profile,
     ) -> Result<Self> {
         let names = spec::names(&binding(run)?.selection)?;
-        let isolated = IsolatedRepository::open(&root.join(run.id.as_str()).join("repo"))?;
+        let isolated = FixtureHistory::inspect(&root.join(run.id.as_str()).join("repo"))?;
         Ok(Self {
             source,
             isolated,
@@ -163,7 +167,7 @@ impl WorkRepository {
                 Ok(*parent)
             }
             [left, right] => Ok(self
-                .isolated
+                .owned()?
                 .join(&[left.as_str(), right.as_str()])?
                 .parse()?),
             _ => Err(TextError::State),
@@ -172,7 +176,7 @@ impl WorkRepository {
 
     pub(crate) fn checkout(&self, attempt: &WorkAttempt) -> Result<Worktree> {
         Ok(self
-            .isolated
+            .owned()?
             .checkout(uuid(attempt.id.as_str())?, attempt.input.as_str())?)
     }
 
@@ -197,7 +201,7 @@ impl WorkRepository {
             attempt.number,
             attempt.id
         );
-        let evidence = self.isolated.record(checkout, &message, &[edit])?;
+        let evidence = self.owned()?.record(checkout, &message, &[edit])?;
         Ok(evidence.sha.parse()?)
     }
 
@@ -233,7 +237,7 @@ impl WorkRepository {
                 self.candidate(outcome.commit)?;
             }
             match (capture, self.profile) {
-                (true, Profile::Catalog) => paths.extend(self.isolated.catalog_snapshot_paths(
+                (true, Profile::Catalog) => paths.extend(self.owned()?.catalog_snapshot_paths(
                     uuid(attempt.id.as_str())?,
                     attempt.input.as_str(),
                     outcome.commit.as_str(),
@@ -348,11 +352,11 @@ impl WorkRepository {
         };
         match self.profile {
             Profile::Flat => {
-                self.isolated
+                self.owned()?
                     .publish_flat(&self.source, &delivery, &self.names, clock)?
             }
             Profile::Catalog => self
-                .isolated
+                .owned()?
                 .publish_catalog(&self.source, &delivery, clock)?,
         }
         Ok(())

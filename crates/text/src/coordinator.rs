@@ -416,7 +416,7 @@ impl TextWorkflow {
                 if phase(scope, &view)? != ApprovalPhase::Gate(*gate) || now()? >= gate.expires_at {
                     return Err(TextError::State);
                 }
-                self.verify_candidate(scope, &view)?;
+                self.verify_candidate(scope, &view)?.owned()?;
             }
             _ => return Err(TextError::State),
         }

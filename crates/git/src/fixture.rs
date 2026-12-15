@@ -84,6 +84,71 @@ pub struct IsolatedRepository {
     config_fingerprint: String,
 }
 
+/// Observation handle for a detached checkout. Only a verified ownership marker
+/// permits acquisition of a writable fixture handle.
+pub struct FixtureHistory {
+    inner: IsolatedRepository,
+    owned: bool,
+}
+
+impl From<IsolatedRepository> for FixtureHistory {
+    fn from(inner: IsolatedRepository) -> Self {
+        Self { inner, owned: true }
+    }
+}
+
+impl FixtureHistory {
+    /// A missing marker permits evidence inspection only. An invalid marker is a conflict.
+    pub fn inspect(path: &Path) -> Result<Self, GitError> {
+        let repository = Repository::inspect(path)?;
+        match fs::symlink_metadata(repository.metadata.join(MARKER)) {
+            Ok(_) => return IsolatedRepository::open(path).map(Self::from),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        repository.require_local()?;
+        let run_root = repository
+            .path
+            .parent()
+            .ok_or(GitError::Unverified)?
+            .to_owned();
+        let config_fingerprint = config_digest(&repository)?;
+        Ok(Self {
+            inner: IsolatedRepository {
+                repository,
+                run_root,
+                config_fingerprint,
+            },
+            owned: false,
+        })
+    }
+
+    /// Access the original mutation capability only when owned.
+    pub fn owned(&self) -> Option<&IsolatedRepository> {
+        self.owned.then_some(&self.inner)
+    }
+
+    /// Inspect objects without granting authority to write the fixture.
+    pub fn repository(&self) -> &Repository {
+        self.inner.repository()
+    }
+
+    /// Verify the original detached worktree and exact candidate bytes.
+    pub fn verify_worktree(
+        &self,
+        id: Uuid,
+        input: &str,
+        candidate: &str,
+    ) -> Result<Worktree, GitError> {
+        self.inner.verify_worktree(id, input, candidate)
+    }
+
+    /// Verify the immutable attempt ref and its tree.
+    pub fn verify_evidence(&self, evidence: &GitEvidence) -> Result<(), GitError> {
+        self.inner.verify_evidence(evidence)
+    }
+}
+
 impl IsolatedRepository {
     /// Initialize a fresh SHA-1 repository beneath an existing private run directory.
     ///
