@@ -64,3 +64,9 @@ Le 95 catture all'avvio della migrazione comprendono le immagini di `CAPTURE=1`,
 - La finestra mantiene tema, densità e dimensioni logiche tra gli avvii. Il tema scuro resta la configurazione iniziale. I bordi dei campi hanno più contrasto rispetto ai divisori. I valori lunghi mostrano una didascalia e un'azione esplicita per la copia nativa.
 - Forgecrade include il marchio, Geist e IBM Plex Mono nel binario Rust e li serve nel protocollo privato della WebView. Le licenze sono in `apps/desktop/assets/licenses/`. I colori, le superfici e la struttura a colonne seguono i token della baseline. Newsreader e le illustrazioni legacy appartengono alla landing.
 - L'interfaccia usa [Dioxus Desktop 0.6.3](https://docs.rs/dioxus-desktop/0.6.3/dioxus_desktop/) per il protocollo interno della WebView. La linea 0.7 usa un listener TCP per gli aggiornamenti visivi. I comandi e gli snapshot applicativi restano chiamate Rust tipizzate.
+
+## Controllo della finestra Linux
+
+Le catture native WebKitGTK sotto Xvfb mostrano Progetti Git e Console con gli stessi colori, marchio e struttura del riferimento. La Console conserva il grafo con rami paralleli e la tabella delle run. Nella finestra stretta passa a due colonne di nodi e impila la navigazione. Invoice mantiene lista, inspector, prove e gate. I riferimenti in chiaro e scuro sono stati esaminati anche a 520 × 650 pixel.
+
+La WebView ha reso la finestra Progetti a 1280 × 820 pixel con scala 1 e a 1040 × 920 pixel con scala GTK 2, corrispondenti a 520 × 460 pixel logici in quest'ultimo caso. Il cambio di tema ha prodotto i valori del fondo previsti. Ctrl+K apre la ricerca con il campo a fuoco ed Escape la chiude. Durante la prova il processo desktop non risultava in ascolto su TCP. Il controllo non qualifica Windows, macOS, lettori di schermo o l'intero insieme di interazioni e formati.

@@ -15,6 +15,8 @@ use dioxus::desktop::{
     Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, WindowEvent, tao::event::Event,
     use_asset_handler, use_window, use_wry_event_handler,
 };
+use dioxus::html::input_data::keyboard_types::{Key, Modifiers};
+use dioxus::html::point_interaction::ModifiersInteraction;
 use dioxus::prelude::*;
 use forgecrade_application::{Client, Command, ProjectId, Snapshot};
 use forgecrade_platform::Preferences;
@@ -145,6 +147,7 @@ fn App() -> Element {
     let invoice_work = use_signal(|| false);
     let invoice_control = use_signal(|| false);
     let demo_modal = use_signal(|| false);
+    let mut demo_search = use_signal(|| 0u64);
     let minutes_work = use_signal(|| false);
     let task_work = use_signal(|| false);
     let archive_work = use_context_provider(|| Signal::new(false));
@@ -283,6 +286,18 @@ fn App() -> Element {
         style { "{CSS}" }
         div {
             class: "shell",
+            onkeydown: move |event: KeyboardEvent| {
+                let key = event.key();
+                let modifiers = event.modifiers();
+                if active == Screen::Demo && !overlay_open
+                    && modifiers.intersects(Modifiers::CONTROL | Modifiers::META)
+                    && matches!(key, Key::Character(character) if character.eq_ignore_ascii_case("k"))
+                {
+                    event.prevent_default();
+                    let next = demo_search.peek().wrapping_add(1);
+                    demo_search.set(next);
+                }
+            },
             "data-theme": if dark { "dark" } else { "light" },
             "data-compact": if compact { "true" } else { "false" },
             a {
@@ -385,7 +400,7 @@ fn App() -> Element {
                     }
                 }
                 if demo_seen() {
-                    div { hidden: active != Screen::Demo, demo::Demo { modal_active: demo_modal } }
+                    div { hidden: active != Screen::Demo, demo::Demo { modal_active: demo_modal, search_request: demo_search } }
                 }
             }
         }

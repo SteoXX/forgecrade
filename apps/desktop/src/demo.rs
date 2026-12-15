@@ -1,7 +1,6 @@
 //! Interactive, in-memory Console demo. Effects stay inside this view.
 
-use dioxus::html::input_data::keyboard_types::{Key, Modifiers};
-use dioxus::html::point_interaction::ModifiersInteraction;
+use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use std::rc::Rc;
 use std::time::Duration;
@@ -220,7 +219,7 @@ const NAVIGATION: [(View, Glyph); 4] = [
 ];
 
 #[component]
-pub(crate) fn Demo(mut modal_active: Signal<bool>) -> Element {
+pub(crate) fn Demo(mut modal_active: Signal<bool>, search_request: Signal<u64>) -> Element {
     let mut runs = use_signal(examples);
     let mut selected = use_signal(|| View::Pipeline);
     let mut origin = use_signal(|| View::Pipeline);
@@ -311,20 +310,18 @@ pub(crate) fn Demo(mut modal_active: Signal<bool>) -> Element {
         popup.set(Some(kind));
     });
 
+    let mut seen_search = use_signal(|| *search_request.peek());
+    use_effect(move || {
+        let request = search_request();
+        if request != *seen_search.peek() {
+            seen_search.set(request);
+            open.call(Popup::Search);
+        }
+    });
+
     rsx! {
         section {
             class: "demo-region", aria_label: "Console demo",
-            onkeydown: move |event: KeyboardEvent| {
-                let key = event.key();
-                let modifiers = event.modifiers();
-                if (modifiers.contains(Modifiers::CONTROL) || modifiers.contains(Modifiers::META))
-                    && matches!(key, Key::Character(ref character) if character.eq_ignore_ascii_case("k"))
-                    && popup().is_none()
-                {
-                    event.prevent_default();
-                    open.call(Popup::Search);
-                }
-            },
             div {
                 class: "demo-console",
                 "data-collapsed": collapsed(),
@@ -845,7 +842,8 @@ mod tests {
 
     fn renderable_demo() -> Element {
         let modal_active = use_signal(|| false);
-        rsx! { Demo { modal_active } }
+        let search_request = use_signal(|| 0);
+        rsx! { Demo { modal_active, search_request } }
     }
 
     #[test]

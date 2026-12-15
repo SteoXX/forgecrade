@@ -93,7 +93,7 @@ kbd, .eyebrow { font-size: 11px; }
 .brand { display: flex; align-items: center; gap: 8px; font-size: 23px; font-weight: 680; letter-spacing: -.055em; white-space: nowrap; }
 .brand img { display: block; flex: none; }
 .frame { width: min(1440px, 95%); margin-inline: auto; }
-.app-header { background: var(--panel); border-bottom: 1px solid var(--stroke); }
+.app-header { position: sticky; inset-block-start: 0; z-index: 12; background: var(--panel); border-bottom: 1px solid var(--stroke); }
 .frame-header { display: flex; align-items: center; min-height: 68px; gap: 14px; }
 .app-nav { display: flex; align-self: stretch; margin: 0 auto 0 20px; gap: 20px; }
 .app-nav button, .switches button, .fixture-tabs button {
@@ -262,6 +262,7 @@ summary { font-weight: 550; padding-block: 6px; }
   .app-nav button { gap: 5px; }
   .brand { font-size: 20px; }
   .profile-form, .form-pair { grid-template-columns: minmax(0, 1fr); }
+  .demo-sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .demo-canvas { padding: 14px; }
   .demo-graph { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; height: auto; margin-bottom: 10px; }
   .demo-edges { display: none; }
@@ -281,3 +282,7 @@ summary { font-weight: 550; padding-block: 6px; }
 .fixture-switcher + div .fixture, .fixture-switcher ~ div .fixture { padding-top: clamp(20px, 3vw, 36px); }
 .fixture-board button.fixture-row:not([aria-pressed='true']) { background: transparent; border-color: transparent; }
 .fixture-board button.fixture-row:hover { background: var(--soft); }
+.modal-content .repo-list { grid-template-columns: minmax(0, 1fr); overflow: auto; }
+.modal-content .repo-list .repo .mono { flex: 0 0 auto; white-space: nowrap; }
+.modal-content .repo-list .repo { justify-content: flex-start; }
+#content { scroll-margin-block-start: 100px; }
