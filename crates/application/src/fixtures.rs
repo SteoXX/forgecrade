@@ -48,7 +48,7 @@ impl Client {
                     .map_err(|_| AppError::Storage)?
                     .with_cancellation(cancel)
             };
-            f(&fixture).map_err(|_| AppError::Uncertain)
+            f(&fixture).map_err(AppError::from)
         })
         .await
         .map_err(|_| AppError::Uncertain)?
@@ -104,7 +104,7 @@ impl Client {
                     return invoice::OfflineInvoice::reopen(engine, &rt)
                         .and_then(|profile| profile.resume(&rt))
                         .map(Some)
-                        .map_err(|_| AppError::Uncertain);
+                        .map_err(AppError::from);
                 }
                 engine
                     .resume_observed(move |plan| {
@@ -112,7 +112,7 @@ impl Client {
                             observer(plan);
                         }
                     })
-                    .map_err(|_| AppError::Uncertain)
+                    .map_err(AppError::from)
             })();
             if result.is_err() {
                 tracing::warn!("invoice resume requires reconciliation");
@@ -218,7 +218,6 @@ impl Client {
         root: &std::path::Path,
         command: InvoiceCommand,
     ) -> Result<Plan, AppError> {
-        use invoice::InvoiceError;
         // Only a scoped control can share the active dispatcher's journal.
         // It cannot initialize a plan, dispatch work, decide or publish a ref.
         let control_only = matches!(command, InvoiceCommand::Control(_));
@@ -241,14 +240,35 @@ impl Client {
             InvoiceCommand::Control(control) => fixture.control(control),
             InvoiceCommand::Decide(decision) => fixture.decide(*decision),
         }
-        .map_err(|error| match error {
+        .map_err(AppError::from)
+    }
+}
+
+impl From<invoice::InvoiceError> for AppError {
+    fn from(error: invoice::InvoiceError) -> Self {
+        use invoice::InvoiceError;
+        match error {
             InvoiceError::Store(err) => err.into(),
-            InvoiceError::GitBusy => AppError::Busy,
-            InvoiceError::Conflict | InvoiceError::Plan(_) => AppError::Stale,
-            InvoiceError::ExternalRuntime | InvoiceError::UnsupportedPlatform => {
-                AppError::Unavailable
-            }
-            _ => AppError::Uncertain,
-        })
+            InvoiceError::GitBusy => Self::Busy,
+            InvoiceError::Conflict | InvoiceError::Expired | InvoiceError::Plan(_) => Self::Stale,
+            InvoiceError::ExternalRuntime | InvoiceError::UnsupportedPlatform => Self::Unavailable,
+            _ => Self::Uncertain,
+        }
+    }
+}
+
+#[test]
+fn invoice_rejections_are_distinct_from_unconfirmed_effects() {
+    use invoice::InvoiceError;
+    for (cause, expected) in [
+        (InvoiceError::Expired, AppError::Stale),
+        (InvoiceError::Conflict, AppError::Stale),
+        (InvoiceError::GitBusy, AppError::Busy),
+        (InvoiceError::Store(StoreError::Busy), AppError::Busy),
+        (InvoiceError::ExternalRuntime, AppError::Unavailable),
+        (InvoiceError::GitTimeout, AppError::Uncertain),
+        (InvoiceError::LeaseLost, AppError::Uncertain),
+    ] {
+        assert_eq!(AppError::from(cause).to_string(), expected.to_string());
     }
 }
