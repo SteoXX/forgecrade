@@ -660,7 +660,8 @@ fn archived_auditor_veto_retains_every_typed_reason_on_restore() {
     let intent = TurnIntent::new(&key, &base, DispatchVersion::Scoped).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let area = "workflows/text";
-    let dir = scratch.path().join(area).join("t3-receipts");
+    let root = scratch.path().canonicalize().unwrap();
+    let dir = root.join(area).join("t3-receipts");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join(format!("{key}.intent")),
@@ -692,7 +693,7 @@ fn archived_auditor_veto_retains_every_typed_reason_on_restore() {
             held: vec![],
             receipts: vec![],
         };
-        for source in [Some(scratch.path()), None] {
+        for source in [Some(root.as_path()), None] {
             let mut history = History::new(area.into(), base.clone()).unwrap();
             let mut evidence = Evidence {
                 records: &mut records,
