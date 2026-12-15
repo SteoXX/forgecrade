@@ -359,10 +359,21 @@ impl Invoice {
                     _ => {}
                 }
             }
-            Ok(vec![PlanEvent::Controlled {
-                at: self.now()?,
-                command,
-            }])
+            let at = self.now()?;
+            let mut append = vec![PlanEvent::Controlled { at, command }];
+            if command.action == crate::ControlAction::Cancel
+                && plan.seed.runtime.is_some()
+                && plan.status == Status::Reserved
+                && plan.lease.is_none()
+                && plan.hold == Some(crate::Hold::Unconfirmed)
+            {
+                append.push(PlanEvent::Stopped {
+                    at,
+                    token: next(events) + 1,
+                    reason: StopReason::Cancel,
+                });
+            }
+            Ok(append)
         })?;
         Self::required(&change.events)
     }

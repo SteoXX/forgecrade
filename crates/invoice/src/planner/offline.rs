@@ -234,7 +234,8 @@ impl OfflineInvoice {
         let peer = rt
             .block_on(self.check.invoice_adapter(&self.state, &invoice.cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
-        let result = self.waves(rt, &peer);
+        let mut owned = None;
+        let result = self.waves(rt, &peer, &mut owned);
         rt.block_on(peer.into_transport().shutdown())
             .map_err(|_| InvoiceError::Shutdown)?;
         // The child and broker have both been reaped. Only this owner
@@ -244,10 +245,22 @@ impl OfflineInvoice {
             if live.seed.run != self.run {
                 return Err(InvoiceError::Conflict);
             }
-            if live.status != Status::Cancelling {
+            let Some(token) = owned else {
+                return Ok(Vec::new());
+            };
+            if !live.lease.is_some_and(|lease| lease.token == token) {
                 return Ok(Vec::new());
             }
-            let token = live.lease.ok_or(InvoiceError::LeaseLost)?.token;
+            if live.status == Status::Reserved {
+                // A reaped peer proves cessation, never the outcome of an in-flight turn.
+                return Ok(vec![PlanEvent::Unconfirmed {
+                    at: invoice.now()?,
+                    token,
+                }]);
+            }
+            if live.status != Status::Cancelling {
+                return Err(InvoiceError::LeaseLost);
+            }
             Ok(vec![PlanEvent::Stopped {
                 at: invoice.now()?,
                 token,
@@ -260,7 +273,7 @@ impl OfflineInvoice {
         result
     }
 
-    fn waves(&self, rt: &Handle, peer: &Peer) -> Result<Plan> {
+    fn waves(&self, rt: &Handle, peer: &Peer, owned: &mut Option<u64>) -> Result<Plan> {
         let invoice = &self.invoice;
         let repo = invoice.repo()?;
         loop {
@@ -311,7 +324,14 @@ impl OfflineInvoice {
                 return Ok(plan);
             };
             let token = lease.token;
-            let guard = || invoice.live_lease(&plan, token);
+            *owned = Some(token);
+            let guard = || {
+                invoice.live_lease(&plan, token)?;
+                if self.snapshot()?.paused {
+                    return Err(InvoiceError::LeaseLost);
+                }
+                Ok(())
+            };
             let mut reviews = Vec::new();
             for job in &plan.pending {
                 guard()?;
@@ -527,4 +547,34 @@ mod tests {
         .await
         .unwrap();
     }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires verified T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn paused_peer_reaped_before_late_cancel_never_recharges() {
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+    let cancel = CancellationToken::new();
+    let check = OfflineCheck::prepare(bundle.into(), &cancel).await.unwrap();
+    let profile = Arc::new(OfflineInvoice::create(check, Limits::default(), cancel).unwrap());
+    let owner = profile.clone();
+    let task = tokio::task::spawn_blocking(move || owner.drive(&Handle::current()));
+    loop {
+        assert!(!task.is_finished());
+        if profile.snapshot().unwrap().status == Status::Reserved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let control = |action| profile.control(Control::new(profile.run, action)).unwrap();
+    control(crate::ControlAction::Pause);
+    let held = task.await.unwrap().unwrap();
+    assert!(held.paused && held.lease.is_none());
+    assert_eq!(held.hold, Some(crate::Hold::Unconfirmed));
+    let resumed = control(crate::ControlAction::Resume);
+    assert_eq!(profile.drive(&Handle::current()).unwrap(), resumed);
+    let done = control(crate::ControlAction::Cancel);
+    assert_eq!(done.status, Status::Cancelled);
+    assert_eq!(done.turns, 2);
+    assert_eq!(profile.invoice.snapshot().unwrap(), Some(done));
 }
