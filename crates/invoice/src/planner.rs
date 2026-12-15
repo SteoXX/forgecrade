@@ -162,6 +162,21 @@ impl Invoice {
     ///
     /// Returns an error for an incompatible run, unsupported host, invalid limits, or inaccessible state.
     pub fn run(&self, scenario: Scenario, limits: Option<Limits>) -> Result<Plan> {
+        self.run_observed(scenario, limits, |_| {})
+    }
+
+    /// Reports each committed reservation before the first worker effect.
+    /// The observer runs outside the writer transaction and consumes lease time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation, authority and repository errors as [Self::run].
+    pub fn run_observed(
+        &self,
+        scenario: Scenario,
+        limits: Option<Limits>,
+        mut reserved: impl FnMut(&Plan),
+    ) -> Result<Plan> {
         self.authority()?;
         let chosen_limits = limits.unwrap_or_default();
         chosen_limits.validate()?;
@@ -207,13 +222,14 @@ impl Invoice {
         self.authority()?;
         let mut plan = self.recover(&repo, current)?;
         while plan.status == Status::Running && !plan.paused {
+            let verified = repo.verify(&plan, true).is_ok();
+            let observed = &plan;
             let claim = self.update(|current, events| {
                 self.authority()?;
-                let Some(plan) = current.filter(|p| p.status == Status::Running && !p.paused)
-                else {
+                let Some(plan) = current.filter(|p| *p == observed) else {
                     return Ok(Vec::new());
                 };
-                let verified = repo.verify(plan, true).is_ok();
+
                 self.authority()?;
                 if !verified {
                     return Ok(vec![PlanEvent::Invalidated { at: self.now()? }]);
@@ -244,6 +260,7 @@ impl Invoice {
             let Some(lease) = current.lease.filter(|_| claim.appended) else {
                 return Ok(current);
             };
+            reserved(&current);
             plan = self.execute(&repo, lease.token)?;
         }
         Ok(plan)
@@ -387,26 +404,30 @@ impl Invoice {
                     .collect::<Result<Vec<_>>>()
             });
             if let Ok(values) = values {
-                let outcome = self.update(|current, _| {
-                    let plan = current.ok_or(InvoiceError::Conflict)?;
-                    if self.lease(plan, token).is_err() {
-                        return Ok(Vec::new());
+                let outcome = (|| {
+                    let observed = self.snapshot()?.ok_or(InvoiceError::Conflict)?;
+                    self.lease(&observed, token)?;
+                    if repo.verify(&observed, true).is_err() {
+                        self.update(|current, _| {
+                            let plan = current.ok_or(InvoiceError::Conflict)?;
+                            self.lease(plan, token)?;
+                            Ok(vec![PlanEvent::Invalidated { at: self.now()? }])
+                        })?;
+                        return Ok(());
                     }
-                    if repo.verify(plan, true).is_err() {
-                        let at = self.now()?;
-                        return Ok(if plan.lease_expired(at) {
-                            Vec::new()
-                        } else {
-                            vec![PlanEvent::Invalidated { at }]
-                        });
+                    // One fenced Git mutation per transaction. A control may
+                    // revoke the lease between jobs, never mid-publication.
+                    for (job, value) in observed.pending.iter().zip(values) {
+                        self.update(|current, _| {
+                            let plan = current.ok_or(InvoiceError::Conflict)?;
+                            let guard = || self.lease(plan, token);
+                            guard()?;
+                            repo.commit(plan, job, value, &guard)?;
+                            Ok(Vec::new())
+                        })?;
                     }
-                    let guard = || self.lease(plan, token);
-                    for (job, value) in plan.pending.iter().zip(values) {
-                        guard()?;
-                        repo.commit(plan, job, value, &guard)?;
-                    }
-                    Ok(Vec::new())
-                });
+                    Ok(())
+                })();
                 match outcome {
                     Ok(_)
                     | Err(
@@ -447,65 +468,62 @@ impl Invoice {
     }
 
     fn prepare(&self, repo: &Repository, token: u64) -> Result<Vec<crate::repository::Input>> {
-        let mut inputs = Vec::new();
-        self.update(|current, _| {
+        let renewed = self.update(|current, _| {
             let plan = current.ok_or(InvoiceError::Conflict)?;
-            let guard = || self.lease(plan, token);
-            guard()?;
+            self.lease(plan, token)?;
             let lease = plan.lease.ok_or(InvoiceError::LeaseLost)?;
             let at = self.now()?;
-            if lease.expires_at.saturating_sub(at) <= LEASE_MS / 2 {
-                return Ok(vec![PlanEvent::Heartbeat { at, token }]);
-            }
-            for job in &plan.pending {
-                repo.prepare(job, &guard)?;
-            }
-            for job in &plan.pending {
-                guard()?;
-                inputs.push(repo.input(plan, job)?);
-            }
-            Ok(Vec::new())
+            Ok(if lease.expires_at.saturating_sub(at) <= LEASE_MS / 2 {
+                vec![PlanEvent::Heartbeat { at, token }]
+            } else {
+                Vec::new()
+            })
         })?;
-        if inputs.is_empty() {
-            self.prepare_after_renewal(repo, token)
-        } else {
-            Ok(inputs)
+        let observed = Self::required(&renewed.events)?;
+        for job in &observed.pending {
+            self.update(|current, _| {
+                let plan = current.ok_or(InvoiceError::Conflict)?;
+                let guard = || self.lease(plan, token);
+                guard()?;
+                repo.prepare(job, &guard)?;
+                Ok(Vec::new())
+            })?;
         }
-    }
-
-    fn prepare_after_renewal(
-        &self,
-        repo: &Repository,
-        token: u64,
-    ) -> Result<Vec<crate::repository::Input>> {
         let mut inputs = Vec::new();
-        self.update(|current, _| {
-            let plan = current.ok_or(InvoiceError::Conflict)?;
-            let guard = || self.lease(plan, token);
-            for job in &plan.pending {
-                guard()?;
-                repo.prepare(job, &guard)?;
-            }
-            for job in &plan.pending {
-                guard()?;
-                inputs.push(repo.input(plan, job)?);
-            }
-            Ok(Vec::new())
-        })?;
+        for job in &observed.pending {
+            self.lease(&self.snapshot()?.ok_or(InvoiceError::Conflict)?, token)?;
+            inputs.push(repo.input(&observed, job)?);
+        }
         Ok(inputs)
     }
 
     fn collect(&self, repo: &Repository, token: Option<u64>) -> Result<Plan> {
+        let observed = self.snapshot()?.ok_or(InvoiceError::Conflict)?;
+        if self.cancel.is_cancelled()
+            || observed.status != Status::Reserved
+            || observed.lease.map(|l| l.token) != token
+            || observed.lease_expired(self.now()?)
+        {
+            return Ok(observed);
+        }
+        let valid = repo.verify(&observed, true).is_ok();
+        let reviews: Vec<_> = observed
+            .pending
+            .iter()
+            .filter(|_| valid)
+            .filter_map(|job| repo.review(&observed, job).ok())
+            .collect();
         let collected = self.update(|current, _| {
             let plan = current.ok_or(InvoiceError::Conflict)?;
-            if self.cancel.is_cancelled()
+            if plan.pending != observed.pending
+                || plan.seed != observed.seed
+                || self.cancel.is_cancelled()
                 || plan.status != Status::Reserved
                 || plan.lease.map(|lease| lease.token) != token
                 || plan.lease_expired(self.now()?)
             {
                 return Ok(Vec::new());
             }
-            let valid = repo.verify(plan, true).is_ok();
             if !valid {
                 let at = self.now()?;
                 return Ok(if plan.lease_expired(at) {
@@ -514,11 +532,6 @@ impl Invoice {
                     vec![PlanEvent::Invalidated { at }]
                 });
             }
-            let reviews: Vec<_> = plan
-                .pending
-                .iter()
-                .filter_map(|job| repo.review(plan, job).ok())
-                .collect();
             let at = self.now()?;
             if self.cancel.is_cancelled() || plan.lease_expired(at) {
                 return Ok(Vec::new());

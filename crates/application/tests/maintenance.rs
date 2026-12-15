@@ -598,3 +598,69 @@ async fn incomplete_and_legacy_history_never_open_operational_state() -> TestRes
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_dispatcher_observes_cli_controls_before_second_wave() -> TestResult {
+    use forgecrade_application::{
+        Client,
+        invoice::{Invoice, PlanEvent, Scenario, Status},
+    };
+    use std::sync::mpsc;
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = private_state(&dir)?;
+        let desktop = Client::open_at(root.clone()).await?;
+        let database = root.join("forgecrade.sqlite");
+        let fixture = Invoice::open(&database, &root.join("invoice"))?;
+        let (send, recv) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            fixture.run_observed(Scenario::Standard, None, |plan| {
+                if send.send(plan.clone()).is_ok() {
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            })
+        });
+        let first = recv.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(first.status, Status::Reserved);
+        assert!(!first.pending.is_empty());
+        let action = if cancel { "cancel" } else { "pause" };
+        let control = json!({"run":first.seed.run,"actor":"local-reviewer","key":"bb598bee-d45d-42e5-b311-54f074effa08","action":action});
+        invoke(&root, &["plan-control"], Some(&control), 0)?;
+        let live = desktop
+            .invoice_snapshot()
+            .await?
+            .ok_or("missing dashboard")?;
+        assert_eq!(live.paused, !cancel);
+        assert_eq!(
+            live.status,
+            if cancel {
+                Status::Cancelling
+            } else {
+                Status::Reserved
+            }
+        );
+        release.send(())?;
+        let done = worker.join().map_err(|_| "dispatcher failed")??;
+        assert_eq!(done.turns, first.turns);
+        assert_eq!(
+            done.status,
+            if cancel {
+                Status::Cancelled
+            } else {
+                Status::Running
+            }
+        );
+        assert_eq!(desktop.invoice_snapshot().await?, Some(done));
+        assert_eq!(
+            Store::open(&database)?
+                .invoice_events::<PlanEvent>()?
+                .iter()
+                .filter(|e| matches!(e, PlanEvent::Reserved { .. }))
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
