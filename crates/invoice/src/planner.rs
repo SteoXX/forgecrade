@@ -61,6 +61,8 @@ pub struct Invoice {
     workspace: PathBuf,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
     cancel: CancellationToken,
+    #[cfg(test)]
+    before_git: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 // A live PID alone is not proof that its dispatcher survived a failed write.
@@ -97,6 +99,8 @@ impl Invoice {
             workspace: std::path::absolute(workspace)?,
             clock: Arc::new(clock),
             cancel: CancellationToken::new(),
+            #[cfg(test)]
+            before_git: None,
         })
     }
 
@@ -721,6 +725,10 @@ impl Invoice {
     }
 
     fn live_lease(&self, observed: &Plan, token: u64) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.before_git {
+            hook();
+        }
         let live = self.snapshot()?.ok_or(InvoiceError::LeaseLost)?;
         if live.seed != observed.seed || live.pending != observed.pending {
             return Err(InvoiceError::LeaseLost);
@@ -1029,6 +1037,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(invoice.snapshot().unwrap(), Some(plan));
+    }
+
+    #[test]
+    fn cancellation_during_git_preparation_fences_the_first_checkout() {
+        let (temp, invoice, _) = test_fixture().unwrap();
+        let mut dispatcher = invoice.clone();
+        let count = AtomicU64::new(0);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, latch) = std::sync::mpsc::channel();
+        let latch = std::sync::Mutex::new(latch);
+        dispatcher.before_git = Some(Arc::new(move || {
+            // The second guard is inside Repository::prepare, after Git reads
+            // and immediately before the first worktree would be created.
+            if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                ready.send(()).unwrap();
+                latch
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }));
+        let worker = thread::spawn(move || dispatcher.run(Scenario::Standard, None));
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let plan = invoice.snapshot().unwrap().unwrap();
+        invoice
+            .control(Control::new(plan.seed.run, ControlAction::Cancel))
+            .unwrap();
+        release.send(()).unwrap();
+        let _result = worker.join().unwrap();
+        let stopped = invoice.reconcile().unwrap().unwrap();
+        assert_eq!(stopped.status, Status::Cancelled);
+        assert_eq!(stopped.turns, plan.turns);
+        assert!(stopped.reviews.is_empty());
+        for job in &plan.pending {
+            assert!(!temp.path().join("invoice").join(job.name()).exists());
+        }
     }
 
     #[test]
