@@ -10,6 +10,7 @@ mod minutes;
 mod projects;
 mod task;
 mod visual;
+mod workspace;
 
 use dioxus::desktop::{
     Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, WindowEvent, tao::event::Event,
@@ -77,6 +78,7 @@ enum Screen {
     Projects,
     Invoice,
     Demo,
+    Workspace,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +155,7 @@ fn App() -> Element {
     let task_work = use_signal(|| false);
     let archive_work = use_context_provider(|| Signal::new(false));
     let mut fixtures_seen = use_signal(|| false);
+    let mut workspace_seen = use_signal(|| false);
     let mut demo_seen = use_signal(|| false);
     let mut control_pending = use_signal(|| false);
     let mut epoch = use_signal(|| 0u64);
@@ -275,6 +278,7 @@ fn App() -> Element {
         if screen() != next {
             match next {
                 Screen::Invoice => fixtures_seen.set(true),
+                Screen::Workspace => workspace_seen.set(true),
                 Screen::Demo => demo_seen.set(true),
                 Screen::Projects => (),
             }
@@ -332,6 +336,12 @@ fn App() -> Element {
                             aria_pressed: active == Screen::Demo,
                             onclick: move |_| navigate.call(Screen::Demo),
                             Icon { glyph: Glyph::Workflow } "Demo"
+                        }
+                        button {
+                            r#type: "button",
+                            aria_pressed: active == Screen::Workspace,
+                            onclick: move |_| navigate.call(Screen::Workspace),
+                            Icon { glyph: Glyph::History } "Workspace"
                         }
                     }
                     div { class: "actions header-controls",
@@ -398,6 +408,11 @@ fn App() -> Element {
                 if fixtures_seen() {
                     div { hidden: active != Screen::Invoice,
                         Fixtures { client, invoice_work, invoice_control, minutes_work, task_work }
+                    }
+                }
+                if workspace_seen() {
+                    div { hidden: active != Screen::Workspace,
+                        workspace::Workspace { client, visible: active == Screen::Workspace }
                     }
                 }
                 if demo_seen() {

@@ -1,0 +1,226 @@
+.workspace {
+  width: min(1136px, 100%);
+  margin-inline: auto;
+  padding-block: clamp(32px, 5vw, 72px);
+}
+
+.workspace-intro,
+.workspace-line,
+.workspace-connection,
+.workspace-state,
+.workspace-revision {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.workspace-intro,
+.workspace-line {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.workspace-intro {
+  align-items: flex-end;
+  gap: 18px;
+  margin-block-end: 32px;
+}
+
+.workspace h1 {
+  margin-block: 14px 10px;
+  font-size: clamp(34px, 4vw, 53px);
+}
+
+.workspace-intro p,
+.workspace-detail > p,
+.workspace-empty p {
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.workspace-intro strong {
+  color: var(--ink);
+  font-weight: 580;
+}
+
+.workspace-connection {
+  gap: 14px;
+}
+
+.workspace-connection [role='status'] {
+  max-width: 22ch;
+  margin: 0;
+}
+
+.workspace-notice {
+  margin-block-end: 14px;
+}
+
+.workspace-board {
+  display: grid;
+  grid-template-columns: minmax(290px, 35%) minmax(0, 1fr);
+  border-radius: 14px;
+}
+
+.workspace-runs {
+  min-width: 0;
+  padding: 22px 12px;
+  border-inline-end: 1px solid var(--stroke);
+}
+
+.workspace-runs h2 {
+  padding: 3px 14px 18px;
+  line-height: 1.4;
+}
+
+.workspace-runs button {
+  display: flex;
+  gap: 13px;
+  align-items: baseline;
+  text-align: start;
+  width: 100%;
+  margin-block-end: 5px;
+  padding: max(10px, var(--row, 16px)) 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--ink);
+  background: transparent;
+}
+
+.workspace-runs button:hover {
+  background: var(--soft);
+}
+
+.workspace-runs button[aria-pressed='true'] {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--primary) 50%, var(--stroke));
+}
+
+.workspace-runs button[aria-pressed='true'] > code {
+  color: var(--active);
+}
+
+.workspace-runs button > code {
+  flex: none;
+  white-space: nowrap;
+}
+
+.workspace-run-description {
+  min-width: 0;
+}
+
+.workspace-run-description b {
+  display: block;
+  margin-block-end: 5px;
+  line-height: 1.35;
+  font-size: 15px;
+  font-weight: 540;
+}
+
+.workspace-state {
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.workspace-state .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.workspace-detail {
+  min-width: 0;
+  padding: clamp(23px, 4vw, 48px);
+}
+
+.workspace-detail h2 {
+  margin-block: 22px 10px;
+  font-size: clamp(26px, 3vw, 34px);
+}
+
+.workspace-detail > p {
+  max-width: 56ch;
+}
+
+.workspace-revision {
+  margin-block-end: 23px;
+  padding-block: 20px 25px;
+  border-block-end: 1px solid var(--stroke);
+  color: var(--muted);
+}
+
+.workspace-revision > span {
+  padding-inline: 5px;
+  border-radius: 4px;
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.workspace-events {
+  margin-block: 14px 5px;
+}
+
+.workspace-events li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: clamp(8px, 1.8vw, 18px);
+  padding-block: max(8px, var(--row, 13px));
+  border-block-start: 1px solid var(--stroke);
+}
+
+.workspace-events time {
+  white-space: nowrap;
+}
+
+.workspace-detail > .workspace-expiry {
+  margin-block-start: 12px;
+  font-size: 13px;
+}
+
+.workspace-empty {
+  padding: clamp(23px, 4vw, 43px);
+}
+
+.workspace-empty h2 {
+  margin-block-end: 7px;
+  font-size: 22px;
+}
+
+@media (max-width: 840px) {
+  .workspace {
+    max-width: 640px;
+    padding-block-start: 25px;
+  }
+  .workspace-intro {
+    margin-block-end: 20px;
+  }
+  .workspace-connection {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .workspace-board {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workspace-runs {
+    padding: 12px 10px 6px;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--stroke);
+  }
+  .workspace-runs h2 {
+    padding: 4px 10px 12px;
+  }
+  .workspace-runs button {
+    padding: 10px;
+    gap: 10px;
+  }
+  .workspace-detail {
+    padding: 20px 17px;
+  }
+  .workspace-intro p,
+  .workspace-detail > p,
+  .workspace-empty p {
+    font-size: 14px;
+  }
+}
