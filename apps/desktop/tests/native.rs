@@ -1195,10 +1195,58 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let project = runtime.block_on(prepare_text_request(root, true, true))?;
     let run = project.runs[0].id;
+    let display = IsolatedDisplay::start(root)?;
+    let mut chooser = Desktop::launch(&display, root, Some("consent"))?;
+    let window = mapped(&display, &mut chooser)?;
+    display.click(window, 99, 180)?;
+    observed(&mut chooser, root, "consent")?;
+    display.focus_and_key(window, "space")?;
+    observed(&mut chooser, root, "choose")?;
+    display.focus_and_key(window, "Return")?;
+    let dialog = wait_for("T3 selection", || {
+        display.visible_window(chooser.child.id(), "^Autorizza un turno offline")
+    })?;
+    thread::sleep(Duration::from_millis(400));
+    display.focus_and_key(dialog, "alt+Home")?;
+    thread::sleep(Duration::from_millis(400));
+    display.focus_and_key(dialog, "ctrl+l")?;
+    display.focus_and_key(dialog, "ctrl+a")?;
+    thread::sleep(Duration::from_millis(200));
+    let path = format!("{}/", bundle.to_str().ok_or("bundle encoding")?);
+    assert!(
+        display
+            .xdotool(&["type", "--clearmodifiers", "--delay", "5", "--", &path])?
+            .status
+            .success()
+    );
+    thread::sleep(Duration::from_millis(700));
+    display.focus_and_key(dialog, "Return")?;
+    thread::sleep(Duration::from_millis(650));
+    if display
+        .visible_window(chooser.child.id(), "^Autorizza un turno offline")?
+        .is_some()
+    {
+        display.focus_and_key(dialog, "alt+o")?;
+    }
+    wait_for("chooser closed", || {
+        Ok(display
+            .visible_window(chooser.child.id(), "^Autorizza un turno offline")?
+            .is_none()
+            .then_some(()))
+    })?;
+    let until = Instant::now() + Duration::from_secs(180);
+    while !root.join("proposed").exists() {
+        chooser.running()?;
+        if Instant::now() >= until {
+            return Err("proposal timeout".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    chooser.stop()?;
+    fs::remove_file(root.join("proposed"))?;
     let client = runtime.block_on(Client::open_at(state.clone()))?;
-    runtime.block_on(client.execute(Action::Select(project.id)))?;
     let proposed = runtime
-        .block_on(client.execute_for(&project, Action::SuggestOffline(run, bundle)))?
+        .block_on(client.execute(Action::Select(project.id)))?
         .selected
         .ok_or("selection")?;
     let planning = proposed.runs[0].planning.as_ref().ok_or("proposal")?;
@@ -1206,7 +1254,6 @@ fn pinned_t3_proposal_reopens_and_launches_once() -> TestResult<()> {
     assert!(planning.turn.as_ref().is_some_and(|t| t.valid()));
     assert!(proposed.runs[0].workflow.is_none());
     drop(client);
-    let display = IsolatedDisplay::start(root)?;
     let mut desktop = Desktop::launch(&display, root, Some("planning"))?;
     let window = mapped(&display, &mut desktop)?;
     display.click(window, 99, 180)?;

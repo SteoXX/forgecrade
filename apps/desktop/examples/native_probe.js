@@ -77,6 +77,22 @@ setInterval(() => {
         if (refresh && document.activeElement === refresh) report('outside')
         if (seen.has('expired') && document.activeElement !== notice && document.activeElement !== document.body) report('advanced')
     }
+    if (/*consent*/false) {
+        const panel = [...document.querySelectorAll('details.compose')].find(el => visible(el) && el.textContent.includes('Scegli T3'))
+        if (panel) {
+            panel.open = true
+            const consent = panel.querySelector('input[type=checkbox]')
+            const choose = button('Scegli T3')
+            if (consent && !consent.checked && choose?.disabled && !seen.has('consent')) {
+                consent.focus()
+                if (document.activeElement===consent) report('consent')
+            }
+            if (consent?.checked && choose && !choose.disabled && !seen.has('choose')) {
+                choose.focus()
+                if (document.activeElement===choose) report('choose')
+            }
+        }
+    }
     const proposal = button('Conferma digest e avvia')
     if (proposal && !proposal.disabled && document.body.innerText.includes('Proposta T3.') && !seen.has('proposed')) {
         proposal.focus()

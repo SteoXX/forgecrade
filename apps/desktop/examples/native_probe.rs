@@ -35,7 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Some(client)
         }
-        "invoice" | "inbox" | "history" | "minutes" | "planning" | "restore" | "atlas" => None,
+        "consent" | "invoice" | "inbox" | "history" | "minutes" | "planning" | "restore"
+        | "atlas" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
@@ -62,6 +63,14 @@ fn Probe() -> Element {
                 "false"
             },
         );
+        let code = code.replace(
+            "/*consent*/false",
+            if std::env::args().nth(1).as_deref() == Some("consent") {
+                "true"
+            } else {
+                "false"
+            },
+        );
         let mut observer = document::eval(&code);
         while let Ok(stage) = observer.recv::<String>().await {
             if matches!(
@@ -82,6 +91,8 @@ fn Probe() -> Element {
                     | "quota"
                     | "limited"
                     | "cancel"
+                    | "consent"
+                    | "choose"
                     | "proposed"
                     | "reserved"
                     | "cancelling"

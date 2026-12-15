@@ -40,7 +40,7 @@ FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -
 cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --locked -- --ignored
 cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
 cargo build -p forgecrade-desktop --example native_probe --locked
-cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1
+cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_t3
 ```
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
@@ -51,6 +51,8 @@ Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 
 cargo build --locked -p forgecrade-t3 --bins
 # Il test applicativo richiede il sidecar accanto al binario di test.
 install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t3-sidecar
+install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_t3 -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-t3 --test offline_t3 --locked -- --ignored
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test --locked -p forgecrade-t3 --lib labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored --exact
