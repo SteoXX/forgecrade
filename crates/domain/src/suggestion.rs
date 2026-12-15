@@ -128,6 +128,13 @@ pub struct Planning {
     pub turn: Option<PlanTurn>,
 }
 
+impl Planning {
+    /// Observed readonly turn receipt, when this proposal used T3.
+    pub fn turn(&self) -> Option<&PlanTurn> {
+        self.turn.as_ref()
+    }
+}
+
 impl std::ops::Deref for Planning {
     type Target = Reservation;
 
