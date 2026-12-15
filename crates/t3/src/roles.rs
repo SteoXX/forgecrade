@@ -13,6 +13,27 @@ fn digest(data: &[u8]) -> Digest {
     Digest::from_bytes(Sha256::digest(data).into())
 }
 
+/// Synthetic integer amounts bound before reserving any Invoice turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceInputs {
+    /// Value before tax.
+    pub net: u16,
+    /// Tax amount.
+    pub tax: u16,
+}
+impl Default for InvoiceInputs {
+    fn default() -> Self {
+        Self { net: 100, tax: 22 }
+    }
+}
+impl InvoiceInputs {
+    /// Only three-digit positive amounts fit the profile.
+    pub fn valid(self) -> bool {
+        self.net > 0 && self.tax > 0 && self.net.saturating_add(self.tax) <= 999
+    }
+}
+
 /// Profile, immutable parent, original reservation and budget of one turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +63,8 @@ enum Profile {
         run: Uuid,
         turns: u8,
         charged: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inputs: Option<InvoiceInputs>,
     },
 }
 
@@ -117,6 +140,7 @@ impl RoleRequest {
         seed: &impl Serialize,
         turns: u8,
         charged: u8,
+        inputs: Option<InvoiceInputs>,
     ) -> Result<Self> {
         let run = intent.run();
         let plan = digest(&serde_json::to_vec(seed).map_err(|_| ProviderError::Scope)?);
@@ -129,6 +153,7 @@ impl RoleRequest {
                 run,
                 turns,
                 charged,
+                inputs,
             },
         };
         request.validate()?;
@@ -148,6 +173,15 @@ impl RoleRequest {
         self.profile == Profile::Minutes { run, base }
             && Self::minutes(self.intent.clone(), self.lease, run, base).is_ok_and(|r| r == *self)
             && self.lease.expires_at() == start.saturating_add(300_000)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn invoice_inputs(&self) -> Result<Option<InvoiceInputs>> {
+        self.validate()?;
+        match self.profile {
+            Profile::Invoice { inputs, .. } => Ok(inputs),
+            _ => Err(ProviderError::Scope),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -203,8 +237,10 @@ impl RoleRequest {
                 run,
                 turns,
                 charged,
+                inputs,
             } => {
-                self.intent.run() == *run
+                inputs.is_none_or(InvoiceInputs::valid)
+                    && self.intent.run() == *run
                     && *charged > 0
                     && charged <= turns
                     && crate::bridge::file_grants(role)?.is_none()
@@ -311,6 +347,24 @@ impl RoleAttestation {
     /// Rejects altered scope, candidate, verdict or expiration.
     pub fn verify(&self, intent: &TurnIntent, receipt: &TurnReceipt) -> Result<()> {
         self.request.validate()?;
+        if let (
+            Profile::Invoice {
+                inputs: Some(amounts),
+                ..
+            },
+            RoleResult::Amount { value },
+        ) = (&self.request.profile, &self.result)
+        {
+            let expected = match intent.role() {
+                "net-1" | "net-2" => amounts.net,
+                "tax-1" | "tax-2" => amounts.tax,
+                "total-1" | "total-2" => amounts.net + amounts.tax,
+                _ => return Err(ProviderError::Scope),
+            };
+            if *value != expected {
+                return Err(ProviderError::Conflict);
+            }
+        }
         if self.request.intent() != intent
             || receipt.turn().completed_at() >= self.request.lease.expires_at()
             || self.result != result(intent, receipt, self.changes().to_owned())?

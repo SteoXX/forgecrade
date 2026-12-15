@@ -329,7 +329,10 @@ impl Peer {
                     return Err(ProviderError::Conflict);
                 }
                 if let FixtureScope::Invoice(intent) = &current.intent {
-                    fixture_output(intent, &current.path).await?;
+                    if let Some(role) = self.journal.granted(intent)? {
+                        role.lease().check()?;
+                    }
+                    fixture_output(&self.journal, intent, &current.path).await?;
                 }
                 self.threads
                     .get_mut(&request.thread_id)
@@ -367,7 +370,18 @@ impl Peer {
             // Keep the synthetic work observable while still polling for cancellation.
             let measuring = cfg!(debug_assertions)
                 && matches!(&turn.intent,FixtureScope::Invoice(intent) if matches!(intent.role(),"net-1"|"tax-1"))
-                && now_ms()?.saturating_sub(turn.started_at) < 1300;
+                && now_ms()?.saturating_sub(turn.started_at)
+                    < match &turn.intent {
+                        FixtureScope::Invoice(intent)
+                            if self
+                                .journal
+                                .granted(intent)?
+                                .is_some_and(|r| matches!(r.invoice_inputs(), Ok(Some(_)))) =>
+                        {
+                            9_100
+                        }
+                        _ => 1_300,
+                    };
             if cancelled || (!turn.deferred && !measuring) {
                 self.finish(output, cancelled).await?;
             }
@@ -392,7 +406,9 @@ impl Peer {
                 return Err(ProviderError::Conflict);
             }
             let answer = match &active.intent {
-                FixtureScope::Invoice(intent) => fixture_output(intent, &thread.path).await?,
+                FixtureScope::Invoice(intent) => {
+                    fixture_output(&self.journal, intent, &thread.path).await?
+                }
                 FixtureScope::M2(_) => {
                     let mut evidence = tokio::fs::OpenOptions::new()
                         .write(true)
@@ -505,7 +521,11 @@ fn parse<T: serde::de::DeserializeOwned>(value: Option<Value>) -> Result<T, Prov
         .map_err(|_| ProviderError::Protocol)
 }
 
-async fn fixture_output(intent: &TurnIntent, worktree: &Path) -> Result<String, ProviderError> {
+async fn fixture_output(
+    journal: &Journal,
+    intent: &TurnIntent,
+    worktree: &Path,
+) -> Result<String, ProviderError> {
     async fn number(worktree: &Path, name: &str) -> Result<u16, ProviderError> {
         let path = worktree.join(name);
         let info = tokio::fs::symlink_metadata(&path)
@@ -524,12 +544,21 @@ async fn fixture_output(intent: &TurnIntent, worktree: &Path) -> Result<String, 
             .map_err(|_| ProviderError::Scope)
     }
 
+    let amounts = journal
+        .granted(intent)?
+        .map(|r| r.invoice_inputs())
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
     match intent.role() {
-        "net-1" | "net-2" => Ok(String::from("100")),
-        "tax-1" | "tax-2" => Ok(String::from("22")),
+        "net-1" | "net-2" => Ok(amounts.net.to_string()),
+        "tax-1" | "tax-2" => Ok(amounts.tax.to_string()),
         "total-1" | "total-2" => {
             let net = number(worktree, "net.txt").await?;
             let tax = number(worktree, "tax.txt").await?;
+            if (net, tax) != (amounts.net, amounts.tax) {
+                return Err(ProviderError::Conflict);
+            }
             let total = net
                 .checked_add(tax)
                 .filter(|value| *value <= 999)
@@ -540,11 +569,12 @@ async fn fixture_output(intent: &TurnIntent, worktree: &Path) -> Result<String, 
             let net = number(worktree, "net.txt").await?;
             let tax = number(worktree, "tax.txt").await?;
             let total = number(worktree, "total.txt").await?;
-            let verdict = if (net, tax, total) == (100, 22, 122) {
-                "APPROVE"
-            } else {
-                "REJECT"
-            };
+            let verdict =
+                if (net, tax, total) == (amounts.net, amounts.tax, amounts.net + amounts.tax) {
+                    "APPROVE"
+                } else {
+                    "REJECT"
+                };
             Ok(format!("{verdict} {}", intent.sha()))
         }
         "suggest" => Ok(String::from(r#"{"ops":["trim"],"files":"index"}"#)),

@@ -257,6 +257,7 @@ impl Invoice {
                     runtime: None,
                     dispatch_version: None,
                     reviewer_lease: None,
+                    inputs: None,
                 })])
             })?;
             Self::required(&started.events)?
@@ -878,6 +879,7 @@ mod tests {
             runtime: None,
             dispatch_version: None,
             reviewer_lease: None,
+            inputs: None,
         });
         let plan = Invoice::required(std::slice::from_ref(&event))?;
         let reserved = PlanEvent::Reserved {

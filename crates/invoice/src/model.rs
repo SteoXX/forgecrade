@@ -249,10 +249,27 @@ pub struct Seed {
     pub dispatch_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer_lease: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<crate::InvoiceInputs>,
 }
 
 impl Seed {
+    pub(crate) fn expected(&self, task: Module) -> u16 {
+        let Some(inputs) = self.inputs else {
+            return task.expected();
+        };
+        match task {
+            Module::Net => inputs.net,
+            Module::Tax => inputs.tax,
+            Module::Total => inputs.net.saturating_add(inputs.tax),
+            Module::Summary => task.expected(),
+        }
+    }
     fn validate(&self) -> Result<(), PlanError> {
+        require(
+            self.inputs
+                .is_none_or(|i| self.runtime == Some(Runtime::T3) && i.valid()),
+        )?;
         require(self.graph.clone().ordered()? == Graph::invoice(self.runtime))?;
         require(
             self.dispatch_version.is_none_or(|v| v == 2) && self.reviewer_lease.is_none_or(|v| v),

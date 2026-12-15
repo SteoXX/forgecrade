@@ -1880,19 +1880,28 @@ async fn desktop_invoice_recovery(reject: bool) -> Result<(), Box<dyn std::error
     let root = dir.path().join("state");
     let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
     let client = Client::open_at(root.clone()).await?;
+    let inputs = reject.then_some(forgecrade_invoice::InvoiceInputs { net: 284, tax: 57 });
     let gate = client
-        .invoice_offline(
+        .invoice_offline_inputs(
             bundle.into(),
             Limits {
                 turns: 4,
                 ..Default::default()
             },
+            inputs,
         )
         .await?
         .ok_or("plan")?;
     assert_eq!(gate.status, Status::AwaitingApproval);
     assert_eq!(gate.turns, 4);
+    assert_eq!(gate.seed.inputs, inputs);
     let one = gate.reviews[0].turn.as_ref().unwrap();
+    if reject {
+        assert!(client.invoice_diff().await?.unwrap().contains("341"));
+        if cfg!(debug_assertions) {
+            assert!(one.completed_at - one.started_at > 8_000);
+        }
+    }
     let two = gate.reviews[1].turn.as_ref().unwrap();
     assert!(
         one.started_at < two.completed_at && two.started_at < one.completed_at,

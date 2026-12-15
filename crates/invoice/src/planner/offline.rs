@@ -145,6 +145,7 @@ impl Invoice {
             runtime: Some(Runtime::T3),
             dispatch_version: Some(2),
             reviewer_lease: Some(true),
+            inputs: None,
         })
     }
 
@@ -459,11 +460,28 @@ impl OfflineInvoice {
         limits: Limits,
         rt: &Handle,
     ) -> Result<Self> {
+        Self::authorize_inputs(invoice, bundle, limits, None, rt)
+    }
+
+    /// Bind explicit amounts into the immutable seed before first dispatch.
+    ///
+    /// # Errors
+    /// Rejects invalid arithmetic, missing consent and unsupported runtimes.
+    pub fn authorize_inputs(
+        invoice: Invoice,
+        bundle: PathBuf,
+        limits: Limits,
+        inputs: Option<crate::InvoiceInputs>,
+        rt: &Handle,
+    ) -> Result<Self> {
+        if inputs.is_some_and(|i| !i.valid()) {
+            return Err(InvoiceError::Conflict);
+        }
         let bundle = bundle.canonicalize()?;
         let check = rt
             .block_on(OfflineCheck::prepare(bundle.clone(), &invoice.cancel))
             .map_err(|_| InvoiceError::ExternalRuntime)?;
-        Self::initialize(invoice, check, limits, None, Some(bundle))
+        Self::initialize(invoice, check, limits, None, Some(bundle), inputs)
     }
 
     /// Revalidate the original consent and bundle without issuing a new turn.
@@ -532,7 +550,7 @@ impl OfflineInvoice {
             .tempdir_in("/tmp")?;
         let invoice = Invoice::open(&state.path().join("plan.sqlite"), state.path())?
             .with_cancellation(cancel);
-        Self::initialize(invoice, check, limits, Some(state), None)
+        Self::initialize(invoice, check, limits, Some(state), None, None)
     }
 
     fn initialize(
@@ -541,8 +559,10 @@ impl OfflineInvoice {
         limits: Limits,
         temporary: Option<tempfile::TempDir>,
         bundle: Option<PathBuf>,
+        inputs: Option<crate::InvoiceInputs>,
     ) -> Result<Self> {
-        let seed = invoice.prepare_seed(limits)?;
+        let mut seed = invoice.prepare_seed(limits)?;
+        seed.inputs = inputs;
         let run = seed.run;
         if let Some(bundle) = bundle {
             invoice.bind_initial(&seed, bundle)?;
@@ -706,7 +726,7 @@ impl OfflineInvoice {
                 verify(
                     &review.job().name(),
                     review.turn.as_ref().ok_or(InvoiceError::Conflict)?,
-                    &review.task.expected().to_string(),
+                    &plan.seed.expected(review.task).to_string(),
                     &review.parents,
                 )?;
             }
@@ -1014,7 +1034,7 @@ impl OfflineInvoice {
                 }
                 let mut review = repo.review(&plan, job)?;
                 if !review.passed()?
-                    || value != job.task.expected()
+                    || value != plan.seed.expected(job.task)
                     || repo.parent(review.sha)? != input
                 {
                     return Err(InvoiceError::Repository);

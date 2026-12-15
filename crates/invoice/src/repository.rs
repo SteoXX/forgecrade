@@ -754,7 +754,8 @@ impl Repository {
                 .map(|(_, bytes)| bytes),
             _ => None,
         };
-        let arithmetic = blob.as_deref().and_then(|b| numeric(b).ok()) == Some(job.task.expected());
+        let arithmetic =
+            blob.as_deref().and_then(|b| numeric(b).ok()) == Some(plan.seed.expected(job.task));
         let permitted_paths = unchanged || changed.bytes == [file.as_bytes(), &[0]].concat();
         let output = self.checkout(job).join(file);
         let scope = permitted_paths
@@ -820,7 +821,7 @@ impl Repository {
                 "blob",
             )?
             .1;
-            verified(numeric(&bytes)? == source.task.expected())?;
+            verified(numeric(&bytes)? == plan.seed.expected(source.task))?;
         }
         if owner {
             verified(self.destination()?.is_none())?;
@@ -868,7 +869,7 @@ impl Repository {
             check(source.sha)?;
             let label = file(plan, source.task);
             let (_, bytes) = object(&self.path, &format!("{}:{label}", source.sha), "blob")?;
-            let arithmetic = numeric(&bytes)? == source.task.expected();
+            let arithmetic = numeric(&bytes)? == plan.seed.expected(source.task);
             let review = plan
                 .reviews
                 .iter()
@@ -1018,7 +1019,7 @@ impl Repository {
                 "blob",
             )?
             .1;
-            verified(numeric(&bytes)? == source.task.expected())?;
+            verified(numeric(&bytes)? == plan.seed.expected(source.task))?;
         }
         Ok(Some(candidate))
     }

@@ -7,6 +7,7 @@ mod repository;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use planner::offline::OfflineInvoice;
 
+pub use forgecrade_t3::InvoiceInputs;
 pub use journal::validate_history;
 pub use model::{
     ActiveLease, Actor, Approval, ApprovalAction, AuditCommand, AuditDecision, AuditEntry,
@@ -53,8 +54,15 @@ impl Plan {
             lease.expires_at.min(self.seed.at + limits.duration_ms),
         )
         .map_err(|_| InvoiceError::Conflict)?;
-        RoleRequest::invoice(intent, lease, &self.seed, limits.turns, self.turns)
-            .map_err(|_| InvoiceError::Conflict)
+        RoleRequest::invoice(
+            intent,
+            lease,
+            &self.seed,
+            limits.turns,
+            self.turns,
+            self.seed.inputs,
+        )
+        .map_err(|_| InvoiceError::Conflict)
     }
 }
 

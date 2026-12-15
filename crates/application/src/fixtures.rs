@@ -127,18 +127,34 @@ impl Client {
         bundle: PathBuf,
         limits: invoice::Limits,
     ) -> Result<Option<Plan>, AppError> {
+        self.invoice_offline_inputs(bundle, limits, None).await
+    }
+
+    /// Authorize an offline run with explicit synthetic amounts.
+    pub async fn invoice_offline_inputs(
+        &self,
+        bundle: PathBuf,
+        limits: invoice::Limits,
+        inputs: Option<invoice::InvoiceInputs>,
+    ) -> Result<Option<Plan>, AppError> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return self
             .fixture(move |invoice| {
                 let rt = tokio::runtime::Handle::current();
-                invoice::OfflineInvoice::authorize(invoice.clone(), bundle, limits, &rt)?
-                    .drive(&rt)
-                    .map(Some)
+                invoice::OfflineInvoice::authorize_inputs(
+                    invoice.clone(),
+                    bundle,
+                    limits,
+                    inputs,
+                    &rt,
+                )?
+                .drive(&rt)
+                .map(Some)
             })
             .await;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let _ = (bundle, limits);
+            let _ = (bundle, limits, inputs);
             Err(AppError::Unavailable)
         }
     }
