@@ -67,6 +67,29 @@ fn prepare(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Short-lived exclusive file ownership for operations confined to this process.
+///
+/// A concurrent fork can retain an open file description until exec. Explicit
+/// unlock releases the lease when the last application guard goes away. Use a
+/// different lifetime mechanism when a child must independently retain ownership.
+#[derive(Debug)]
+#[must_use = "dropping the lease releases its lock"]
+pub struct FileLease(File);
+
+impl FileLease {
+    /// Acquire immediately or report contention without waiting.
+    pub fn acquire(file: File) -> Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Keeps the exclusive OS file lock until the last background operation is finished.
 #[derive(Debug)]
 pub struct Instance {
@@ -197,6 +220,22 @@ mod tests {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
             assert!(explicit_root(root).is_err());
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn released_lease_is_not_extended_by_a_duplicate_descriptor() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("lease");
+        let file = File::create_new(&path)?;
+        let inherited = file.try_clone()?;
+        let lease = FileLease::acquire(file).map_err(io::Error::from)?;
+        let next = OpenOptions::new().read(true).write(true).open(path)?;
+        assert!(matches!(next.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(lease);
+        let _new_owner = FileLease::acquire(next).map_err(io::Error::from)?;
+        drop(inherited);
         Ok(())
     }
 

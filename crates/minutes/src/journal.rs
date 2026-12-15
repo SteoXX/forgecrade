@@ -2,6 +2,7 @@
 
 use crate::{MinutesError, MinutesEvidence, MinutesGate, MinutesProject};
 use forgecrade_domain::{APPROVAL_LIFETIME_MS, Choice};
+use forgecrade_platform::FileLease;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions, symlink_metadata};
 use std::io::{BufReader, ErrorKind, Read, Write};
@@ -245,7 +246,7 @@ pub(crate) fn save(root: &Path, journal: &Journal) -> Result<(), MinutesError> {
     Ok(())
 }
 
-pub(crate) fn lease(root: &Path) -> Result<File, MinutesError> {
+pub(crate) fn lease(root: &Path) -> Result<FileLease, MinutesError> {
     let path = root.join(LOCK);
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -261,11 +262,14 @@ pub(crate) fn lease(root: &Path) -> Result<File, MinutesError> {
         }
         Err(err) => return Err(err.into()),
     };
-    file.try_lock().map_err(|_| MinutesError::Busy)?;
-    Ok(file)
+    FileLease::acquire(file).map_err(|_| MinutesError::Busy)
 }
 
 pub(crate) fn active(root: &Path) -> bool {
-    plain_file(&root.join(LOCK), 0)
-        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    plain_file(&root.join(LOCK), 0).is_ok_and(|f| {
+        matches!(
+            FileLease::acquire(f),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
 }

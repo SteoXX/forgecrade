@@ -1,5 +1,6 @@
+use forgecrade_platform::FileLease;
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -64,7 +65,7 @@ pub(crate) struct Control {
     pub(crate) scope: Scope,
     pub(crate) deadline: Instant,
     pub(crate) cancel: CancellationToken,
-    pub(crate) owner: Arc<File>,
+    pub(crate) owner: Arc<FileLease>,
 }
 
 impl Control {
@@ -477,7 +478,7 @@ impl TextWorkflow {
         Ok(directory)
     }
 
-    fn acquire(&self) -> Result<File> {
+    fn acquire(&self) -> Result<FileLease> {
         let path = self.workspace()?.join(".text-owner");
         let file = match OpenOptions::new()
             .read(true)
@@ -499,8 +500,8 @@ impl TextWorkflow {
         if !current.file_type().is_file() || !opened.is_file() || !same_file(&opened, &current) {
             return Err(TextError::Source);
         }
-        match file.try_lock() {
-            Ok(()) => Ok(file),
+        match FileLease::acquire(file) {
+            Ok(owner) => Ok(owner),
             Err(TryLockError::WouldBlock) => Err(TextError::Busy),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }

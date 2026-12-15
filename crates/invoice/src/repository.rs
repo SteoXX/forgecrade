@@ -1,3 +1,4 @@
+use forgecrade_platform::FileLease;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -386,7 +387,9 @@ impl Repository {
     pub(crate) fn assert_idle(&self) -> Result<()> {
         directory(&self.root)?;
         let root = File::open(&self.root)?;
-        root.try_lock().map_err(|_| InvoiceError::GitBusy)
+        FileLease::acquire(root)
+            .map(drop)
+            .map_err(|_| InvoiceError::GitBusy)
     }
 
     fn shell(&self, cwd: &Path, args: &[&str]) -> Result<Output> {

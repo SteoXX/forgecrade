@@ -1,5 +1,6 @@
 //! Private durable dispatch records. A corrupt record never grants send authority.
 
+use forgecrade_platform::FileLease;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -295,7 +296,7 @@ impl Journal {
         }
     }
 
-    fn lock(&self) -> Result<File, ProviderError> {
+    fn lock(&self) -> Result<FileLease, ProviderError> {
         check_directory(&self.directory)?;
         let path = self.directory.join(".turns.lock");
         let mut options = OpenOptions::new();
@@ -317,8 +318,7 @@ impl Journal {
             }
             Err(_) => return Err(ProviderError::Storage),
         };
-        file.try_lock().map_err(|_| ProviderError::Conflict)?;
-        Ok(file)
+        FileLease::acquire(file).map_err(|_| ProviderError::Conflict)
     }
 }
 

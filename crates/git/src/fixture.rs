@@ -1,6 +1,7 @@
+use forgecrade_platform::FileLease;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -538,12 +539,12 @@ impl IsolatedRepository {
         Ok(())
     }
 
-    pub(crate) fn lock(&self) -> Result<File, GitError> {
+    pub(crate) fn lock(&self) -> Result<FileLease, GitError> {
         self.ready()?;
         let lock = self.repository.metadata.join(LOCK);
         regular(&lock, 0)?;
         let file = OpenOptions::new().read(true).write(true).open(lock)?;
-        file.try_lock().map_err(|error| match error {
+        let file = FileLease::acquire(file).map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => GitError::Busy,
             std::fs::TryLockError::Error(error) => GitError::Io(error),
         })?;
