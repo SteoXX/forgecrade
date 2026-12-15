@@ -44,7 +44,7 @@ jobs:
           rustc --version --verbose | grep -Fx "host: $NATIVE_TARGET"
           cargo check --workspace --all-targets --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
           cargo build --workspace --release --locked
       - name: Build and verify app bundle and disk image
         id: package
