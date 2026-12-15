@@ -31,6 +31,8 @@ pub(crate) fn Minutes(
     let mut failure = use_signal(|| None::<String>);
     let mut clock = use_signal(now);
     let mut gate_focus = use_signal(|| false);
+    let observer = use_hook(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+    let actions = observer.clone();
     let submit = use_callback(move |action: Action| {
         if *working.peek() {
             return;
@@ -38,7 +40,9 @@ pub(crate) fn Minutes(
         let source = client.peek().clone();
         if let Some(source) = source {
             working.set(true);
+            let actions = actions.clone();
             spawn(async move {
+                let _guard = actions.lock().await;
                 let result = match action {
                     Action::Read => source.minutes_view().await,
                     Action::Register => source.minutes_register().await,
@@ -57,21 +61,54 @@ pub(crate) fn Minutes(
             });
         }
     });
-    let _ = use_future(move || async move {
-        loop {
-            let source = client.peek().clone();
-            if let Some(source) = source {
-                match source.minutes_view().await {
-                    Ok(next) => view.set(Some(next)),
-                    Err(error) => failure.set(Some(error.to_string())),
+    let _ = use_future(move || {
+        let observer = observer.clone();
+        async move {
+            loop {
+                let source = client.peek().clone();
+                if let Some(source) = source {
+                    let _guard = observer.lock().await;
+                    match source.minutes_view().await {
+                        Ok(next) => view.set(Some(next)),
+                        Err(error) => failure.set(Some(error.to_string())),
+                    }
+                    break;
                 }
-                break;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            clock.set(now());
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                clock.set(now());
+                if *working.peek()
+                    || !view
+                        .peek()
+                        .as_ref()
+                        .is_some_and(|state| state.status == MinutesStatus::Review)
+                {
+                    continue;
+                }
+                let Some(source) = client.peek().clone() else {
+                    continue;
+                };
+                let Ok(_guard) = observer.try_lock() else {
+                    continue;
+                };
+                let result = source.minutes_view().await;
+                if *working.peek() {
+                    continue;
+                }
+                match result {
+                    Ok(next) if view.peek().as_ref() != Some(&next) => view.set(Some(next)),
+                    Ok(_) => {}
+                    Err(error) => {
+                        failure.set(Some(error.to_string()));
+                        if let Some(state) = view.write().as_mut() {
+                            state.gate = None;
+                            state.status = MinutesStatus::Paused;
+                        }
+                    }
+                }
+            }
         }
     });
     let data = view.read();
@@ -152,6 +189,9 @@ pub(crate) fn Minutes(
                                 " · {reason.as_str()} · {reason.description()}"
                             }
                         }
+                    }
+                    if data.gate.is_none() && matches!(data.status, MinutesStatus::Expired | MinutesStatus::Invalidated | MinutesStatus::Paused) {
+                        {crate::visual::gate_notice(gate_focus, status_label(data.status).0)}
                     }
                     if let Some(gate) = data.gate {
                         div { class: "gate-summary",
