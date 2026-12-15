@@ -20,7 +20,7 @@ fn exact(path: &Path, expected: &[u8]) -> Result<(), GitError> {
             return Err(GitError::Unverified);
         }
     }
-    if fs::read(path)? != expected {
+    if meta.len() != expected.len() as u64 || fs::read(path)? != expected {
         return Err(GitError::Unverified);
     }
     Ok(())
