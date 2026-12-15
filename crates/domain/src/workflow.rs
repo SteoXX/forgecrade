@@ -890,3 +890,57 @@ fn finish(
 pub fn work_ref(run: RunId) -> String {
     format!("refs/forgecrade/private/work/{run}")
 }
+
+/// Decode only a verdict for the exact reviewed candidate. A v1 veto can
+/// omit its reason, which is distinct from an explicitly stated OTHER.
+pub fn review_verdict(text: &str, sha: Sha) -> Option<(bool, Option<RepairReason>)> {
+    let mut fields = text.split(' ');
+    let action = fields.next()?;
+    if fields.next()? != sha.as_str() {
+        return None;
+    }
+    let reason = match (action, fields.next()) {
+        ("APPROVE" | "REJECT", None) => None,
+        ("REJECT", Some("LOGIC")) => Some(RepairReason::Logic),
+        ("REJECT", Some("TESTS")) => Some(RepairReason::Tests),
+        ("REJECT", Some("SCOPE")) => Some(RepairReason::Scope),
+        ("REJECT", Some("UNREADABLE")) => Some(RepairReason::Unreadable),
+        ("REJECT", Some("OTHER")) => Some(RepairReason::Other),
+        _ => return None,
+    };
+    fields
+        .next()
+        .is_none()
+        .then_some((action == "APPROVE", reason))
+}
+
+#[test]
+fn reviewer_reasons_require_exact_candidate_and_code() {
+    let candidate: Sha = "a".repeat(40).parse().unwrap();
+    for (code, reason) in [
+        ("LOGIC", RepairReason::Logic),
+        ("TESTS", RepairReason::Tests),
+        ("SCOPE", RepairReason::Scope),
+        ("UNREADABLE", RepairReason::Unreadable),
+        ("OTHER", RepairReason::Other),
+    ] {
+        let reply = format!("REJECT {candidate} {code}");
+        assert_eq!(
+            review_verdict(&reply, candidate),
+            Some((false, Some(reason)))
+        );
+        assert_eq!(
+            review_verdict(&reply, "b".repeat(40).parse().unwrap()),
+            None
+        );
+        assert_eq!(review_verdict(&format!("{reply} extra"), candidate), None);
+    }
+    assert_eq!(
+        review_verdict(&format!("REJECT {candidate}"), candidate),
+        Some((false, None))
+    );
+    assert_eq!(
+        review_verdict(&format!("APPROVE {candidate} LOGIC"), candidate),
+        None
+    );
+}

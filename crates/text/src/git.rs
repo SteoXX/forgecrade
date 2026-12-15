@@ -307,8 +307,23 @@ impl WorkRepository {
                     .map_err(|_| TextError::State)?;
                 if serde_json::to_value(proof.receipt.turn())? != serde_json::to_value(turn)?
                     || (role == "audit"
-                        && (proof.receipt.output() == format!("APPROVE {}", attempt.input))
-                            != (outcome.verdict == WorkVerdict::Approved))
+                        && match forgecrade_domain::review_verdict(
+                            proof.receipt.output(),
+                            attempt.input,
+                        ) {
+                            Some((true, None)) => {
+                                outcome.verdict != WorkVerdict::Approved || outcome.reason.is_some()
+                            }
+                            Some((false, reason)) => {
+                                outcome.verdict != WorkVerdict::Rejected
+                                    || outcome.reason
+                                        != Some(
+                                            reason
+                                                .unwrap_or(forgecrade_domain::RepairReason::Other),
+                                        )
+                            }
+                            _ => true,
+                        })
                 {
                     return Err(TextError::State);
                 }

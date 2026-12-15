@@ -170,13 +170,17 @@ impl TextWorkflow {
         control: &Control,
         work: &Arc<WorkRepository>,
         attempt: &WorkAttempt,
-    ) -> Result<(Option<forgecrade_domain::PlanTurn>, Vec<String>, bool)> {
+    ) -> Result<(
+        Option<forgecrade_domain::PlanTurn>,
+        Vec<String>,
+        Option<RepairReason>,
+    )> {
         use forgecrade_t3::{DispatchLease, DispatchVersion, ProviderError, RoleProof, TurnIntent};
         let Some(peer) = &control.peer else {
-            return Ok((None, vec![], true));
+            return Ok((None, vec![], None));
         };
         let (role, token) = match (attempt.task, attempt.number) {
-            (WorkTask::Qa, _) => return Ok((None, vec![], true)),
+            (WorkTask::Qa, _) => return Ok((None, vec![], None)),
             (WorkTask::Trim, 1) => ("module", 1),
             (WorkTask::Examples, 1) => ("examples", 2),
             (WorkTask::Review, 1) => ("audit", 3),
@@ -262,7 +266,15 @@ impl TextWorkflow {
             started_at: turn.started_at(),
             completed_at: turn.completed_at(),
         };
-        let accepted = role != "audit" || proof.receipt.output() == format!("APPROVE {sha}");
+        let veto = if role == "audit" {
+            match forgecrade_domain::review_verdict(proof.receipt.output(), sha) {
+                Some((true, None)) => None,
+                Some((false, reason)) => Some(reason.unwrap_or(RepairReason::Other)),
+                _ => return Err(TextError::State),
+            }
+        } else {
+            None
+        };
         let owner = Arc::clone(&control.owner);
         self.blocking(move |this| {
             let _owner = owner;
@@ -271,7 +283,7 @@ impl TextWorkflow {
                 .map_err(|_| TextError::State)
         })
         .await?;
-        Ok((Some(evidence), edits, accepted))
+        Ok((Some(evidence), edits, veto))
     }
 
     async fn perform(
@@ -289,12 +301,12 @@ impl TextWorkflow {
         let owner = Arc::clone(&control.owner);
         let work_area = Arc::clone(work);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let (turn, edits, accepted) = self.scoped_role(control, work, &attempt).await?;
+        let (turn, edits, veto) = self.scoped_role(control, work, &attempt).await?;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let (turn, edits, accepted) = if control.peer.is_some() {
+        let (turn, edits, veto) = if control.peer.is_some() {
             return Err(TextError::Unavailable);
         } else {
-            (None, Vec::<String>::new(), true)
+            (None, Vec::<String>::new(), None::<RepairReason>)
         };
         let scoped = turn.is_some();
         let (attempt, started) = self
@@ -434,13 +446,18 @@ impl TextWorkflow {
                         review_text(selection, &original, &suite, budget, cancel.clone()),
                     )
                     .await?;
-                match review {
-                    TextReview::Approved if accepted => outcome.verdict = WorkVerdict::Approved,
-                    TextReview::Approved | TextReview::Rejected => {
+                match (veto, review) {
+                    (Some(reason), _) => {
+                        outcome.verdict = WorkVerdict::Rejected;
+                        outcome.reason = Some(reason);
+                    }
+                    (None, TextReview::Approved) => outcome.verdict = WorkVerdict::Approved,
+                    (None, TextReview::Rejected) if !scoped => {
                         outcome.verdict = WorkVerdict::Rejected;
                         outcome.reason = Some(RepairReason::Tests);
                     }
-                    TextReview::Inconclusive => return Err(TextError::State),
+                    (None, TextReview::Rejected) => return Err(TextError::Qa(QaPhase::Generated)),
+                    (None, TextReview::Inconclusive) => return Err(TextError::State),
                 }
             }
         }

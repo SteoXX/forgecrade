@@ -28,7 +28,7 @@ pub use suggestion::{
 pub use workflow::{
     ApprovalPhase, AttemptRecord, QaChecks, RepairReason, WorkAttempt, WorkHold, WorkJob,
     WorkOutcome, WorkPlan, WorkVerdict, Workflow, WorkflowStatus, format_example, propose_work,
-    ready_tasks, selection_issue, validate_work, work_ref,
+    ready_tasks, review_verdict, selection_issue, validate_work, work_ref,
 };
 
 /// Lifetime of an exact-candidate delivery approval in milliseconds.

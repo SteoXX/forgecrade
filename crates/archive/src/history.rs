@@ -572,26 +572,7 @@ pub(crate) fn derive(
     })
 }
 
-pub(crate) fn verdict(text: &str, sha: Sha) -> Option<(bool, Option<RepairReason>)> {
-    let mut fields = text.split(' ');
-    let action = fields.next()?;
-    if fields.next()? != sha.as_str() {
-        return None;
-    }
-    let reason = match (action, fields.next()) {
-        ("APPROVE" | "REJECT", None) => None,
-        ("REJECT", Some("LOGIC")) => Some(RepairReason::Logic),
-        ("REJECT", Some("TESTS")) => Some(RepairReason::Tests),
-        ("REJECT", Some("SCOPE")) => Some(RepairReason::Scope),
-        ("REJECT", Some("UNREADABLE")) => Some(RepairReason::Unreadable),
-        ("REJECT", Some("OTHER")) => Some(RepairReason::Other),
-        _ => return None,
-    };
-    fields
-        .next()
-        .is_none()
-        .then_some((action == "APPROVE", reason))
-}
+pub(crate) use forgecrade_domain::review_verdict as verdict;
 
 fn module_name(module: Module) -> &'static str {
     match module {
