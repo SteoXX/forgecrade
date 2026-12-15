@@ -352,3 +352,28 @@ fn archive_restore_does_not_depend_on_the_active_sqlite_file() -> TestResult {
     assert!(database.is_dir());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = private_state(&dir)?;
+    let limits = json!({"concurrency":2,"turns":5,"durationMs":300000});
+    let seed = invoke(&root, &["seed"], None, 0)?;
+    assert_eq!(invoke(&root, &["seed"], None, 0)?, seed);
+    let plan = invoke(&root, &["plan-start"], Some(&limits), 0)?;
+    assert_eq!(plan["seed"]["limits"], limits);
+    let mut pause = json!({"run":plan["seed"]["run"],"actor":"local-reviewer","key":"bb598bee-d45d-42e5-b311-54f074effa07","action":"pause"});
+    let paused = invoke(&root, &["plan-control"], Some(&pause), 0)?;
+    assert_eq!(paused["paused"], true);
+    assert_eq!(invoke(&root, &["plan-control"], Some(&pause), 0)?, paused);
+    pause["action"] = json!("cancel");
+    invoke(&root, &["plan-control"], Some(&pause), 2)?;
+    let audit = invoke(&root, &["plan-audit"], None, 0)?;
+    assert_eq!(audit.as_array().unwrap().last().unwrap()["detail"], "pause");
+    let other = tempfile::tempdir()?;
+    let reduced = json!({"concurrency":1,"turns":1,"durationMs":300000});
+    let limited = invoke(&private_state(&other)?, &["plan-start"], Some(&reduced), 0)?;
+    assert!(limited["limit"].is_string());
+    Ok(())
+}

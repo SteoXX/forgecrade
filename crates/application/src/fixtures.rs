@@ -94,3 +94,42 @@ impl Client {
             .await
     }
 }
+
+/// Typed local maintenance requests. Each control carries its original operation key.
+pub enum InvoiceCommand {
+    /// Start or resume the local scenario, preserving any explicit limits.
+    Run(Option<invoice::Limits>),
+    /// Change the execution state.
+    Control(Control),
+    /// Consume the exact displayed gate.
+    Decide(Box<Decision>),
+}
+
+impl Client {
+    /// Execute a local maintenance command without opening unrelated workflows.
+    pub fn invoice_command_at(
+        root: &std::path::Path,
+        command: InvoiceCommand,
+    ) -> Result<Plan, AppError> {
+        use invoice::InvoiceError;
+        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let primary = receipts::database(owner.root())?;
+        let database = journal(owner.root(), &primary, &Store::open(&primary)?)?;
+        let fixture = Invoice::open(&database, &owner.root().join("invoice"))
+            .map_err(|_| AppError::Storage)?;
+        match command {
+            InvoiceCommand::Run(limits) => fixture.run(Scenario::Standard, limits),
+            InvoiceCommand::Control(control) => fixture.control(control),
+            InvoiceCommand::Decide(decision) => fixture.decide(*decision),
+        }
+        .map_err(|error| match error {
+            InvoiceError::Store(err) => err.into(),
+            InvoiceError::GitBusy => AppError::Busy,
+            InvoiceError::Conflict | InvoiceError::Plan(_) => AppError::Stale,
+            InvoiceError::ExternalRuntime | InvoiceError::UnsupportedPlatform => {
+                AppError::Unavailable
+            }
+            _ => AppError::Uncertain,
+        })
+    }
+}

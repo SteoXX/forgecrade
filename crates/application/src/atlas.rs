@@ -97,50 +97,56 @@ impl Client {
 
     /// Initialize or observe the three synthetic tasks. Never resubmit a claimed run.
     pub async fn atlas(&self) -> Result<FixtureProjection, AppError> {
-        self.blocking(|state| {
-            let root = state.owner.root();
-            let store = &mut state.store;
-            for (id, task) in [
-                ("run-048", FixtureTask::ExportOrders),
-                ("run-047", FixtureTask::ThemeTokens),
-                ("run-046", FixtureTask::VerifyCache),
-            ] {
-                let input = FixtureStart {
-                    project_id: PROJECT,
-                    run_id: id.into(),
-                    task,
-                    key: format!("start-{id}"),
-                    base_sha: "c8f73ab000000000000000000000000000000000".parse()?,
-                };
-                let run = store.fixture_request(&input, now()?)?;
-                let path = root.join(format!("atlas-demo-{id}.json"));
-                if let Some(claimed) = store.fixture_claim(&run, now()?)? {
-                    // A missing response does not imply the external write failed.
-                    let _ = submit_once(&path, &claimed);
-                }
-                let mut current = store
-                    .fixture_projection(PROJECT)?
-                    .runs
-                    .into_iter()
-                    .find(|r| r.run_id == id)
-                    .ok_or(AppError::Storage)?;
-                for _ in 0..2 {
-                    if !matches!(
-                        current.status,
-                        FixtureStatus::Running | FixtureStatus::Paused
-                    ) {
-                        break;
-                    }
-                    let resolution =
-                        store.fixture_reconcile(&current, observe(&path, &current), now()?)?;
-                    if !resolution.stale {
-                        break;
-                    }
-                    current = resolution.current;
-                }
-            }
-            Ok(store.fixture_projection(PROJECT)?)
-        })
-        .await
+        self.blocking(|state| seed(state.owner.root(), &mut state.store))
+            .await
     }
+
+    /// Initialize only the synthetic Atlas bank under the exclusive writer lease.
+    pub fn atlas_seed_at(root: &Path) -> Result<FixtureProjection, AppError> {
+        let owner = Instance::acquire(root).map_err(|_| AppError::Locked)?;
+        let mut store = Store::open(&receipts::database(owner.root())?)?;
+        seed(owner.root(), &mut store)
+    }
+}
+
+fn seed(root: &Path, store: &mut Store) -> Result<FixtureProjection, AppError> {
+    for (id, task) in [
+        ("run-048", FixtureTask::ExportOrders),
+        ("run-047", FixtureTask::ThemeTokens),
+        ("run-046", FixtureTask::VerifyCache),
+    ] {
+        let input = FixtureStart {
+            project_id: PROJECT,
+            run_id: id.into(),
+            task,
+            key: format!("start-{id}"),
+            base_sha: "c8f73ab000000000000000000000000000000000".parse()?,
+        };
+        let run = store.fixture_request(&input, now()?)?;
+        let path = root.join(format!("atlas-demo-{id}.json"));
+        if let Some(claimed) = store.fixture_claim(&run, now()?)? {
+            // A missing response does not imply the external write failed.
+            let _ = submit_once(&path, &claimed);
+        }
+        let mut current = store
+            .fixture_projection(PROJECT)?
+            .runs
+            .into_iter()
+            .find(|r| r.run_id == id)
+            .ok_or(AppError::Storage)?;
+        for _ in 0..2 {
+            if !matches!(
+                current.status,
+                FixtureStatus::Running | FixtureStatus::Paused
+            ) {
+                break;
+            }
+            let resolution = store.fixture_reconcile(&current, observe(&path, &current), now()?)?;
+            if !resolution.stale {
+                break;
+            }
+            current = resolution.current;
+        }
+    }
+    Ok(store.fixture_projection(PROJECT)?)
 }

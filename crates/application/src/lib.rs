@@ -8,6 +8,7 @@ mod archive;
 mod atlas;
 mod checks;
 mod fixtures;
+pub use fixtures::InvoiceCommand;
 mod minutes;
 mod projects;
 mod receipts;

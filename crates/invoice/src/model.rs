@@ -215,7 +215,8 @@ impl Default for Limits {
 }
 
 impl Limits {
-    pub(crate) fn validate(self) -> Result<(), PlanError> {
+    /// Reject requests outside the supported per-run budget.
+    pub fn validate(self) -> Result<(), PlanError> {
         require(
             (1..=2).contains(&self.concurrency)
                 && (1..=8).contains(&self.turns)

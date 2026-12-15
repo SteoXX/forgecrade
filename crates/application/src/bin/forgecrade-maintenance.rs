@@ -13,12 +13,15 @@ use forgecrade_application::{
     AppError, AuditEvent, Client, Digest, FixtureDecision, FixtureProject, FixtureRun,
     FixtureStatus, FixtureTask,
 };
+use forgecrade_application::{InvoiceCommand, invoice};
 use forgecrade_persistence::{BackupSummary, FixtureApproval};
 use serde::Serialize;
 
 const USAGE: &str = "ForgeCrade maintenance
 
 Usage
+  forgecrade-maintenance [--state-dir DIRECTORY] seed | plan
+  forgecrade-maintenance [--state-dir DIRECTORY] plan-start | plan-control | plan-decision < request.json
   forgecrade-maintenance [--state-dir DIRECTORY] inspect
   forgecrade-maintenance [--state-dir DIRECTORY] decision < decision.json
   forgecrade-maintenance [--state-dir DIRECTORY] plan-audit
@@ -66,6 +69,8 @@ impl Refusal {
 type Result<T> = std::result::Result<T, Refusal>;
 
 enum Operation {
+    Seed,
+    Planner(InvoiceCommand),
     Inspect,
     Decision,
     PlanAudit,
@@ -162,6 +167,7 @@ struct RestoreSummary {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Report {
+    Plan(Box<invoice::Plan>),
     Atlas(AtlasReport),
     Decision(AtlasRun),
     PlanAudit(Vec<forgecrade_application::invoice::AuditEntry>),
@@ -192,6 +198,19 @@ fn parse(args: &[OsString]) -> Result<Invocation> {
     };
     let (command, args) = args.split_first().ok_or(Refusal::InvalidInput)?;
     let operation = match (command.to_str(), args) {
+        (Some("seed"), []) => Operation::Seed,
+        (Some("plan"), []) => Operation::Planner(InvoiceCommand::Run(None)),
+        (Some("plan-start"), []) => {
+            let limits: invoice::Limits = input_from(io::stdin().lock())?;
+            limits.validate().map_err(|_| Refusal::InvalidInput)?;
+            Operation::Planner(InvoiceCommand::Run(Some(limits)))
+        }
+        (Some("plan-control"), []) => {
+            Operation::Planner(InvoiceCommand::Control(input_from(io::stdin().lock())?))
+        }
+        (Some("plan-decision"), []) => {
+            Operation::Planner(InvoiceCommand::Decide(input_from(io::stdin().lock())?))
+        }
         (Some("inspect"), []) => Operation::Inspect,
         (Some("decision"), []) => Operation::Decision,
         (Some("plan-audit"), []) => Operation::PlanAudit,
@@ -206,7 +225,7 @@ fn parse(args: &[OsString]) -> Result<Invocation> {
     Ok(Invocation::Run { root, operation })
 }
 
-fn decision_from(input: impl Read) -> Result<FixtureDecision> {
+fn input_from<T: serde::de::DeserializeOwned>(input: impl Read) -> Result<T> {
     const LIMIT: usize = 4096;
     let mut buffer = Vec::new();
     input
@@ -216,8 +235,11 @@ fn decision_from(input: impl Read) -> Result<FixtureDecision> {
     if buffer.len() > LIMIT {
         return Err(Refusal::InvalidInput);
     }
-    let decision: FixtureDecision =
-        serde_json::from_slice(&buffer).map_err(|_| Refusal::InvalidInput)?;
+    serde_json::from_slice(&buffer).map_err(|_| Refusal::InvalidInput)
+}
+
+fn decision_from(input: impl Read) -> Result<FixtureDecision> {
+    let decision: FixtureDecision = input_from(input)?;
     if decision.project_id != FixtureProject::AtlasDemo {
         return Err(Refusal::OutsideFixture);
     }
@@ -234,8 +256,15 @@ fn run(root: Option<PathBuf>, operation: Operation) -> Result<Report> {
         None => forgecrade_platform::data_root().map_err(|_| Refusal::StateUnavailable)?,
     };
     Ok(match operation {
-        Operation::Inspect => {
-            let state = Client::atlas_inspect_at(&root)?;
+        Operation::Planner(command) => {
+            Report::Plan(Box::new(Client::invoice_command_at(&root, command)?))
+        }
+        Operation::Inspect | Operation::Seed => {
+            let state = if matches!(operation, Operation::Seed) {
+                Client::atlas_seed_at(&root)?
+            } else {
+                Client::atlas_inspect_at(&root)?
+            };
             Report::Atlas(AtlasReport {
                 project_id: state.project_id,
                 runs: state.runs.into_iter().map(AtlasRun::from).collect(),
