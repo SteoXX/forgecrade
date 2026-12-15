@@ -250,7 +250,7 @@ pub async fn execute(
     if let Some(result) = existing(&journal, plan_digest, &peer).await? {
         return Ok(result);
     }
-    let Some(lease) = ownership::acquire_owner(state)? else {
+    let Some(lease) = ownership::acquire_owner(state).await? else {
         return existing(&journal, plan_digest, &peer)
             .await?
             .ok_or(Refusal::ExecutionBusy);
@@ -299,7 +299,9 @@ pub async fn execute(
     let event = Event::Authorize {
         at,
         owner: Uuid::new_v4(),
-        operator_digest: canonical_digest(&json!({ "uid": ownership::uid()?, "scope": scope }))?,
+        operator_digest: canonical_digest(
+            &json!({ "uid": blocking(ownership::uid).await?, "scope": scope }),
+        )?,
         plan_digest: plan_digest.clone(),
         peer_digest: peer,
         expires_at,
@@ -949,7 +951,7 @@ pub async fn stop(state: &Path, key: &PreviewKey) -> Result<ExecutionResult> {
 /// leaves the run paused and its original authorization consumed.
 pub async fn reconcile(state: &Path, projects: &Path, key: &PreviewKey) -> Result<ExecutionResult> {
     let journal = Journal::from_paths(state, projects, key);
-    let Some(_lease) = ownership::acquire_owner(state)? else {
+    let Some(_lease) = ownership::acquire_owner(state).await? else {
         return execution_result(key, journal.events().await?);
     };
     let history = journal.events().await?;

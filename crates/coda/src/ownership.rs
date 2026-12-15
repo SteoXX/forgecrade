@@ -81,7 +81,13 @@ pub(crate) fn uid() -> Result<u32, Refusal> {
     Err(Refusal::ExecutionUnavailable)
 }
 
-pub(crate) fn acquire_owner(state: &Path) -> Result<Option<File>, Refusal> {
+pub(crate) async fn acquire_owner(state: &Path) -> Result<Option<File>, Refusal> {
+    let state = state.to_owned();
+    tokio::task::spawn_blocking(move || acquire_sync(&state))
+        .await
+        .map_err(|_| Refusal::ExecutionUnavailable)?
+}
+fn acquire_sync(state: &Path) -> Result<Option<File>, Refusal> {
     #[cfg(target_os = "linux")]
     return linux::acquire_owner(state);
 
@@ -95,7 +101,9 @@ pub(crate) fn acquire_owner(state: &Path) -> Result<Option<File>, Refusal> {
 pub(crate) async fn host_qa(cancel: &CancellationToken) -> Result<File, Refusal> {
     #[cfg(target_os = "linux")]
     {
-        let file = linux::host_lock()?;
+        let file = tokio::task::spawn_blocking(linux::host_lock)
+            .await
+            .map_err(|_| Refusal::ExecutionUnavailable)??;
         loop {
             if cancel.is_cancelled() {
                 return Err(Refusal::ExecutionUnavailable);

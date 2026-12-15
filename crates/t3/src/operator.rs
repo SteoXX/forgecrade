@@ -91,7 +91,11 @@ impl OfflineCheck {
     ) -> Result<Self, OfflineFailure> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let sidecar = linux::sibling_sidecar()?;
+            let sidecar = tokio::task::spawn_blocking(linux::sibling_sidecar)
+                .await
+                .map_err(|_| {
+                    OfflineFailure::new(OfflineStage::Sidecar, "sibling-sidecar-unavailable")
+                })??;
             let staged = crate::bundle::PreparedFiles::stage(bundle, sidecar, cancellation)
                 .await
                 .map_err(linux::bundle_failure)?;
