@@ -1876,6 +1876,64 @@ async fn desktop_invoice_reject_recovers_archive_before_and_after_decision()
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
+async fn desktop_invoice_archive_preserves_first_commit_and_both_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use forgecrade_invoice::{Control, ControlAction, Limits, Status};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("state");
+    let client = Client::open_at(root.clone()).await?;
+    let area = root.join("invoice");
+    let checkpoint = area.join("net-1.verified");
+    fs::create_dir_all(&checkpoint)?;
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
+    let held = client
+        .invoice_offline(
+            bundle.into(),
+            Limits {
+                concurrency: 2,
+                turns: 4,
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or("plan")?;
+    assert_eq!(held.status, Status::Reserved);
+    assert_eq!(
+        (held.turns, held.reviews.len(), held.pending.len()),
+        (2, 0, 2)
+    );
+    assert!(held.lease.is_none() && held.gate.is_none());
+    fs::remove_dir(checkpoint)?;
+    let commit = git(&area.join("net-1"), &["rev-parse", "HEAD"]);
+    assert_ne!(commit, held.seed.base_sha.to_string());
+    client
+        .invoice_control(Control::new(held.seed.run, ControlAction::Cancel))
+        .await?;
+    drop(client);
+    let owner = Client::open_at(root.clone()).await?;
+    let stopped = owner.invoice_snapshot().await?.ok_or("plan")?;
+    assert_eq!(stopped.status, Status::Cancelled);
+    let snapshot = owner.archive_capture().await?;
+    let copy = owner.archive_restore(snapshot.digest).await?;
+    assert_eq!((copy.receipts, copy.unresolved), (2, 1));
+    let restored = root.join("restored").join(copy.folder);
+    let records: serde_json::Value =
+        serde_json::from_slice(&fs::read(restored.join("records.json"))?)?;
+    assert_eq!(
+        records["partialInvoice"][0]["outcome"]["confirmed"]["revision"]["sha"],
+        commit
+    );
+    assert!(matches!(
+        Client::open_at(restored).await,
+        Err(AppError::HistoricalState)
+    ));
+    assert_eq!(owner.invoice_snapshot().await?, Some(stopped));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned T3 0.1.16, adjacent sidecar and Linux sandbox"]
 async fn desktop_invoice_terminal_and_partial_evidence() -> Result<(), Box<dyn std::error::Error>> {
     use forgecrade_invoice::{Control, ControlAction, Limits, Status};
     let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").ok_or("bundle")?;
@@ -1925,9 +1983,35 @@ async fn desktop_invoice_terminal_and_partial_evidence() -> Result<(), Box<dyn s
         let original = fs::read(&lost)?;
         if partial {
             assert!(done.paused && done.reviews.is_empty());
+            let attestation = lost.with_extension("attestation");
+            let saved = fs::read(&attestation)?;
+            fs::remove_file(&attestation)?;
             assert!(matches!(
                 client.archive_capture().await,
                 Err(AppError::InvalidArchiveEvidence)
+            ));
+            // The grant alone is unresolved. A copy may retain it as history
+            // but must never promote it to a completed turn.
+            fs::remove_file(&lost)?;
+            let uncertain = client.archive_capture().await?;
+            let copy = client.archive_restore(uncertain.digest).await?;
+            assert_eq!((copy.receipts, copy.unresolved), (0, 1));
+            let folder = root.join("restored").join(copy.folder);
+            let records: serde_json::Value =
+                serde_json::from_slice(&fs::read(folder.join("records.json"))?)?;
+            assert_eq!(records["partialInvoice"][0]["outcome"], "unconfirmed");
+            assert!(matches!(
+                Client::open_at(folder).await,
+                Err(AppError::HistoricalState)
+            ));
+            fs::write(&lost, &original)?;
+            fs::write(attestation, saved)?;
+            let backup = client.archive_capture().await?;
+            let copy = client.archive_restore(backup.digest).await?;
+            assert_eq!((copy.receipts, copy.unresolved), (1, 1));
+            assert!(matches!(
+                Client::open_at(root.join("restored").join(copy.folder)).await,
+                Err(AppError::HistoricalState)
             ));
         } else {
             assert_eq!(done.status, Status::BudgetExhausted);
@@ -1947,20 +2031,30 @@ async fn desktop_invoice_terminal_and_partial_evidence() -> Result<(), Box<dyn s
                 .count(),
             1
         );
-        if partial {
-            assert!(matches!(
-                reopened.archive_capture().await,
-                Err(AppError::InvalidArchiveEvidence)
-            ));
+        let owner = if partial {
+            let run = reopened.invoice_snapshot().await?.ok_or("plan")?.seed.run;
+            reopened
+                .invoice_control(Control::new(run, ControlAction::Cancel))
+                .await?;
+            drop(reopened);
+            let owner = Client::open_at(root.clone()).await?;
+            let stopped = owner.invoice_snapshot().await?.ok_or("plan")?;
+            assert_eq!(stopped.status, Status::Cancelled);
+            assert_eq!(stopped.turns, 1);
+            assert!(stopped.lease.is_none());
+            owner
         } else {
-            let backup = reopened.archive_capture().await?;
-            let copy = reopened.archive_restore(backup.digest).await?;
-            assert_eq!(copy.receipts, 1);
-            assert!(matches!(
-                Client::open_at(root.join("restored").join(copy.folder)).await,
-                Err(AppError::HistoricalState)
-            ));
-        }
+            reopened
+        };
+        let backup = owner.archive_capture().await?;
+        let copy = owner.archive_restore(backup.digest).await?;
+        assert_eq!(copy.receipts, 1);
+        assert_eq!(copy.unresolved, usize::from(partial));
+        assert_eq!(fs::read(&lost)?, original);
+        assert!(matches!(
+            Client::open_at(root.join("restored").join(copy.folder)).await,
+            Err(AppError::HistoricalState)
+        ));
     }
     Ok(())
 }

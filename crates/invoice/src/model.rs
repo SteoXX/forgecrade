@@ -254,7 +254,8 @@ pub struct Seed {
 }
 
 impl Seed {
-    pub(crate) fn expected(&self, task: Module) -> u16 {
+    /// Expected arithmetic result for this exact seed and module.
+    pub fn expected(&self, task: Module) -> u16 {
         let Some(inputs) = self.inputs else {
             return task.expected();
         };

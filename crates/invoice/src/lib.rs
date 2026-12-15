@@ -13,12 +13,41 @@ pub use model::{
     ActiveLease, Actor, Approval, ApprovalAction, AuditCommand, AuditDecision, AuditEntry,
     AuditReason, BudgetLimit, CandidateReview, Choice, Control, ControlAction, DashboardAction,
     DashboardCommand, Decision, Destination, EventKind, Graph, Hold, Job, Lease, Limits, Module,
-    Node, Oid, Plan, PlanError, PlanEvent, Risk, Runtime, Scenario, Seed, Source, Status,
+    Node, Oid, Plan, PlanError, PlanEvent, Review, Risk, Runtime, Scenario, Seed, Source, Status,
     StopReason, Turn, Vote, replay,
 };
 pub use planner::{Invoice, InvoiceError};
 
 impl Plan {
+    /// Observe the original input and any completed Git effect for an
+    /// unaggregated reservation. No lease, checkout or ref is created.
+    ///
+    /// # Errors
+    /// Refuses a foreign checkout, changed job or unrelated commit.
+    pub fn partial_revision(
+        &self,
+        area: &std::path::Path,
+        job: &Job,
+        input: Oid,
+    ) -> Result<Option<Review>, InvoiceError> {
+        if self.lease.is_some()
+            || !self.pending.contains(job)
+            || self.seed.runtime != Some(Runtime::T3)
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        let repo = repository::Repository::new(area)?;
+        repo.verify_input(job, input)?;
+        if repo.head(job)? == input {
+            return Ok(None);
+        }
+        let review = repo.review(self, job)?;
+        if !review.passed()? || repo.parent(review.sha)? != input {
+            return Err(InvoiceError::Conflict);
+        }
+        Ok(Some(review))
+    }
+
     /// Reconstruct one scoped job from its charged reservation.
     ///
     /// # Errors

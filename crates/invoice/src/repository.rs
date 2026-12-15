@@ -553,7 +553,6 @@ impl Repository {
         self.root.join(job.name())
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn parent(&self, sha: Oid) -> Result<Oid> {
         oid(&read(
             &self.path,

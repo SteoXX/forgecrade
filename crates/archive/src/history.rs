@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::minutes::{Minutes, NativeMinutes, read_minutes, read_native};
 use crate::{ArchiveError, Result, read_json};
 
+#[path = "partial.rs"]
+mod partial;
+
 const INVOICE_REF: &str = "refs/forgecrade/private/invoice";
 const PILOT_BASE: &str = "c9b654a8df01c7da6187ff3d49b3f9a807c4833f";
 
@@ -31,6 +34,12 @@ pub(crate) struct ArchiveRecords {
     pub native_minutes: Option<NativeMinutes>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposals: Vec<forgecrade_domain::TurnEvidence>,
+    #[serde(
+        default,
+        rename = "partialInvoice",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    partial_invoice: Vec<partial::Role>,
     pub held: Vec<Held>,
     pub receipts: Vec<Receipt>,
 }
@@ -306,6 +315,7 @@ pub(crate) fn records_for_capture(root: &Path) -> Result<ArchiveRecords> {
         minutes,
         native_minutes,
         proposals: Vec::new(),
+        partial_invoice: Vec::new(),
         held: Vec::new(),
         receipts: Vec::new(),
     })
@@ -366,10 +376,12 @@ pub(crate) fn derive(
     if let Some(plan) = &inventory.invoice {
         let mut history = History::new("invoice".into(), plan.seed.base_sha.to_string())?;
         let first = evidence.next_receipt;
+        let partial =
+            partial::derive(&mut evidence, &mut history, plan, &inventory.invoice_events)?;
         if let Some(root) = evidence.source
             && plan.seed.runtime.is_some()
         {
-            ensure_invoice_inventory(&root.join("invoice"), plan)?;
+            ensure_invoice_inventory(&root.join("invoice"), plan, &partial)?;
         }
         for review in &plan.reviews {
             history.tip(review.sha);
@@ -421,7 +433,8 @@ pub(crate) fn derive(
         if let Some(commit) = plan.integrated_sha {
             history.reference(INVOICE_REF.into(), commit, RefEvidence::Exact);
         }
-        if plan.paused
+        if !partial.is_empty()
+            || plan.paused
             || matches!(
                 plan.status,
                 Status::Reserved | Status::Running | Status::Approved | Status::Cancelling
@@ -616,7 +629,8 @@ pub(crate) fn derive(
             repositories.push(history);
         }
     }
-    if proposals != evidence.records.proposals.len()
+    if (inventory.invoice.is_none() && !evidence.records.partial_invoice.is_empty())
+        || proposals != evidence.records.proposals.len()
         || evidence.records.receipts.len() != evidence.next_receipt
         || evidence.records.held.len() != evidence.held
         || evidence.records.held.len() > 128
@@ -635,10 +649,12 @@ pub(crate) fn derive(
 
 pub(crate) use forgecrade_domain::review_verdict as verdict;
 
-// V2 can only represent correlated journal turns. Never certify a snapshot
-// that would discard a private claim, receipt or commit from a partial wave.
-fn ensure_invoice_inventory(area: &Path, plan: &Plan) -> Result<()> {
-    let mut roles = std::collections::BTreeSet::new();
+// Every file must belong to a journal turn or a validated inert partial role.
+fn ensure_invoice_inventory(area: &Path, plan: &Plan, partial: &[String]) -> Result<()> {
+    let mut roles = partial
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     for review in &plan.reviews {
         if review.turn.is_some() {
             roles.insert(format!("{}-{}", module_name(review.task), review.attempt));
@@ -678,7 +694,10 @@ fn ensure_invoice_inventory(area: &Path, plan: &Plan) -> Result<()> {
             if !roles.contains(role) {
                 return Err(ArchiveError::Invalid("unaggregated Invoice evidence"));
             }
-            if ext == "invoice" && !crate::present(&path.with_extension("attestation"))? {
+            if ext == "invoice"
+                && !partial.iter().any(|r| r == role)
+                && !crate::present(&path.with_extension("attestation"))?
+            {
                 return Err(ArchiveError::Invalid("missing Invoice attestation"));
             }
         }
@@ -764,6 +783,7 @@ fn archived_auditor_veto_retains_every_typed_reason_on_restore() {
             minutes: None,
             native_minutes: None,
             proposals: vec![],
+            partial_invoice: vec![],
             held: vec![],
             receipts: vec![],
         };
