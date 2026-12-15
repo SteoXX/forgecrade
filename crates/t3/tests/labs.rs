@@ -124,7 +124,11 @@ mod cases {
                 None,
             )
             .unwrap();
-        let terminal = wire(&show(CANCEL, "cancelled", None));
+        let mut projection = show(CANCEL, "cancelled", None);
+        projection["steps"].as_array_mut().unwrap().push(json!({
+            "name": "review", "status": "failed", "attempts": 1,
+        }));
+        let terminal = wire(&projection);
         assert_eq!(
             scope
                 .observe(&listing(CANCEL), &terminal, b"[]", Some(&before))
@@ -141,6 +145,58 @@ mod cases {
         assert!(
             prior_review
                 .observe(&listing(CANCEL), &terminal, b"[]", None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pinned_live_projection_accepts_one_wait_step_in_its_bound_state() {
+        let scope = LabsScope::new(FixtureKind::Review, THREAD, REVIEW).unwrap();
+        let mut pending = show(REVIEW, "waiting", None);
+        pending["steps"].as_array_mut().unwrap().push(json!({
+            "name": "review", "status": "running", "attempts": 1,
+        }));
+        let checkpoint = scope
+            .observe(&listing(REVIEW), &wire(&pending), &asks(REVIEW), None)
+            .unwrap();
+        assert_eq!(checkpoint.state(), LabsState::Waiting);
+        pending["steps"][1]["attempts"] = json!(2);
+        assert!(
+            scope
+                .observe(
+                    &listing(REVIEW),
+                    &wire(&pending),
+                    &asks(REVIEW),
+                    Some(&checkpoint)
+                )
+                .is_err()
+        );
+        pending["steps"][1] = json!({"name":"review","status":"completed","attempts":1});
+        assert!(
+            scope
+                .observe(
+                    &listing(REVIEW),
+                    &wire(&pending),
+                    &asks(REVIEW),
+                    Some(&checkpoint)
+                )
+                .is_err()
+        );
+        pending["run"]["status"] = json!("completed");
+        pending["run"]["result"] = json!({"evidence":THREAD,"approved":true});
+        assert_eq!(
+            scope
+                .observe(&listing(REVIEW), &wire(&pending), b"[]", Some(&checkpoint))
+                .unwrap()
+                .state(),
+            LabsState::Completed,
+        );
+        pending["steps"].as_array_mut().unwrap().push(json!({
+            "name": "review", "status": "completed", "attempts": 1,
+        }));
+        assert!(
+            scope
+                .observe(&listing(REVIEW), &wire(&pending), b"[]", Some(&checkpoint))
                 .is_err()
         );
     }

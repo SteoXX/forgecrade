@@ -213,14 +213,23 @@ impl LabsScope {
         if row.run_id != self.run_id || report.run.run_id != self.run_id {
             return Err(ProviderError::Conflict);
         }
-        let [step] = report.steps.as_slice() else {
+        let Some((step, following)) = report.steps.split_first() else {
             return Err(ProviderError::Conflict);
         };
-        if step.get("name").and_then(serde_json::Value::as_str) != Some("snapshot")
-            || step.get("status").and_then(serde_json::Value::as_str) != Some("completed")
-            || step.get("attempts").and_then(serde_json::Value::as_u64) != Some(1)
-        {
+        if !is_step(step, "snapshot", "completed") {
             return Err(ProviderError::Conflict);
+        }
+        // The live pinned CLI projects ask() as a second step. Older archived
+        // smoke evidence included only the isolated snapshot checkpoint.
+        let review_status = match report.run.status {
+            LabsState::Waiting => "running",
+            LabsState::Completed | LabsState::Stopped => "completed",
+            LabsState::Cancelled => "failed",
+        };
+        match following {
+            [] => {}
+            [review] if is_step(review, "review", review_status) => {}
+            _ => return Err(ProviderError::Conflict),
         }
         let valid = match (
             report.run.status,
@@ -248,6 +257,12 @@ impl LabsScope {
             state: report.run.status,
         })
     }
+}
+
+fn is_step(step: &BTreeMap<String, serde_json::Value>, name: &str, status: &str) -> bool {
+    step.get("name").and_then(serde_json::Value::as_str) == Some(name)
+        && step.get("status").and_then(serde_json::Value::as_str) == Some(status)
+        && step.get("attempts").and_then(serde_json::Value::as_u64) == Some(1)
 }
 
 #[derive(Deserialize)]

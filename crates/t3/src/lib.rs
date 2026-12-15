@@ -475,3 +475,8 @@ mod fixture;
 mod offline;
 #[cfg(target_os = "linux")]
 pub use offline::{OfflineT3Session, offline_sidecar};
+
+#[cfg(test)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../tests/support/labs_runtime.rs"]
+mod labs_runtime_tests;

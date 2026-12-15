@@ -28,6 +28,19 @@ FORGECRADE_TEST_T3_BUNDLE=/absolute/path/to/verified/t3-bundle \
 
 The optional integrations covered native T3 process startup, public CLI discovery, Invoice dispatch and recovery after receipt loss, terminal cancellation, one owner through concurrent startup and runtime reaping, and M2 artifact recovery after restart. The default suite also covers lease loss, duplicate run ownership, scope mismatch, partially written receipts, read-only snapshot inspection and Labs checkpoint consistency. The shared [scope corpus](tests/data/bridge-scope.json) compared 12 synthetic requests with the legacy `request_scope` contract. Both implementations accepted 2 and refused 10. Separate Rust tests cover stronger refusal rules, including lease expiry and attempts to send a second turn. No provider credentials or real inference were used.
 
+## M0 Labs contract test
+
+A separate Linux x86-64 integration test exercises the original review and cancellation workflow on the real pinned T3 CLI. It checks that Labs starts disabled and then enables it in disposable test state. The original workflow is kept as [test data](tests/data/LABS-FIXTURE.md). T3 alone evaluates its DSL. This test does not enable Labs in ForgeCrade or package the workflow.
+
+```sh
+cargo build --locked -p forgecrade-t3 --bins
+FORGECRADE_TEST_T3_BUNDLE=/absolute/path/to/verified/t3-bundle \
+  cargo test --locked -p forgecrade-t3 --lib \
+    labs_runtime_tests::pinned_m0_labs_review_and_cancellation -- --ignored
+```
+
+The test verifies the unchanged question and checkpoint across restart, one run for the same start key, the explicit synthetic answer, and terminal cancellation of a separate waiting run. It confirms the original synthetic evidence and thread remain unchanged. The Labs worker shares no home, broker or external network access. The pinned CLI reports the question as a second step, including a failed wait step when its run is cancelled. Older archived responses with only the snapshot step remain readable.
+
 ## Operator smoke test
 
 Run this command on Linux x86-64 with Git, Bubblewrap and the official T3 Code 0.1.16 Linux x64 bundle extracted into a directory. The command locates `forgecrade-t3-sidecar` alongside itself and copies it with the required files from the pinned T3 bundle to private temporary storage. It verifies the staged runtime executable, bundled libatomic, loopback readiness document, resource monitor and Node module tree against the qualified release. The runtime starts from the same read-only copy after restart and never mounts the supplied directory directly. Leave several hundred MiB available under `/tmp` for the diagnostic copy. The application does not supply or download T3. For an unpackaged build, use `cargo build --locked -p forgecrade-t3 --bins` and invoke the binary from Cargo's output directory.
