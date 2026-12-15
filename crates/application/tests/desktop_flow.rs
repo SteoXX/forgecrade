@@ -481,7 +481,11 @@ async fn atlas_reconciles_partial_and_missing_responses_without_new_effects() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("state");
     let client = Client::open_at(root.clone()).await.unwrap();
+    let empty = client.atlas_workspace().await.unwrap();
+    assert!(empty.runs.is_empty() && empty.events.is_empty());
+    assert!(!root.join("atlas-demo-run-048.json").exists());
     let first = client.atlas().await.unwrap();
+    assert_eq!(client.atlas_workspace().await.unwrap(), first);
     assert_eq!(
         first.runs.iter().map(|r| r.status).collect::<Vec<_>>(),
         [
@@ -494,6 +498,7 @@ async fn atlas_reconciles_partial_and_missing_responses_without_new_effects() {
     fs::remove_file(&path).unwrap();
     drop(client);
     let reopened = Client::open_at(root).await.unwrap();
+    assert_eq!(reopened.atlas_workspace().await.unwrap(), first);
     assert_eq!(reopened.atlas().await.unwrap(), first);
     assert!(!path.exists());
 }

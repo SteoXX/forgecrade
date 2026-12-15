@@ -89,6 +89,12 @@ impl Client {
         Ok(Store::open(&database)?.fixture_decide(&decision, now()?)?)
     }
 
+    /// Read the current Atlas workspace without initializing or reconciling runs.
+    pub async fn atlas_workspace(&self) -> Result<FixtureProjection, AppError> {
+        self.blocking(|state| Ok(state.store.fixture_projection(PROJECT)?))
+            .await
+    }
+
     /// Initialize or observe the three synthetic tasks. Never resubmit a claimed run.
     pub async fn atlas(&self) -> Result<FixtureProjection, AppError> {
         self.blocking(|state| {
