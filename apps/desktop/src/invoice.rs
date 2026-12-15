@@ -410,10 +410,12 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
     let clear_to_approve = bound_diff.is_some_and(|(_, result)| matches!(result, Ok(Some(_))));
     let history = log.read();
     let (label, tone) = plan_status(plan);
-    let controls_available = matches!(
-        plan.status,
-        Status::Running | Status::Reserved | Status::Cancelling | Status::AwaitingApproval
-    );
+    let local = plan.seed.runtime.is_none();
+    let controls_available = local
+        && matches!(
+            plan.status,
+            Status::Running | Status::Reserved | Status::Cancelling | Status::AwaitingApproval
+        );
     let run = plan.seed.run;
     let scenario = plan.seed.scenario;
     let pause_action = if plan.paused {
@@ -429,7 +431,8 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
     rsx! {
         div { class: "between",
             div {
-                div { class: "eyebrow muted", "Invoice Toy / Worker locali" }
+                div { class: "eyebrow muted", if local {"Invoice Toy / Worker locali"} else {"Invoice Toy / T3"} }
+                if !local {p {role:"status", "Piano T3 in sola lettura. Esecuzione e decisioni richiedono un adapter qualificato."}}
                 h2 { "Calcolo della fattura" }
             }
             Badge { label, tone }
@@ -451,11 +454,8 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                         {
                             let name = module_name(node.id);
                             let review = plan.reviews.iter().rev().find(|r| r.task == node.id);
-                            let (module_label, module_tone) = match review {
-                                Some(proof) if proof.scope.pass && proof.arithmetic.pass => ("Verificato", "positive"),
-                                Some(_) => ("Controlli non superati", "warning"),
-                                None => ("In attesa", "muted"),
-                            };
+                            let job=plan.pending.iter().find(|job|job.task==node.id);
+                            let (module_label,module_tone)=module_status(plan.status,job.map(|j|j.attempt),review.map(|r|(r.attempt,r.scope.pass && r.arithmetic.pass)));
                             rsx! {
                                 li { key: "{name}",
                                     code { "{name}" }
@@ -548,12 +548,12 @@ fn render_plan(plan: &Plan, panel: Panel) -> Element {
                 }
             }
         }
-        if plan.status == Status::Approved && !pending {
+        if local && plan.status == Status::Approved && !pending {
             button { r#type: "button", class: "btn outline action-start", disabled: control_pending,
                 onclick: move |_| submit.call(Action::Reconcile), "Verifica consegna"
             }
         }
-        if let Some(gate) = &plan.gate {
+        if local && let Some(gate) = &plan.gate {
             Gate {
                 gate: gate.clone(),
                 enabled: !plan.paused && !pending && !control_pending && supported && plan.status == Status::AwaitingApproval,
@@ -636,6 +636,30 @@ fn Gate(
     }
 }
 
+fn module_status(
+    status: Status,
+    pending: Option<u8>,
+    review: Option<(u8, bool)>,
+) -> (String, &'static str) {
+    if let Some(attempt) = pending {
+        let (label, tone) = match status {
+            Status::Cancelled => ("Annullato", "muted"),
+            Status::Cancelling => ("Annullamento in corso", "warning"),
+            Status::Reserved => ("Prenotato", "blue"),
+            _ => ("Senza conferma", "warning"),
+        };
+        return (format!("{label} · tentativo {attempt}"), tone);
+    }
+    match review {
+        Some((n, true)) => (format!("Verificato · tentativo {n}"), "positive"),
+        Some((n, false)) => (format!("Controlli non superati · tentativo {n}"), "warning"),
+        None if matches!(status, Status::Cancelled | Status::Cancelling) => {
+            ("Non avviato".into(), "muted")
+        }
+        None => ("In attesa".into(), "muted"),
+    }
+}
+
 const fn module_name(module: Module) -> &'static str {
     match module {
         Module::Net => "net",
@@ -714,6 +738,26 @@ mod inbox_tests {
         assert_eq!(status, Some(Status::AwaitingApproval));
         assert!(!refresh.current(3, 1));
         assert!(!run.current(4, 2));
+    }
+
+    #[test]
+    fn reservations_supersede_prior_attempts_but_keep_completed_results() {
+        assert_eq!(
+            super::module_status(Status::Reserved, Some(2), Some((1, false))).0,
+            "Prenotato · tentativo 2"
+        );
+        assert_eq!(
+            super::module_status(Status::Cancelled, Some(1), None).0,
+            "Annullato · tentativo 1"
+        );
+        assert_eq!(
+            super::module_status(Status::Cancelled, None, Some((1, true))).0,
+            "Verificato · tentativo 1"
+        );
+        assert_eq!(
+            super::module_status(Status::Cancelled, None, None).0,
+            "Non avviato"
+        );
     }
 
     #[test]
