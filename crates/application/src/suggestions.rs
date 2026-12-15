@@ -450,10 +450,9 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    fn pending(
+    fn ready(
         session: &mut Session,
-        at: u64,
-    ) -> Result<(Digest, ProjectId, RunId, Reservation), Box<dyn std::error::Error>> {
+    ) -> Result<(Digest, ProjectId, RunId, Sha), Box<dyn std::error::Error>> {
         let root = Digest::from_bytes([7; 32]);
         let entry = session.store.register_project(
             root,
@@ -491,6 +490,72 @@ mod tests {
         store.append_project_event(root, &configure, 2)?;
         let view = store.append_project_event(root, &start, 3)?.into_value();
         let run = &view.runs[0];
+        Ok((root, project, run.id, sha))
+    }
+
+    #[tokio::test]
+    async fn saturated_checks_accept_only_exact_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let client = Client::open_at(temp.path().join("state")).await?;
+        let (scope, run) = {
+            let mut session = client.session.lock().map_err(|_| "lock")?;
+            let (root, project, run, sha) = ready(&mut session)?;
+            let scope = CommandScope {
+                project,
+                key: OperationId::new(),
+                version: 3,
+            };
+            session.store.append_project_event(
+                root,
+                &ProjectAction::Authorize {
+                    scope,
+                    run,
+                    sha,
+                    profile: CheckProfile::Test,
+                },
+                4,
+            )?;
+            session.selected = Some(project);
+            (scope, run)
+        };
+        let _busy = client
+            .checks
+            .try_acquire_many(u32::try_from(STANDALONE_CHECKS)?)?;
+        let next = CommandScope {
+            key: OperationId::new(),
+            version: 4,
+            ..scope
+        };
+        let (replay, other) = tokio::join!(
+            client.execute_intent(scope, Command::Authorize(run)),
+            client.execute_intent(next, Command::Authorize(run))
+        );
+        assert!(matches!(other, Err(AppError::Busy)));
+        assert_eq!(replay?.selected.ok_or("selection")?.version, 4);
+        assert!(matches!(
+            client
+                .execute_intent(scope, Command::Authorize(RunId::new()))
+                .await,
+            Err(AppError::Stale)
+        ));
+        Ok(())
+    }
+
+    fn pending(
+        session: &mut Session,
+        at: u64,
+    ) -> Result<(Digest, ProjectId, RunId, Reservation), Box<dyn std::error::Error>> {
+        let (root, project, run_id, sha) = ready(session)?;
+        let store = &mut session.store;
+        let entry = store.projects()?.remove(0);
+        let view = store.read_project(root, project)?;
+        let run = &view.runs[0];
+        assert_eq!(run.id, run_id);
+        let scope = |version| CommandScope {
+            project,
+            key: OperationId::new(),
+            version,
+        };
         let version = PlanningVersion::Two;
         let mut action = ProjectAction::Suggest {
             scope: scope(3),
