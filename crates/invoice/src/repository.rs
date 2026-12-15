@@ -689,7 +689,9 @@ impl Repository {
         let parent = self.head(job)?;
         self.verify_input(job, parent)?;
         let path = self.checkout(job);
-        verified(value <= 999)?;
+        verified(
+            value <= 999 && (plan.seed.runtime.is_none() || plan.seed.expected(job.task) == value),
+        )?;
         let name = file(plan, job.task);
         let output = path.join(name);
         let bytes = format!("{value}\n");
@@ -731,27 +733,39 @@ impl Repository {
                 return Ok(());
             }
             verified(status.bytes == format!("{unstaged} {name}\n").as_bytes())?;
-        } else if job.attempt == 2 {
-            let prior = object(&self.path, &format!("{parent}:{name}"), "blob")?.1;
-            verified(get_file(&output, 4)? == prior)?;
-            guard()?;
-            if prior == bytes.as_bytes() {
-                self.shell(&path, &["commit", "--allow-empty", "-qm", &message])?;
-                return Ok(());
-            }
-            OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(output)?
-                .write_all(bytes.as_bytes())?;
         } else {
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(output)?
-                .write_all(bytes.as_bytes())?;
+            let prior = if job.attempt == 2 {
+                let prior = object(&self.path, &format!("{parent}:{name}"), "blob")?.1;
+                verified(get_file(&output, 4)? == prior)?;
+                if prior == bytes.as_bytes() {
+                    guard()?;
+                    self.shell(&path, &["commit", "--allow-empty", "-qm", &message])?;
+                    return Ok(());
+                }
+                Some(prior)
+            } else {
+                None
+            };
+            // Stage outside the checkout, on its filesystem. A crash can leave
+            // private scratch bytes but never a partially installed target.
+            let mut staged = tempfile::NamedTempFile::new_in(&self.root)?;
+            staged.write_all(bytes.as_bytes())?;
+            staged.as_file().sync_all()?;
+            let _owner = self.idle_guard()?;
+            verified(self.head(job)? == parent && clean(&path)?)?;
+            guard()?;
+            if let Some(prior) = prior {
+                verified(get_file(&output, 4)? == prior)?;
+                staged.persist(&output).map_err(|e| e.error)?;
+            } else {
+                verified(missing(&output)?)?;
+                staged.persist_noclobber(&output).map_err(|e| e.error)?;
+            }
+            #[cfg(unix)]
+            File::open(&path)?.sync_all()?;
         }
         guard()?;
+        verified(get_file(&output, 4)? == bytes.as_bytes())?;
         self.shell(&path, &["add", "--", name])?;
         guard()?;
         self.shell(&path, &["commit", "-qm", &message])?;

@@ -1474,7 +1474,7 @@ mod tests {
 
     #[test]
     fn exact_write_and_staged_index_recover_one_commit_on_original_charge() {
-        for cut in [2, 3] {
+        for cut in [2, 3, 4] {
             let dir = tempfile::tempdir().unwrap();
             let engine = Invoice::open(&dir.path().join("db"), dir.path()).unwrap();
             let seed = engine
@@ -1515,6 +1515,19 @@ mod tests {
             assert!(matches!(interrupted, Err(InvoiceError::LeaseLost)));
             let recovered = engine.repo().unwrap();
             assert_eq!(recovered.head(job).unwrap(), parent);
+            let output = dir.path().join(job.name()).join("net.txt");
+            if cut == 2 {
+                assert!(!output.exists());
+                std::fs::write(&output, b"").unwrap();
+                assert!(recovered.commit(&plan, job, value, &|| Ok(())).is_err());
+                assert_eq!(std::fs::read(&output).unwrap(), b"");
+                std::fs::remove_file(output).unwrap();
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(output).unwrap(),
+                    format!("{value}\n")
+                );
+            }
             assert!(recovered.commit(&plan, job, value + 1, &|| Ok(())).is_err());
             recovered.commit(&plan, job, value, &|| Ok(())).unwrap();
             let proof = recovered.review(&plan, job).unwrap();
