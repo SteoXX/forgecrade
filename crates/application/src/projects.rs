@@ -243,6 +243,32 @@ impl Session {
         })
     }
 
+    // The pinned bundle contents are verified on first use. Retain the identity
+    // of the operator's selection without persisting an extra plaintext path.
+    fn offline_input(
+        &self,
+        scope: CommandScope,
+        command: &Command,
+        recorded: bool,
+    ) -> Result<(), AppError> {
+        use sha2::{Digest as _, Sha256};
+        let Command::SuggestOffline(..) = command else {
+            return Ok(());
+        };
+        let path = self
+            .owner
+            .root()
+            .join(format!("t3-input-{}-{}.json", scope.project, scope.key));
+        let input = serde_json::to_vec(&(scope, command, forgecrade_t3::QUALIFIED_T3_VERSION))
+            .map_err(|_| AppError::Stale)?;
+        let identity = Digest::from_bytes(Sha256::digest(input).into());
+        match receipts::read::<Digest>(&path, 256)? {
+            Some(original) if original == identity => Ok(()),
+            None if !recorded => receipts::write(&path, &identity),
+            _ => Err(AppError::Stale),
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         scope: CommandScope,
@@ -258,18 +284,20 @@ impl Session {
             .find(|e| e.id == scope.project)
             .ok_or(AppError::Stale)?;
         let root = entry.root.ok_or(AppError::Git)?;
-        let repo = self.repo(&entry)?;
-        let project = self.store.read_project(root, scope.project)?;
         if let Some(recorded) = self.store.project_request(scope.project, scope.key)? {
             return if recorded.scope() == Some(scope) && repeats(&command, &recorded) {
+                self.offline_input(scope, &command, true)?;
                 Ok(Prepared::Recorded)
             } else {
                 Err(AppError::Stale)
             };
         }
+        let project = self.store.read_project(root, scope.project)?;
         if project.version != scope.version && !matches!(command, Command::Pause(_)) {
             return Err(AppError::Stale);
         }
+        let repo = self.repo(&entry)?;
+        self.offline_input(scope, &command, false)?;
         let action = match command {
             Command::Configure(profile) => ProjectAction::Configure { scope, profile },
             Command::Reset => ProjectAction::Reset { scope },

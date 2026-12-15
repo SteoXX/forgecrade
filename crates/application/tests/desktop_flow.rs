@@ -1475,3 +1475,36 @@ async fn cancelled_t3_accepts_only_its_late_receipt_across_two_reopens() {
         assert_eq!(events, planning_journal(&root));
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn offline_replay_checks_bundle_choice_before_reopening_moved_checkout() {
+    let fixture = PlanningFixture::new().await;
+    let intent = scope(&fixture.request);
+    let id = fixture.request.runs[0].id;
+    let original = Command::SuggestOffline(id, fixture.root.join("unavailable-bundle"));
+    let response = fixture
+        .client
+        .execute_intent(intent, original.clone())
+        .await
+        .unwrap();
+    let before = fixture.journal();
+    fs::rename(&fixture.source, fixture.source.with_file_name("Moved")).unwrap();
+    let replayed = fixture
+        .client
+        .execute_intent(intent, original)
+        .await
+        .unwrap();
+    assert_eq!(response.selected, replayed.selected);
+    assert!(matches!(
+        fixture
+            .client
+            .execute_intent(
+                intent,
+                Command::SuggestOffline(id, fixture.root.join("different"))
+            )
+            .await,
+        Err(AppError::Stale)
+    ));
+    assert_eq!(before, fixture.journal());
+}
