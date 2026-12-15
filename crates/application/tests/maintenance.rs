@@ -43,23 +43,26 @@ fn invoke(root: &Path, args: &[&str], input: Option<&Value>, status: i32) -> Tes
         let output = child.wait_with_output()?;
         if output.status.code() != Some(status) {
             let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-            let category = match response["reason"].as_str() {
-                Some(
-                    s @ ("invalid_input"
-                    | "stale_decision"
-                    | "storage"
-                    | "uncertain"
-                    | "busy"
-                    | "state_unavailable"
-                    | "evidence_unavailable"
-                    | "outside_fixture"),
-                ) => s,
-                _ => "unknown",
-            };
-            let choice = match input["choice"].as_str() {
-                Some(c @ ("approve" | "reject")) => c,
-                _ => "none",
-            };
+            let category = response["reason"]
+                .as_str()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "invalid_input"
+                            | "stale_decision"
+                            | "storage"
+                            | "uncertain"
+                            | "busy"
+                            | "state_unavailable"
+                            | "evidence_unavailable"
+                            | "outside_fixture"
+                    )
+                })
+                .unwrap_or("unknown");
+            let choice = input["choice"]
+                .as_str()
+                .filter(|c| matches!(*c, "approve" | "reject"))
+                .unwrap_or("none");
             let phase = if args == ["plan-decision"] {
                 "plan-decision"
             } else {
