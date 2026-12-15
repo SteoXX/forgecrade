@@ -272,6 +272,24 @@ impl Session {
         }
     }
 
+    pub(super) fn recorded(
+        &mut self,
+        scope: CommandScope,
+        command: &Command,
+    ) -> Result<bool, AppError> {
+        if self.selected != Some(scope.project) {
+            return Err(AppError::Stale);
+        }
+        let Some(record) = self.store.project_request(scope.project, scope.key)? else {
+            return Ok(false);
+        };
+        if record.scope() != Some(scope) || !repeats(command, &record) {
+            return Err(AppError::Stale);
+        }
+        self.offline_input(scope, command, true)?;
+        Ok(true)
+    }
+
     pub(super) fn prepare(
         &mut self,
         scope: CommandScope,
@@ -287,13 +305,8 @@ impl Session {
             .find(|e| e.id == scope.project)
             .ok_or(AppError::Stale)?;
         let root = entry.root.ok_or(AppError::Git)?;
-        if let Some(recorded) = self.store.project_request(scope.project, scope.key)? {
-            return if recorded.scope() == Some(scope) && repeats(&command, &recorded) {
-                self.offline_input(scope, &command, true)?;
-                Ok(Prepared::Recorded)
-            } else {
-                Err(AppError::Stale)
-            };
+        if self.recorded(scope, &command)? {
+            return Ok(Prepared::Recorded);
         }
         let project = self.store.read_project(root, scope.project)?;
         if project.version != scope.version && !matches!(command, Command::Pause(_)) {

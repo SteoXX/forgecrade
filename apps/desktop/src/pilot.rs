@@ -249,10 +249,7 @@ async fn execute(
                 return session.pilot.recover_window(scope).await;
             }
             let view = rendered
-                .filter(|view| {
-                    view.id == scope.project
-                        && Pilot::accepts_revision(view, scope.version, &request.command)
-                })
+                .filter(|view| view.id == scope.project)
                 .ok_or(PilotError::Stale)?;
             session
                 .pilot

@@ -470,6 +470,23 @@ impl Client {
         .await
     }
 
+    /// Return the current view only for an exact, durable command. No slot is acquired.
+    pub async fn replay_intent(
+        &self,
+        scope: CommandScope,
+        command: &Command,
+    ) -> Result<Option<Snapshot>, AppError> {
+        let command = command.clone();
+        self.blocking(move |state| {
+            if state.recorded(scope, &command)? {
+                state.navigate(Command::Refresh, false).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+    }
+
     /// Submit or retry one intent. Retain the original key, version and payload across retries.
     pub async fn execute_intent(
         &self,
@@ -479,13 +496,19 @@ impl Client {
         if self.cancellation.is_cancelled() {
             return Err(AppError::Unavailable);
         }
-        let _slot = if matches!(command, Command::Authorize(_)) {
-            Some(self.checks.try_acquire().map_err(|_| AppError::Busy)?)
-        } else {
-            None
-        };
-        let next = self
-            .blocking(move |state| state.prepare(scope, command))
+        let checks = self.checks.clone();
+        let (next, _slot) = self
+            .blocking(move |state| {
+                let slot = if matches!(command, Command::Authorize(_)) {
+                    if state.recorded(scope, &command)? {
+                        return Ok((Prepared::Recorded, None));
+                    }
+                    Some(checks.try_acquire_owned().map_err(|_| AppError::Busy)?)
+                } else {
+                    None
+                };
+                Ok((state.prepare(scope, command)?, slot))
+            })
             .await?;
         match next {
             Prepared::Recorded => (),

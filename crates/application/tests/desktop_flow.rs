@@ -230,7 +230,10 @@ async fn project_check_reads_only_the_requested_commit_and_refuses_duplicate_aut
     let run = ready.runs[0].id;
     let dirty = path.join("index.test.mjs");
     fs::write(&dirty, "throw new Error('dirty');\n").unwrap();
-    let result = client.execute_for(&ready, Command::Authorize(run)).await;
+    let original = scope(&ready);
+    let result = client
+        .execute_intent(original, Command::Authorize(run))
+        .await;
     if configured.checks_available {
         let checked = result.unwrap().selected.unwrap();
         assert_eq!(checked.runs[0].status, IntakeStatus::Passed);
@@ -241,6 +244,14 @@ async fn project_check_reads_only_the_requested_commit_and_refuses_duplicate_aut
                 .is_err()
         );
         assert_eq!(checked.version, 5);
+        assert_eq!(
+            client
+                .execute_intent(original, Command::Authorize(run))
+                .await
+                .unwrap()
+                .selected,
+            Some(checked)
+        );
     } else {
         assert!(matches!(result, Err(AppError::Unavailable)));
         assert_eq!(

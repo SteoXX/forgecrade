@@ -247,7 +247,14 @@ impl Pilot {
         scope: forgecrade_application::CommandScope,
         command: Command,
     ) -> Result<Snapshot> {
-        if scope.project != view.id || !Self::accepts_revision(view, scope.version, &command) {
+        if scope.project != view.id {
+            return Err(PilotError::Stale);
+        }
+        if let Some(snapshot) = self.client.replay_intent(scope, &command).await? {
+            validate_snapshot(&snapshot)?;
+            return Ok(snapshot);
+        }
+        if !Self::accepts_revision(view, scope.version, &command) {
             return Err(PilotError::Stale);
         }
         self.apply_scoped(view, command, Some(scope)).await
