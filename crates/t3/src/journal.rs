@@ -75,6 +75,69 @@ impl crate::RoleProof {
         journal.ensure_file(&journal.path(&self.intent, "receipt"), &self.receipt)
     }
 
+    /// Rebuild the expected Minutes result from original private evidence.
+    /// This does not write an attestation or authorize any dispatch.
+    ///
+    /// # Errors
+    /// Refuses uncorrelated input, output, or original result.
+    pub fn pending_minutes(
+        root: &Path,
+        intent: TurnIntent,
+        edits: &[String],
+    ) -> Result<(Self, bool), ProviderError> {
+        if !matches!(intent.role(), "minutes" | "inspect") {
+            return Err(ProviderError::Scope);
+        }
+        check_directory(root)?;
+        let journal = Journal {
+            directory: root.join("t3-receipts"),
+            intervals: root.join("intervals"),
+        };
+        journal.verify_dispatch(&intent)?;
+        let missing_receipt = read(&journal.path(&intent, "receipt"))?.is_none();
+        let mut proof = if missing_receipt {
+            let bytes = read(&journal.path(&intent, "answer"))?.ok_or(ProviderError::Conflict)?;
+            let answer: Self =
+                serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+            if answer.intent != intent || read(&journal.path(&intent, "contract"))?.is_none() {
+                return Err(ProviderError::Conflict);
+            }
+            if let Some(record) = &answer.attestation {
+                journal.equal_file(&journal.path(&intent, "attestation"), record)?;
+            }
+            answer
+        } else {
+            Self::retained(root, intent)?
+        };
+        let missing = missing_receipt || proof.attestation.is_none();
+        if let Some(bytes) = read(&journal.path(&proof.intent, "contract"))? {
+            let contract: crate::RoleRequest =
+                serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+            if contract.intent() != &proof.intent {
+                return Err(ProviderError::Conflict);
+            }
+            let evidence = contract.attest(&proof.receipt, edits)?;
+            if proof
+                .attestation
+                .as_ref()
+                .is_some_and(|existing| existing != &evidence)
+            {
+                return Err(ProviderError::Conflict);
+            }
+            proof.attestation = Some(evidence);
+            if !journal.equal_file(&journal.path(&proof.intent, "answer"), &proof)? {
+                return Err(ProviderError::Conflict);
+            }
+        } else {
+            // Complete pre-contract evidence remains readable. Never guess a missing request.
+            let record = proof.attestation.as_ref().ok_or(ProviderError::Conflict)?;
+            if record.request().attest(&proof.receipt, edits)? != *record {
+                return Err(ProviderError::Conflict);
+            }
+        }
+        Ok((proof, missing))
+    }
+
     /// Read an exact retained pair without creating a directory or acquiring dispatch rights.
     ///
     /// # Errors
@@ -346,6 +409,71 @@ impl Journal {
         Ok(Some(receipt))
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn reserve_minutes(
+        &self,
+        request: &crate::RoleRequest,
+    ) -> Result<(), ProviderError> {
+        request.validate()?;
+        let _owner = self.lock()?;
+        self.ensure_file(&self.path(request.intent(), "contract"), request)
+    }
+
+    // Snapshot the exact response and the output digests before making the
+    // standalone receipt visible. This record never grants another send.
+    fn stage_minutes(
+        &self,
+        intent: &TurnIntent,
+        receipt: &TurnReceipt,
+    ) -> Result<(), ProviderError> {
+        let Some(bytes) = read(&self.path(intent, "contract"))? else {
+            return Ok(());
+        };
+        let request: crate::RoleRequest =
+            serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+        if request.intent() != intent {
+            return Err(ProviderError::Conflict);
+        }
+        let root = self.directory.parent().ok_or(ProviderError::Scope)?;
+        let outputs = root.join("role-output");
+        let mut edits = Vec::new();
+        for grant in crate::bridge::file_grants(intent.role())?
+            .ok_or(ProviderError::Scope)?
+            .into_iter()
+            .filter(|g| g.writable)
+        {
+            check_directory(&outputs)?;
+            let path = outputs.join(grant.name);
+            let meta = fs::symlink_metadata(&path).map_err(|_| ProviderError::Storage)?;
+            if !meta.is_file() || meta.len() > 65536 {
+                return Err(ProviderError::Scope);
+            }
+            let file = File::open(&path).map_err(|_| ProviderError::Storage)?;
+            file.sync_all().map_err(|_| ProviderError::Storage)?;
+            let mut text = String::new();
+            file.take(65537)
+                .read_to_string(&mut text)
+                .map_err(|_| ProviderError::Storage)?;
+            if text.len() > 65536 {
+                return Err(ProviderError::Scope);
+            }
+            edits.push(text);
+        }
+        if !edits.is_empty() {
+            File::open(outputs)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| ProviderError::Storage)?;
+        }
+        self.ensure_file(
+            &self.path(intent, "answer"),
+            &crate::RoleProof {
+                intent: intent.clone(),
+                receipt: receipt.clone(),
+                attestation: Some(request.attest(receipt, &edits)?),
+            },
+        )
+    }
+
     pub(crate) fn record_receipt(
         &self,
         intent: &TurnIntent,
@@ -355,6 +483,9 @@ impl Journal {
         let _lock = self.lock()?;
         if !self.intent(intent)? {
             return Err(ProviderError::Conflict);
+        }
+        if matches!(intent.role(), "minutes" | "inspect") {
+            self.stage_minutes(intent, receipt)?;
         }
         let path = self.path(intent, "receipt");
         match read(&path)? {

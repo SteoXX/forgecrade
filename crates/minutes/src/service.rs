@@ -36,6 +36,8 @@ pub struct Minutes {
     writer: forgecrade_t3::MinutesWriter,
     #[cfg(test)]
     fail_review_save: bool,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fail_attestation: bool,
     #[cfg(test)]
     clock: Option<u64>,
 }
@@ -61,6 +63,8 @@ impl Minutes {
             writer: forgecrade_t3::MinutesWriter::default(),
             #[cfg(test)]
             fail_review_save: false,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            fail_attestation: false,
             #[cfg(test)]
             clock: None,
         })
@@ -377,7 +381,7 @@ impl Minutes {
         id: Uuid,
         role: &str,
         sha: Sha,
-    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>), MinutesError> {
+    ) -> Result<(forgecrade_t3::RoleProof, Vec<String>, bool), MinutesError> {
         let state = self.pending_root(id)?;
         let intent = forgecrade_t3::TurnIntent::new(
             &format!("{id}-{role}"),
@@ -385,8 +389,6 @@ impl Minutes {
             forgecrade_t3::DispatchVersion::Scoped,
         )
         .map_err(|_| MinutesError::State)?;
-        let proof =
-            forgecrade_t3::RoleProof::retained(&state, intent).map_err(|_| MinutesError::State)?;
         let mut edits = Vec::new();
         if role == "minutes" {
             for name in NAMES {
@@ -396,16 +398,9 @@ impl Minutes {
                 );
             }
         }
-        let record = proof.attestation.as_ref().ok_or(MinutesError::State)?;
-        if record
-            .request()
-            .attest(&proof.receipt, &edits)
-            .map_err(|_| MinutesError::State)?
-            != *record
-        {
-            return Err(MinutesError::State);
-        }
-        Ok((proof, edits))
+        let (proof, missing) = forgecrade_t3::RoleProof::pending_minutes(&state, intent, &edits)
+            .map_err(|_| MinutesError::State)?;
+        Ok((proof, edits, missing))
     }
 
     fn execute(
@@ -565,6 +560,12 @@ impl Minutes {
                     writer.and(checks),
                 )
                 .map_err(|_| MinutesError::State)?;
+                #[cfg(test)]
+                if self.fail_attestation {
+                    let dir = state.path().join("t3-receipts");
+                    forgecrade_platform::private_directory().create(&dir)?;
+                    fs::create_dir(dir.join(format!("{}.attestation", intent.key())))?;
+                }
                 let (receipt, edits) = runtime
                     .block_on(
                         peer.role(state, request.clone(), cancel.child_token(), move || {
@@ -596,7 +597,41 @@ impl Minutes {
         };
         let consume = |history: &Journal, id: Uuid, role: &str, sha: Sha| {
             let owner = self.idle_role(id)?;
-            let (proof, edits) = self.read_answer(id, role, sha)?;
+            let (proof, edits, missing) = self.read_answer(id, role, sha)?;
+            let record = proof.attestation.as_ref().ok_or(MinutesError::State)?;
+            if !record
+                .request()
+                .matches_minutes(project.run, project.base, at)
+            {
+                return Err(MinutesError::State);
+            }
+            proof
+                .verify(id, role, sha.as_str(), at, self.role_time()?)
+                .map_err(|_| MinutesError::State)?;
+            let owner = if missing {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    drop(owner);
+                    remaining()?;
+                    runtime
+                        .block_on(peer.ok_or(MinutesError::State)?.confirm_minutes(
+                            &self.pending_root(id)?,
+                            &proof,
+                            cancel,
+                        ))
+                        .map_err(|_| MinutesError::Interrupted)?;
+                    let fence = self.idle_role(id)?;
+                    let (again, after, _) = self.read_answer(id, role, sha)?;
+                    if again != proof || after != edits {
+                        return Err(MinutesError::State);
+                    }
+                    fence
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                return Err(MinutesError::Interrupted);
+            } else {
+                owner
+            };
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             runtime
                 .block_on(forgecrade_t3::OfflineCheck::verify_role_source(
@@ -608,6 +643,11 @@ impl Minutes {
             journal::still_current(&self.root, history)?;
             verify_draft(&repo, history)?;
             remaining()?;
+            if missing {
+                proof
+                    .attest_completion(&self.pending_root(id)?)
+                    .map_err(|_| MinutesError::State)?;
+            }
             Ok::<_, MinutesError>((owner, proof, edits))
         };
         let changes_path = self.root.join("author-changes-v1.json");
@@ -1317,6 +1357,19 @@ mod tests {
                 }
                 Ok(())
             };
+            let lose_attestation = |id, role: &str, sha| -> Result<(), MinutesError> {
+                let pending = service.pending_root(id)?;
+                let saved = service.read_answer(id, role, sha)?.0;
+                let path = pending
+                    .join("t3-receipts")
+                    .join(format!("{id}-{role}.attestation"));
+                fs::remove_file(&path)?;
+                let (recovered, _, missing) = service.read_answer(id, role, sha)?;
+                assert!(missing && !path.exists() && service.view().offline_recovery);
+                assert_eq!(saved, recovered);
+                Ok(())
+            };
+            lose_attestation(implementer, "minutes", project.base)?;
             assert_blocked(implementer)?;
             let mut original = Some(service.read_answer(implementer, "minutes", project.base)?.0);
             for step in 0..10 {
@@ -1337,6 +1390,7 @@ mod tests {
                     let pending = journal::load(&root)?.unwrap().checkpoint.unwrap();
                     assert!(pending.claimed && pending.review.is_none());
                     service.read_answer(reviewer, "inspect", pending.candidate.unwrap())?;
+                    lose_attestation(reviewer, "inspect", pending.candidate.unwrap())?;
                     assert_blocked(reviewer)?;
                 }
                 let qa_calls = std::cell::Cell::new(0);
@@ -1425,6 +1479,67 @@ mod tests {
             )?;
             assert_eq!(view.status, MinutesStatus::Review);
             assert_eq!(view, Minutes::open(&root)?.view());
+
+            // Fail the actual attestation write on both turns. A receipt alone
+            // cannot advance the journal until its snapshot is confirmed.
+            let root = temp.path().join("attestation");
+            let mut service = Minutes::open(&root)?;
+            let project = service.register()?.project.unwrap();
+            service.fail_attestation = true;
+            let mut turns = Vec::new();
+            for role in ["minutes", "inspect"] {
+                assert!(matches!(
+                    service.execute(project, &CancellationToken::new(), &rt, Some(&peer), || {}),
+                    Err(MinutesError::Interrupted)
+                ));
+                let log = journal::load(&root)?.unwrap();
+                let Event::Started {
+                    implementer,
+                    reviewer,
+                    ..
+                } = log.events[0]
+                else {
+                    unreachable!()
+                };
+                let (id, sha) = if role == "minutes" {
+                    (implementer, project.base)
+                } else {
+                    (reviewer, log.checkpoint.unwrap().candidate.unwrap())
+                };
+                let path = service
+                    .pending_root(id)?
+                    .join("t3-receipts")
+                    .join(format!("{id}-{role}.attestation"));
+                assert!(
+                    path.is_dir()
+                        && path.with_extension("receipt").is_file()
+                        && service.view().gate.is_none()
+                );
+                fs::remove_dir(&path)?;
+                if role == "minutes" {
+                    // Simulate exit after the atomic result, before receipt publication.
+                    fs::remove_file(path.with_extension("receipt"))?;
+                }
+                let (proof, _, missing) = service.read_answer(id, role, sha)?;
+                assert!(missing && service.view().offline_recovery);
+                turns.push(proof);
+            }
+            let resumed = Minutes::open(&root)?.execute(
+                project,
+                &CancellationToken::new(),
+                &rt,
+                Some(&peer),
+                || {},
+            )?;
+            assert_eq!(resumed.status, MinutesStatus::Review);
+            let log = journal::load(&root)?.unwrap();
+            let Event::Evaluated {
+                roles: Some(roles), ..
+            } = &log.events[1]
+            else {
+                unreachable!()
+            };
+            assert_eq!([&roles.author, &roles.review], [&turns[0], &turns[1]]);
             Ok(())
         })
         .await??;

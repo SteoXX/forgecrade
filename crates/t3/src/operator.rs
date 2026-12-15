@@ -126,6 +126,30 @@ impl OfflineCheck {
             .map_err(|_| crate::ProviderError::Scope)
     }
 
+    /// Observe the original role against its pinned T3 snapshot. No start is issued.
+    ///
+    /// # Errors
+    /// Refuses unavailable, mismatched or unconfirmed sessions.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub async fn confirm_minutes(
+        &self,
+        state: &std::path::Path,
+        proof: &crate::RoleProof,
+        cancel: &CancellationToken,
+    ) -> Result<(), crate::ProviderError> {
+        if !matches!(proof.intent.role(), "minutes" | "inspect") {
+            return Err(crate::ProviderError::Scope);
+        }
+        Self::verify_role_source(state, &proof.intent, cancel).await?;
+        let adapter = self.invoice_adapter(state, cancel).await?;
+        let observed = adapter.inspect_snapshot(&proof.intent, cancel).await;
+        adapter.into_transport().shutdown().await?;
+        if !matches!(observed?,crate::Observation::Completed(original) if original==proof.receipt) {
+            return Err(crate::ProviderError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Open the pinned networkless peer for an isolated Invoice scheduler.
     /// The caller retains its private workspace until shutdown is confirmed.
     ///
@@ -724,6 +748,9 @@ mod linux {
         let trees = session.worktrees().to_owned();
         let adapter = T3Adapter::prepared(session, journal, trees, fixture.verify(&cancel));
         let result = tokio::time::timeout(OBSERVATION_BUDGET, async {
+            if let Some(request) = durable.clone() {
+                adapter.disk(move |j| j.reserve_minutes(&request)).await?;
+            }
             let mut observed = adapter
                 .start(&intent, &message, &mut || Ok(lease), &cancel)
                 .await?;
