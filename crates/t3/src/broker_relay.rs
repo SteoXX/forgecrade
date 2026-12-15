@@ -52,9 +52,9 @@ impl Grant {
                 branch: &self.intent.branch(),
                 sha: self.intent.sha(),
             })?;
-            for file in
-                crate::bridge::file_grants(self.intent.role())?.ok_or(ProviderError::Scope)?
-            {
+            let files =
+                crate::bridge::file_grants(self.intent.role())?.ok_or(ProviderError::Scope)?;
+            for file in files {
                 let info = checkout
                     .join(file.name)
                     .symlink_metadata()
@@ -66,6 +66,7 @@ impl Grant {
             self.lease.check()?;
             let bridge = CodexBridge::new(&root, &checkout, self.intent, None)?;
             Ok(Relay {
+                files,
                 bridge: Arc::new(Mutex::new(bridge)),
                 lease: self.lease,
                 verify: self.verify,
@@ -78,6 +79,7 @@ impl Grant {
 }
 
 pub(super) struct Relay {
+    pub(super) files: [crate::bridge::FileGrant; 2],
     claim: Claim,
     bridge: Arc<Mutex<CodexBridge>>,
     lease: DispatchLease,
@@ -85,6 +87,16 @@ pub(super) struct Relay {
 }
 
 impl Relay {
+    pub(super) fn remaining(&self) -> Result<std::time::Duration, ProviderError> {
+        self.lease.check()?;
+        let left = self
+            .lease
+            .expires_at()
+            .checked_sub(crate::types::now_ms()?)
+            .filter(|ms| *ms > 0)
+            .ok_or(ProviderError::Expired)?;
+        Ok(std::time::Duration::from_millis(left))
+    }
     pub(super) async fn response(&self, bytes: Vec<u8>) -> Result<Vec<u8>, ProviderError> {
         let bridge = self.bridge.clone();
         tokio::task::spawn_blocking(move || {

@@ -578,7 +578,10 @@ fn turn_shape(id: Uuid, status: &str, started_at: u64, completed_at: Option<u64>
 /// credentials are mounted here. The broker owns all receipt writes.
 pub(crate) async fn planner_server() -> Result<(), ProviderError> {
     let cwd = std::env::current_dir().map_err(|_| ProviderError::Scope)?;
-    if cwd.join(".git").exists() || Path::new("/broker").exists() || Path::new("/control").exists()
+    if std::env::var_os("FORGECRADE_OFFLINE_ROOT").is_some()
+        || cwd.join(".git").exists()
+        || Path::new("/broker").exists()
+        || Path::new("/control").exists()
     {
         return Err(ProviderError::Scope);
     }

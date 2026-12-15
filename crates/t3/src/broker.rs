@@ -216,9 +216,22 @@ async fn exchange(
         Some(_) => return Err(ExchangeError::Peer),
         None => None,
     };
-    let mut child = worker(state, executable, &checkout, writable, relay.is_some())?;
+    let profile = match &relay {
+        Some(binding) => Launch::Planner(binding),
+        None => Launch::Fixture { state, writable },
+    };
+    let deadline = relay.as_ref().map(Relay::remaining).transpose()?;
+    let mut child = worker(executable, &checkout, profile)?;
+    let expiry = async move {
+        if let Some(duration) = deadline {
+            tokio::time::sleep(duration).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
+        () = expiry => Err(ProviderError::Expired),
         result = frames(&mut child, &mut incoming, &mut outgoing, first,relay) => result,
     };
     // Finish reaping before releasing the runtime ownership held by the broker.
@@ -278,13 +291,12 @@ async fn frames(
     }
 }
 
-fn worker(
-    state: &Path,
-    executable: &Path,
-    checkout: &Path,
-    writable: bool,
-    planner: bool,
-) -> Result<Child, ProviderError> {
+enum Launch<'a> {
+    Planner(&'a Relay),
+    Fixture { state: &'a Path, writable: bool },
+}
+
+fn worker(executable: &Path, checkout: &Path, profile: Launch<'_>) -> Result<Child, ProviderError> {
     let mut child = Command::new("/usr/bin/bwrap");
     child
         .env_clear()
@@ -318,25 +330,32 @@ fn worker(
             "PATH",
             "/usr/bin:/bin",
         ])
-        .args(["--setenv", "FORGECRADE_OFFLINE_ROOT"])
-        .arg(state)
         .arg("--ro-bind")
         .arg(executable)
         .arg(SIDECAR);
-    if planner {
-        // Only the two committed files are visible. No journal, Git database,
-        // credential store, host home, runtime control socket or host network.
-        for grant in crate::bridge::file_grants("suggest")?.ok_or(ProviderError::Scope)? {
-            let path = checkout.join(grant.name);
-            child.arg("--ro-bind").arg(&path).arg(&path);
+    let (state, writable) = match profile {
+        Launch::Planner(binding) => {
+            // Only the two committed files are visible. No journal, Git database,
+            // credential store, host home, runtime control socket or host network.
+            for grant in binding.files {
+                if grant.writable {
+                    return Err(ProviderError::Scope);
+                }
+                let path = checkout.join(grant.name);
+                child.arg("--ro-bind").arg(&path).arg(&path);
+            }
+            return child
+                .arg("--chdir")
+                .arg(checkout)
+                .args(["--", SIDECAR, "app-server", "--stdio"])
+                .spawn()
+                .map_err(|_| ProviderError::Unavailable);
         }
-        return child
-            .arg("--chdir")
-            .arg(checkout)
-            .args(["--", SIDECAR, "app-server", "--stdio"])
-            .spawn()
-            .map_err(|_| ProviderError::Unavailable);
-    }
+        Launch::Fixture { state, writable } => (state, writable),
+    };
+    child
+        .args(["--setenv", "FORGECRADE_OFFLINE_ROOT"])
+        .arg(state);
     for (mode, source) in [
         ("--ro-bind", state.join("repo/.git").as_path()),
         ("--ro-bind", state.join("t3-receipts").as_path()),
