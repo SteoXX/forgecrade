@@ -1,0 +1,261 @@
+//! Linux backend for Bubblewrap, the PID namespace reaper and the Node limiter.
+
+use crate::checks::{CheckKind, NodeError, NodeProfile, NodeResult};
+use crate::process::{self, Output, RunError};
+use serde::Deserialize;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const CHECK_BYTES: usize = 256 * 1024;
+const BUILDER_BYTES: &str = "16777216";
+const NODE: &str = "/usr/bin/node";
+
+fn make_stage() -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix("forgecrade-check-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+async fn write_input(stage: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o400)
+        .open(stage.join(name))
+        .await?;
+    file.write_all(data).await?;
+    // Tokio may acknowledge a buffered write before the blocking operation is
+    // finished. Flush before binding the stage into the child.
+    file.flush().await
+}
+
+fn sandbox(stage: &Path, build: bool) -> Command {
+    let mut child = Command::new("/usr/bin/bwrap");
+    child
+        .current_dir(stage)
+        .env_clear()
+        .args([
+            "--json-status-fd",
+            "2",
+            "--die-with-parent",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--assert-userns-disabled",
+            "--new-session",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--ro-bind",
+        ])
+        .arg(stage)
+        .arg("/check");
+    if build {
+        child.args(["--size", BUILDER_BYTES, "--tmpfs", "/output"]);
+    }
+    child.args([
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/check",
+        "--",
+        "/usr/bin/prlimit",
+        "--cpu=4",
+        "--as=2147483648",
+        "--nproc=1024",
+        "--",
+    ]);
+    child
+}
+
+#[derive(Deserialize)]
+struct NamespaceStatus {
+    #[serde(rename = "child-pid")]
+    child_pid: u32,
+    #[serde(rename = "mnt-namespace")]
+    mount: u64,
+    #[serde(rename = "pid-namespace")]
+    pid: u64,
+    #[serde(rename = "net-namespace")]
+    network: u64,
+}
+
+#[derive(Deserialize)]
+struct FinalStatus {
+    #[serde(rename = "exit-code")]
+    exit: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SandboxStatus {
+    Started(NamespaceStatus),
+    Finished(FinalStatus),
+}
+
+fn sandbox_exit(output: &Output) -> Result<u8, NodeError> {
+    // Bubblewrap reserves this descriptor for its own status. The sandboxed
+    // program cannot write to this channel.
+    let mut records =
+        serde_json::Deserializer::from_slice(&output.stderr).into_iter::<SandboxStatus>();
+    let Some(Ok(SandboxStatus::Started(status))) = records.next() else {
+        return Err(NodeError::Unavailable);
+    };
+    if status.child_pid == 0 || status.mount == 0 || status.pid == 0 || status.network == 0 {
+        return Err(NodeError::Unavailable);
+    }
+    let Some(Ok(SandboxStatus::Finished(status))) = records.next() else {
+        return Err(NodeError::Interrupted);
+    };
+    if records.next().is_some() || output.status.code() != Some(i32::from(status.exit)) {
+        return Err(NodeError::Interrupted);
+    }
+    Ok(status.exit)
+}
+
+async fn execute(
+    child: Command,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<NodeResult, NodeError> {
+    let output = process::run(child, deadline, cancel)
+        .await
+        .map_err(|err| match err {
+            RunError::Spawn => NodeError::Unavailable,
+            RunError::Stopped => NodeError::Interrupted,
+        })?;
+    if cancel.is_cancelled() || Instant::now() > deadline {
+        return Err(NodeError::Interrupted);
+    }
+    let exit = sandbox_exit(&output)?;
+    Ok(NodeResult {
+        exit,
+        stdout: output.stdout,
+    })
+}
+
+async fn prepare_stage(
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<TempDir, NodeError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(NodeError::Interrupted),
+        stage = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(make_stage)) => {
+            stage.map_err(|_| NodeError::Interrupted)?
+                .map_err(|_| NodeError::Unavailable)?
+                .map_err(|_| NodeError::Unavailable)
+        }
+    }
+}
+
+pub(crate) async fn run_node(
+    profile: NodeProfile,
+    module: &[u8],
+    script: &[u8],
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<NodeResult, NodeError> {
+    if module.len() > CHECK_BYTES || script.len() > CHECK_BYTES {
+        return Err(NodeError::Unavailable);
+    }
+    let (module_name, entry_name, test, build) = match profile {
+        NodeProfile::Intake(CheckKind::Test) => ("index.mjs", "index.test.mjs", true, false),
+        NodeProfile::Intake(CheckKind::Build) => ("index.mjs", "build.mjs", false, true),
+        NodeProfile::Text(file) => (file.name(), "index.test.mjs", true, false),
+        NodeProfile::MinutesSuite => ("format.mjs", "format.test.mjs", true, false),
+        NodeProfile::MinutesOracle => ("format.mjs", "acceptance.mjs", false, false),
+    };
+    let stage = prepare_stage(deadline, cancel).await?;
+    let files = async {
+        write_input(stage.path(), module_name, module).await?;
+        write_input(stage.path(), entry_name, script).await?;
+        tokio::fs::canonicalize(stage.path()).await
+    };
+    let stage_path = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(NodeError::Interrupted),
+        result = tokio::time::timeout_at(deadline, files) => {
+            result.map_err(|_| NodeError::Interrupted)?.map_err(|_| NodeError::Unavailable)?
+        }
+    };
+    // A native --version invocation proves the external executable and dynamic
+    // loader are usable inside the exact sandbox. No project code runs here.
+    let mut version = sandbox(&stage_path, build);
+    version.args([NODE, "--version"]);
+    let version = execute(version, deadline, cancel).await?;
+    if version.exit != 0 || !version.stdout.starts_with(b"v") {
+        return Err(NodeError::Unavailable);
+    }
+
+    let mut child = sandbox(&stage_path, build);
+    child.arg(NODE);
+    if test {
+        child.arg("--test");
+    }
+    child.arg(entry_name);
+    execute(child, deadline, cancel).await
+}
+
+fn probe_output(stdout: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let Some((mounts, interfaces)) = text.split_once("Inter-|") else {
+        return false;
+    };
+    let readonly = ["/usr", "/check"].into_iter().all(|directory| {
+        mounts.lines().any(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().take(6).collect();
+            matches!(fields.as_slice(), [_, _, _, _, mount, options]
+                if *mount == directory && options.split(',').any(|flag| flag == "ro"))
+        })
+    });
+    readonly
+        && matches!(interfaces.lines().skip(2).collect::<Vec<_>>().as_slice(),
+        [loopback] if loopback.trim_start().starts_with("lo:"))
+}
+
+pub(crate) async fn probe() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let cancel = CancellationToken::new();
+    if !tokio::fs::metadata(NODE)
+        .await
+        .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+    {
+        return false;
+    }
+    let Ok(stage) = prepare_stage(deadline, &cancel).await else {
+        return false;
+    };
+    let Ok(path) = tokio::fs::canonicalize(stage.path()).await else {
+        return false;
+    };
+    let mut native = sandbox(&path, false);
+    native.args(["/usr/bin/cat", "/proc/self/mountinfo", "/proc/net/dev"]);
+    execute(native, deadline, &cancel)
+        .await
+        .is_ok_and(|output| output.exit == 0 && probe_output(&output.stdout))
+}
