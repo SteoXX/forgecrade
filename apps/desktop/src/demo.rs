@@ -229,7 +229,15 @@ pub(crate) fn Demo(mut modal_active: Signal<bool>, search_request: Signal<u64>) 
     let mut collapsed = use_signal(|| false);
     let mut first_modal_control = use_signal(|| None::<Rc<MountedData>>);
     let mut last_modal_control = use_signal(|| None::<Rc<MountedData>>);
-    use_effect(move || modal_active.set(popup().is_some()));
+    let mut focus_after_close = use_signal(|| None::<Rc<MountedData>>);
+    use_effect(move || {
+        let open = popup().is_some();
+        modal_active.set(open);
+        if !open {
+            // The console is focusable after the modal's inert update is rendered.
+            focus(focus_after_close.write().take());
+        }
+    });
     let record_first = use_callback(move |event: MountedEvent| {
         let handle = event.data();
         first_modal_control.set(Some(handle.clone()));
@@ -283,14 +291,18 @@ pub(crate) fn Demo(mut modal_active: Signal<bool>, search_request: Signal<u64>) 
             origin.set(selected());
         }
         selected.set(next);
-        popup.set(None);
         notice.set("");
         status_filter.set(None);
-        focus(content.peek().clone());
+        if popup.peek().is_some() {
+            focus_after_close.set(content.peek().clone());
+            popup.set(None);
+        } else {
+            focus(content.peek().clone());
+        }
     });
     let close = use_callback(move |()| {
+        focus_after_close.set(last_trigger.peek().clone());
         popup.set(None);
-        focus(last_trigger.peek().clone());
     });
     let open = use_callback(move |kind| {
         let trigger = match kind {
@@ -574,7 +586,6 @@ pub(crate) fn Demo(mut modal_active: Signal<bool>, search_request: Signal<u64>) 
                                                     onclick: move |_| {
                                                         change_run(runs, id, Status::Paused);
                                                         popup.set(None);
-                                                        focus(content.peek().clone());
                                                         notice.set("Revisione sospesa.");
                                                     },
                                                     "Sospendi"
@@ -583,7 +594,6 @@ pub(crate) fn Demo(mut modal_active: Signal<bool>, search_request: Signal<u64>) 
                                                     onclick: move |_| {
                                                         change_run(runs, id, Status::Done);
                                                         popup.set(None);
-                                                        focus(content.peek().clone());
                                                         notice.set("Approvazione simulata. Nessuna modifica applicata.");
                                                     },
                                                     "Approva nella demo"
@@ -709,6 +719,19 @@ enum DetailTab {
     Artifacts,
 }
 
+fn phase_elapsed(run: &Run, index: usize, last_phase: usize) -> String {
+    let stage = usize::from(run.stage);
+    if index > stage || run.seconds == 0 {
+        return "—".to_owned();
+    }
+    if index == 0 {
+        return "0m 00s".to_owned();
+    }
+    let steps = stage.min(last_phase) as u64;
+    let seconds = (u64::from(run.seconds) * index as u64 + steps / 2) / steps;
+    duration(seconds as u32)
+}
+
 #[component]
 fn Detail(
     run: Run,
@@ -719,6 +742,19 @@ fn Detail(
     let mut tab = use_signal(|| DetailTab::Timeline);
     let mut decision_control = use_signal(|| None::<Rc<MountedData>>);
     let status = run.state;
+    let mut previous_status = use_signal(|| status);
+    let focus_decision = use_callback(move |event: MountedEvent| {
+        if *previous_status.peek() != status {
+            previous_status.set(status);
+            let target = event.data();
+            spawn(async move {
+                let _ = target.set_focus(true).await;
+                if status == Status::Done {
+                    let _ = target.scroll_to(ScrollBehavior::Instant).await;
+                }
+            });
+        }
+    });
     let (label, tone) = status.presentation();
     let (headline, explanation) = match status {
         Status::Done => (
@@ -748,10 +784,14 @@ fn Detail(
         ("Verifica", "Controlli della fixture superati."),
         ("Approvazione", explanation),
     ];
+    let elapsed: Vec<_> = (0..timeline.len())
+        .map(|index| phase_elapsed(&run, index, timeline.len() - 1))
+        .collect();
     let log = timeline
         .iter()
+        .zip(&elapsed)
         .take(usize::from(run.stage) + 1)
-        .map(|(name, text)| format!("{name} · {text}"))
+        .map(|((name, text), time)| format!("[{time}] {name} · {text}"))
         .collect::<Vec<_>>()
         .join("\n");
     let revision = format!(
@@ -791,11 +831,14 @@ fn Detail(
                 }
                 match tab() {
                     DetailTab::Timeline => rsx! {
-                        ul {
-                            for (i, (name, text)) in timeline.iter().enumerate() {
+                        ol { class: "demo-timeline",
+                            for (i, ((name, text), time)) in timeline.iter().zip(&elapsed).enumerate() {
                                 li { key: "{name}", class: "between",
                                     div { b { "{name}" } p { class: "muted", if i <= usize::from(run.stage) { "{text}" } else { "In attesa di avvio." } } }
-                                    if i < usize::from(run.stage) { span { class: "positive", Icon { glyph: Glyph::Check } } }
+                                    div { class: "demo-phase-meta",
+                                        if i < usize::from(run.stage) { span { class: "positive", Icon { glyph: Glyph::Check } } }
+                                        span { class: "mono muted", "{time}" }
+                                    }
                                 }
                             }
                         }
@@ -814,7 +857,14 @@ fn Detail(
             }
             aside { class: "panel demo-actions", aria_label: "Decisione",
                 div { class: "active", Icon { glyph: Glyph::Shield } }
-                h2 { class: "small-heading", "{headline}" }
+                if status == Status::Done {
+                    h2 { class: "small-heading", tabindex: "-1",
+                        onmounted: move |event: MountedEvent| focus_decision.call(event),
+                        "{headline}"
+                    }
+                } else {
+                    h2 { class: "small-heading", "{headline}" }
+                }
                 p { class: "muted", "{explanation}" }
                 dl {
                     dt { "Destinazione" } dd { "{run.repo.label()} / main" }
@@ -823,13 +873,20 @@ fn Detail(
                 }
                 if status == Status::Review {
                     button { r#type: "button", class: "btn accent",
-                        onmounted: move |event: MountedEvent| decision_control.set(Some(event.data())),
+                        onmounted: move |event: MountedEvent| {
+                            decision_control.set(Some(event.data()));
+                            focus_decision.call(event);
+                        },
                         onclick: move |_| on_review.call(decision_control.peek().clone()),
                         "Esamina richiesta" Icon { glyph: Glyph::Arrow }
                     }
                 }
                 if status == Status::Paused {
-                    button { r#type: "button", class: "btn accent", onclick: on_resume, "Riprendi revisione" Icon { glyph: Glyph::Arrow } }
+                    button { r#type: "button", class: "btn accent",
+                        onmounted: move |event: MountedEvent| focus_decision.call(event),
+                        onclick: on_resume,
+                        "Riprendi revisione" Icon { glyph: Glyph::Arrow }
+                    }
                 }
             }
         }
@@ -856,6 +913,20 @@ mod tests {
         assert!(markup.contains("Filtra per stato"));
         assert!(markup.contains("Dati sintetici"));
         assert!(!markup.contains("http://") && !markup.contains("https://"));
+    }
+
+    #[test]
+    fn timeline_uses_original_elapsed_times_after_demo_approval() {
+        let runs = examples();
+        let mut reviewed = runs[0].clone();
+        let expected = ["0m 00s", "2m 03s", "4m 06s", "6m 09s", "8m 12s"];
+        let elapsed = |run: &Run| std::array::from_fn(|index| phase_elapsed(run, index, 4));
+        assert_eq!(elapsed(&reviewed), expected);
+        reviewed.state = Status::Done;
+        reviewed.stage = 5;
+        assert_eq!(elapsed(&reviewed), expected);
+        assert_eq!(elapsed(&runs[1]), ["0m 00s", "2m 39s", "5m 17s", "—", "—"]);
+        assert_eq!(elapsed(&runs[3]), ["—"; 5]);
     }
 
     #[test]
