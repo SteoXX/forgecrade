@@ -34,7 +34,7 @@ impl Store {
     where
         F: FnOnce(&[E]) -> Result<Vec<E>, StoreError>,
     {
-        self.update_invoice_with(transition, validate)
+        self.update_invoice_with(transition, &validate, &validate)
     }
 
     /// Like the update_invoice method, but preserves the engine's transition error.
@@ -44,6 +44,7 @@ impl Store {
         &mut self,
         transition: F,
         validate: impl Fn(&[E]) -> Result<(), StoreError>,
+        validate_proposed: impl FnOnce(&[E]) -> Result<(), X>,
     ) -> Result<InvoiceUpdate<E>, X>
     where
         F: FnOnce(&[E]) -> Result<Vec<E>, X>,
@@ -65,7 +66,7 @@ impl Store {
         }
         let existing = events.len();
         events.extend(additions);
-        validate(&events)?;
+        validate_proposed(&events)?;
         {
             let mut statement = tx
                 .prepare("INSERT INTO plan_events(sequence,body) VALUES (?1,?2)")

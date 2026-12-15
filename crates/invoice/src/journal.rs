@@ -13,7 +13,9 @@ pub(crate) fn state(events: &[PlanEvent]) -> Result<Option<Plan>, InvoiceError> 
     if events.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(replay(events)?))
+        Ok(Some(replay(events).map_err(|_| {
+            StoreError::Invalid("inconsistent Invoice plan")
+        })?))
     }
 }
 
@@ -26,11 +28,8 @@ pub(crate) fn update(
             let previous = state(events)?;
             transition(previous.as_ref(), events)
         },
-        |events| {
-            state(events)
-                .map(|_| ())
-                .map_err(|_| StoreError::Invalid("inconsistent Invoice plan"))
-        },
+        validate_history,
+        |events| replay(events).map(|_| ()).map_err(InvoiceError::Plan),
     )
 }
 

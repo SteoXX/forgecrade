@@ -411,6 +411,14 @@ fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
             Err(StoreError::Conflict("release test lock"))
         ));
     }
+    let mut invalid = pause.clone();
+    invalid["action"] = json!("resume");
+    let before = invoke(&root, &["plan-audit"], None, 0)?;
+    assert_eq!(
+        invoke(&root, &["plan-control"], Some(&invalid), 2)?["reason"],
+        "stale_decision"
+    );
+    assert_eq!(invoke(&root, &["plan-audit"], None, 0)?, before);
     let paused = invoke(&root, &["plan-control"], Some(&pause), 0)?;
     assert_eq!(paused["paused"], true);
     assert_eq!(invoke(&root, &["plan-control"], Some(&pause), 0)?, paused);
@@ -726,6 +734,13 @@ async fn reopen_continues_only_the_unconsumed_invoice_resume() -> TestResult {
     assert_eq!(gate.turns, 5);
     assert_eq!(gate.status, Status::AwaitingApproval);
     let events = fixture.audit()?;
+    assert!(matches!(
+        client
+            .invoice_control(Control::new(gate.seed.run, ControlAction::Resume))
+            .await,
+        Err(forgecrade_application::AppError::Stale)
+    ));
+    assert_eq!(fixture.audit()?, events);
     assert_eq!(client.invoice_control(resume).await?, Some(gate.clone()));
     drop(client);
     let next = Client::open_at(root).await?;

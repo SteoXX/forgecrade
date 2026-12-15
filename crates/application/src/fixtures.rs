@@ -273,6 +273,10 @@ fn invoice_rejections_are_distinct_from_unconfirmed_effects() {
         (InvoiceError::Conflict, AppError::Stale),
         (InvoiceError::GitBusy, AppError::Busy),
         (InvoiceError::Store(StoreError::Busy), AppError::Busy),
+        (
+            InvoiceError::Store(StoreError::Invalid("existing journal")),
+            AppError::Storage,
+        ),
         (InvoiceError::ExternalRuntime, AppError::Unavailable),
         (InvoiceError::GitTimeout, AppError::Uncertain),
         (InvoiceError::LeaseLost, AppError::Uncertain),
