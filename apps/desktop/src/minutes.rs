@@ -190,24 +190,14 @@ pub(crate) fn Minutes(
                             }
                         }
                     }
-                    if data.gate.is_none() && matches!(data.status, MinutesStatus::Expired | MinutesStatus::Invalidated | MinutesStatus::Paused) {
-                        {crate::visual::gate_notice(gate_focus, status_label(data.status).0)}
+                    if expiry.is_some() || matches!(data.status, MinutesStatus::Expired | MinutesStatus::Invalidated | MinutesStatus::Paused) {
+                        {crate::visual::gate_notice(gate_focus, if expiry.is_some() {"Approvazione scaduta"} else {status_label(data.status).0})}
                     }
-                    if let Some(gate) = data.gate {
+                    if let Some(gate) = data.gate.filter(|_| expiry.is_none()) {
                         div { class: "gate-summary",
                             div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Consegna locale" }
                             code { "{minutes_profile::DESTINATION}" }
-                            if let Some(restore_focus) = expiry {
-                                p { role: "status", class: "warning", tabindex: "-1",
-                                    onmounted: move |event| async move {
-                                        gate_focus.set(false);
-                                        if restore_focus {
-                                            let _ = event.data().set_focus(true).await;
-                                        }
-                                    },
-                                    "Approvazione scaduta"
-                                }
-                            } else if data.status == MinutesStatus::Review && !busy {
+                            if data.status == MinutesStatus::Review && !busy {
                                 div { class: "actions",
                                     onfocusin: move |_| gate_focus.set(true),
                                     onfocusout: move |_| gate_focus.set(false),

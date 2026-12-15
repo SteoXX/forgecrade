@@ -543,6 +543,26 @@ fn text_case(cancel: bool) -> TestResult<()> {
             Ok((latest_text(&mut desktop)? == "gate").then_some(()))
         })?;
         thread::sleep(Duration::from_secs(2));
+        desktop.stop()?;
+        let marker = desktop
+            .state
+            .join("workflows")
+            .join(run.as_str())
+            .join("repo/.git/forgecrade-owner-v1");
+        let saved = marker.with_extension("synthetic-owner");
+        fs::rename(&marker, &saved)?;
+        let mut history = Desktop::launch(&display, arena.path(), Some("history"))?;
+        let window = mapped(&display, &mut history)?;
+        display.click(window, 99, 180)?;
+        observed(&mut history, arena.path(), "historical")?;
+        assert_eq!(latest_text(&mut history)?, "gate");
+        assert!(!marker.exists());
+        history.stop()?;
+        fs::rename(saved, marker)?;
+        desktop = Desktop::start(&display, arena.path())?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 99, 180)?;
+        thread::sleep(Duration::from_secs(2));
         display.focus_and_key(window, "End")?;
         display.click(window, 411, 171)?;
         thread::sleep(Duration::from_secs(2));
@@ -557,8 +577,15 @@ fn text_case(cancel: bool) -> TestResult<()> {
             display.click(window, 404, 224)?;
             Ok(None)
         })?;
+        // Fail exactly the confirmation write in this disposable database.
+        // Leave the decision, the Git effect and the production recovery path intact.
+        let db = Connection::open(desktop.state.join("forgecrade.sqlite"))?;
+        db.execute_batch(
+            "CREATE TRIGGER defer_delivery BEFORE INSERT ON project_events
+            WHEN json_extract(NEW.body,'$.step.kind')='delivered'
+            BEGIN SELECT RAISE(FAIL,'confirmation unavailable'); END;",
+        )?;
         display.focus_and_key(dialog, "alt+y")?;
-        // Simulate losing the window immediately after the Git effect.
         let reference = repo.join(".git").join(work_ref(run));
         wait_for("private delivery", || {
             desktop.running()?;
@@ -566,6 +593,12 @@ fn text_case(cancel: bool) -> TestResult<()> {
         })?;
     }
     desktop.stop()?;
+    if !cancel {
+        let db = Connection::open(desktop.state.join("forgecrade.sqlite"))?;
+        let delivered: i64 = db.query_row("SELECT count(*) FROM project_events WHERE json_extract(body,'$.step.kind')='delivered'", [], |row| row.get(0))?;
+        assert_eq!(delivered, 0);
+        db.execute_batch("DROP TRIGGER defer_delivery")?;
+    }
     let mut reopened = Desktop::start(&display, arena.path())?;
     let window = mapped(&display, &mut reopened)?;
     display.click(window, 99, 180)?;
@@ -724,5 +757,83 @@ fn sandbox_catalog_lost_response_reopens_the_same_delivery() -> TestResult<()> {
     })?;
     reopened.stop()?;
     runtime.block_on(trial.verify())?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux sandbox, private Xvfb and native_probe"]
+fn sandbox_minutes_gate_tracks_focus_expiry_and_drift() -> TestResult<()> {
+    use forgecrade_application::{APPROVAL_LIFETIME_MS, MinutesStatus, minutes_profile::Minutes};
+    let runtime = tokio::runtime::Runtime::new()?;
+    for scenario in ["withdrawn", "outside", "expired", "approve"] {
+        let arena = tempfile::tempdir()?;
+        let display = IsolatedDisplay::start(arena.path())?;
+        let root = arena.path().join("data/forgecrade/state/minutes");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)?;
+        let minutes = Minutes::open(&root)?;
+        let project = minutes.register()?.project.ok_or("registration")?;
+        let ready = runtime.block_on(minutes.start(project, Default::default()))?;
+        let gate = ready.gate.ok_or("review")?;
+        let journal = root.join("rust-journal-v1.json");
+        if scenario == "expired" {
+            let at = i64::try_from(gate.expires_at - 2 * APPROVAL_LIFETIME_MS + 8000)?;
+            let db = Connection::open_in_memory()?;
+            let shortened: String = db.query_row(
+                "SELECT json_set(?1,'$.events[0].at',?2,'$.events[1].at',?3)",
+                rusqlite::params![fs::read_to_string(&journal)?, at - 100, at],
+                |row| row.get(0),
+            )?;
+            fs::write(&journal, shortened)?;
+            assert_eq!(minutes.view().status, MinutesStatus::Review);
+        }
+        let before = fs::read(&journal)?;
+        let mut desktop = Desktop::launch(&display, arena.path(), Some("minutes"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 403, 34)?;
+        display.click(window, 476, 99)?;
+        thread::sleep(Duration::from_secs(1));
+        display.click(window, 152, 571)?;
+        if scenario != "outside" {
+            display.focus_and_key(window, "Tab")?;
+        }
+        if scenario == "approve" {
+            display.focus_and_key(window, "Return")?;
+            let modal = wait_for("Minutes approval dialog", || {
+                display.visible_window(desktop.child.id(), "^Approva consegna locale$")
+            })?;
+            display.focus_and_key(modal, "alt+y")?;
+            wait_for("confirmed Minutes delivery", || {
+                Ok((minutes.view().status == MinutesStatus::Delivered).then_some(()))
+            })?;
+            assert_eq!(
+                git_at(
+                    &root.join("repo"),
+                    &["rev-parse", "refs/forgecrade/private/minutes"]
+                )?,
+                gate.candidate.as_str()
+            );
+        } else {
+            if scenario != "expired" {
+                fs::write(root.join("repo/format.mjs"), "// Changed local draft")?;
+            }
+            observed(&mut desktop, arena.path(), scenario)?;
+            if scenario == "expired" {
+                display.focus_and_key(window, "Tab")?;
+                observed(&mut desktop, arena.path(), "advanced")?;
+            }
+            assert_eq!(fs::read(&journal)?, before);
+            assert_eq!(minutes.view().evidence, ready.evidence);
+            assert!(minutes.view().gate.is_none());
+            assert!(
+                !root
+                    .join("repo/.git/refs/forgecrade/private/minutes")
+                    .exists()
+            );
+        }
+        desktop.stop()?;
+    }
     Ok(())
 }
