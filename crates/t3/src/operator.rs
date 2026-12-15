@@ -164,10 +164,8 @@ pub async fn check_offline(
 mod linux {
     use std::{
         collections::HashSet,
-        fs::{self, OpenOptions},
-        io::Write,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -177,6 +175,11 @@ mod linux {
         WorktreeProof,
         bundle::{BundleError, PreparedFiles},
         offline::FixtureProfile,
+    };
+    use tokio::{
+        fs,
+        io::{AsyncReadExt, AsyncWriteExt},
+        process::Command,
     };
     use tokio_util::sync::CancellationToken;
 
@@ -212,106 +215,186 @@ mod linux {
     }
 
     impl Fixture {
-        fn create() -> Result<Self, Failure> {
+        async fn create(cancel: &CancellationToken) -> Result<Self, Failure> {
             let failure = || Failure::new(Stage::Fixture, "fixture-unavailable");
-            let state = tempfile::Builder::new()
-                .prefix("forgecrade-smoke-")
-                .tempdir_in("/tmp")
-                .map_err(|_| failure())?;
+            let state = tokio::task::spawn_blocking(|| {
+                tempfile::Builder::new()
+                    .prefix("forgecrade-smoke-")
+                    .tempdir_in("/tmp")
+            })
+            .await
+            .map_err(|_| failure())?
+            .map_err(|_| failure())?;
             let repo = state.path().join("repo");
-            fs::create_dir(&repo).map_err(|_| failure())?;
-            git(&repo, &["init", "--template=", "-q", "-b", "main"]).map_err(|_| failure())?;
-            commit(&repo, "Synthetic seed", &[]).map_err(|_| failure())?;
-            let seed = git(&repo, &["rev-parse", "--verify", "HEAD"]).map_err(|_| failure())?;
+            fs::create_dir(&repo).await.map_err(|_| failure())?;
+            git(cancel, &repo, &["init", "--template=", "-q", "-b", "main"])
+                .await
+                .map_err(adapter_failure(Stage::Fixture))?;
+            let seed = commit(cancel, &repo, "Synthetic seed", &[])
+                .await
+                .map_err(adapter_failure(Stage::Fixture))?;
             Ok(Self { state, repo, seed })
         }
 
-        fn verify_source(&self) -> Result<(), Failure> {
-            let evidence = || Failure::new(Stage::Evidence, "source-changed");
-            if git(&self.repo, &["rev-parse", "--verify", "HEAD"]).map_err(|_| evidence())?
-                != self.seed
-                || git(&self.repo, &["symbolic-ref", "--short", "HEAD"]).map_err(|_| evidence())?
-                    != "main"
-                || !git(&self.repo, &["status", "--porcelain"])
-                    .map_err(|_| evidence())?
-                    .is_empty()
-                || !git(&self.repo, &["remote"])
-                    .map_err(|_| evidence())?
-                    .is_empty()
-            {
-                return Err(evidence());
+        async fn verify_source(&self, cancel: &CancellationToken) -> Result<(), Failure> {
+            for (args, expected) in [
+                (&["rev-parse", "--verify", "HEAD"][..], self.seed.as_str()),
+                (&["symbolic-ref", "--short", "HEAD"][..], "main"),
+                (&["status", "--porcelain"][..], ""),
+                (&["remote"][..], ""),
+            ] {
+                if git(cancel, &self.repo, args)
+                    .await
+                    .map_err(adapter_failure(Stage::Evidence))?
+                    != expected
+                {
+                    return Err(rejected(Stage::Evidence, "source-changed"));
+                }
             }
             Ok(())
         }
 
         fn verify(
             &self,
+            cancel: &CancellationToken,
         ) -> impl Fn(&WorktreeProof<'_>) -> Result<(), ProviderError> + Send + Sync + 'static
         {
             let repo = self.repo.clone();
+            let cancel = cancel.clone();
+            // The adapter runs this synchronous proof callback on its blocking pool.
+            let runtime = tokio::runtime::Handle::current();
             move |proof| {
-                let common_dir = git(
-                    proof.path,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )?;
-                if Path::new(&common_dir) != repo.join(".git")
-                    || git(proof.path, &["rev-parse", "--verify", "HEAD"])? != proof.sha
-                    || git(proof.path, &["symbolic-ref", "--short", "HEAD"])? != proof.branch
-                {
-                    return Err(ProviderError::Scope);
-                }
-                Ok(())
+                runtime.block_on(async {
+                    let common_dir = git(
+                        &cancel,
+                        proof.path,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    )
+                    .await?;
+                    if Path::new(&common_dir) != repo.join(".git")
+                        || git(&cancel, proof.path, &["rev-parse", "--verify", "HEAD"]).await?
+                            != proof.sha
+                        || git(&cancel, proof.path, &["symbolic-ref", "--short", "HEAD"]).await?
+                            != proof.branch
+                    {
+                        return Err(ProviderError::Scope);
+                    }
+                    Ok(())
+                })
             }
         }
     }
 
-    fn git(path: &Path, args: &[&str]) -> Result<String, ProviderError> {
-        let child = Command::new("/usr/bin/git")
-            .env_clear()
-            .env("HOME", path)
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .arg("-C")
-            .arg(path)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "user.name=ForgeCrade Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .map_err(|_| ProviderError::Transport)?;
-        if !child.status.success() || child.stdout.len() > 64 * 1024 {
-            return Err(ProviderError::Transport);
+    async fn bounded_output(
+        command: &mut Command,
+        cancel: &CancellationToken,
+    ) -> Result<String, ProviderError> {
+        const LIMIT: u64 = 64 * 1024;
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
         }
-        Ok(String::from_utf8(child.stdout)
-            .map_err(|_| ProviderError::Protocol)?
-            .trim()
-            .to_owned())
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| ProviderError::Transport)?;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ProviderError::Cancelled),
+            () = tokio::time::sleep(Duration::from_secs(8)) => Err(ProviderError::Expired),
+            result = async {
+                let mut bytes = Vec::new();
+                child.stdout.take().ok_or(ProviderError::Transport)?.take(LIMIT+1).read_to_end(&mut bytes).await.map_err(|_| ProviderError::Transport)?;
+                if bytes.len() as u64 > LIMIT { return Err(ProviderError::Protocol); }
+                if !child.wait().await.map_err(|_| ProviderError::Transport)?.success() { return Err(ProviderError::Transport); }
+                Ok(String::from_utf8(bytes).map_err(|_| ProviderError::Protocol)?.trim().to_owned())
+            } => result,
+        };
+        if result.is_err()
+            && child
+                .try_wait()
+                .map_err(|_| ProviderError::Transport)?
+                .is_none()
+        {
+            child.kill().await.map_err(|_| ProviderError::Transport)?;
+        }
+        result
     }
 
-    fn commit(path: &Path, message: &str, files: &[&str]) -> Result<String, ProviderError> {
+    #[tokio::test]
+    async fn slow_and_verbose_children_are_bounded_on_a_single_worker() {
+        let cancel = CancellationToken::new();
+        let other = cancel.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            other.cancel();
+        });
+        let result = bounded_output(Command::new("/usr/bin/sleep").arg("3"), &cancel).await;
+        timer.await.unwrap();
+        assert!(matches!(result, Err(ProviderError::Cancelled)));
+        assert!(matches!(
+            bounded_output(&mut Command::new("/usr/bin/yes"), &CancellationToken::new()).await,
+            Err(ProviderError::Protocol)
+        ));
+    }
+
+    async fn git(
+        cancel: &CancellationToken,
+        path: &Path,
+        args: &[&str],
+    ) -> Result<String, ProviderError> {
+        bounded_output(
+            Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", path)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LANG", "C.UTF-8")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .arg("-C")
+                .arg(path)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "user.name=ForgeCrade Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args),
+            cancel,
+        )
+        .await
+    }
+
+    async fn commit(
+        cancel: &CancellationToken,
+        path: &Path,
+        message: &str,
+        files: &[&str],
+    ) -> Result<String, ProviderError> {
         if !files.is_empty() {
             let mut args = vec!["add", "--"];
             args.extend_from_slice(files);
-            git(path, &args)?;
+            git(cancel, path, &args).await?;
         }
-        git(path, &["commit", "-q", "--allow-empty", "-m", message])?;
-        git(path, &["rev-parse", "--verify", "HEAD"])
+        git(
+            cancel,
+            path,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        )
+        .await?;
+        git(cancel, path, &["rev-parse", "--verify", "HEAD"]).await
     }
 
     fn rejected(stage: Stage, reason: &'static str) -> Failure {
@@ -352,9 +435,7 @@ mod linux {
         files: &PreparedFiles,
         cancel: &CancellationToken,
     ) -> Result<usize, Failure> {
-        let fixture = tokio::task::spawn_blocking(Fixture::create)
-            .await
-            .map_err(|_| Failure::new(Stage::Fixture, "fixture-unavailable"))??;
+        let fixture = Fixture::create(cancel).await?;
         let input = M2Input::new(&fixture.seed).map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
@@ -371,7 +452,7 @@ mod linux {
                 session,
                 fixture_ref.state.path(),
                 worktrees,
-                fixture_ref.verify(),
+                fixture_ref.verify(cancel),
             )
             .map_err(adapter_failure(stage))
         };
@@ -396,7 +477,7 @@ mod linux {
         let binding = result
             .map_err(|_| rejected(Stage::Dispatch, "deadline-exceeded"))?
             .map_err(adapter_failure(Stage::Dispatch))?;
-        fixture.verify_source()?;
+        fixture.verify_source(cancel).await?;
 
         let reopened = open(Stage::Restart).await?;
         let deny_send = &mut || Err(ProviderError::Conflict);
@@ -409,7 +490,7 @@ mod linux {
         if recovered.map_err(adapter_failure(Stage::Recovery))? != M2Snapshot::Completed(binding) {
             return Err(rejected(Stage::Recovery, "snapshot-changed"));
         }
-        fixture.verify_source()?;
+        fixture.verify_source(cancel).await?;
         Ok(1)
     }
 
@@ -417,14 +498,13 @@ mod linux {
         files: &PreparedFiles,
         cancel: &CancellationToken,
     ) -> Result<usize, Failure> {
-        let fixture = tokio::task::spawn_blocking(Fixture::create)
-            .await
-            .map_err(|_| Failure::new(Stage::Fixture, "fixture-unavailable"))??;
+        let fixture = Fixture::create(cancel).await?;
         let staging = fixture.state.path().join("candidate");
         let candidate_path = staging
             .to_str()
             .ok_or_else(|| rejected(Stage::Fixture, "fixture-unavailable"))?;
         git(
+            cancel,
             &fixture.repo,
             &[
                 "worktree",
@@ -435,6 +515,7 @@ mod linux {
                 &fixture.seed,
             ],
         )
+        .await
         .map_err(adapter_failure(Stage::Fixture))?;
         let fixture_ref = &fixture;
         let open = |stage| async move {
@@ -451,7 +532,7 @@ mod linux {
                 session,
                 fixture_ref.state.path(),
                 worktrees,
-                fixture_ref.verify(),
+                fixture_ref.verify(cancel),
             )
             .map_err(adapter_failure(stage))
         };
@@ -463,7 +544,7 @@ mod linux {
             .await
             .map_err(adapter_failure(Stage::Shutdown))?;
         let produced = produced?;
-        fixture.verify_source()?;
+        fixture.verify_source(cancel).await?;
 
         // Remove each app-side receipt before restart so recovery must read
         // every original turn from T3 and revalidate the corresponding worktree.
@@ -475,6 +556,7 @@ mod linux {
                     .join("t3-receipts")
                     .join(format!("{}.receipt", intent.key())),
             )
+            .await
             .map_err(|_| rejected(Stage::Recovery, "receipt-unavailable"))?;
         }
         let reopened = open(Stage::Restart).await?;
@@ -497,7 +579,7 @@ mod linux {
             .await
             .map_err(adapter_failure(Stage::Shutdown))?;
         recovered?;
-        fixture.verify_source()?;
+        fixture.verify_source(cancel).await?;
         Ok(produced.len())
     }
 
@@ -539,13 +621,17 @@ mod linux {
                 return Err(rejected(Stage::Evidence, "unexpected-fixture-evidence"));
             }
             if let Some(name) = artifact {
-                let mut file = OpenOptions::new()
+                let mut file = fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
                     .open(staging.join(name))
+                    .await
                     .map_err(|_| rejected(Stage::Evidence, "fixture-artifact-unavailable"))?;
-                writeln!(file, "{}", receipt.output())
-                    .and_then(|()| file.sync_all())
+                file.write_all(format!("{}\n", receipt.output()).as_bytes())
+                    .await
+                    .map_err(|_| rejected(Stage::Evidence, "fixture-artifact-unavailable"))?;
+                file.sync_all()
+                    .await
                     .map_err(|_| rejected(Stage::Evidence, "fixture-artifact-unavailable"))?;
             }
             let changed: &[&str] = match role {
@@ -554,7 +640,8 @@ mod linux {
                 _ => &[],
             };
             if !changed.is_empty() {
-                source = commit(staging, "Synthetic result", changed)
+                source = commit(cancel, staging, "Synthetic result", changed)
+                    .await
                     .map_err(adapter_failure(Stage::Evidence))?;
             }
             produced.push((intent, receipt));
