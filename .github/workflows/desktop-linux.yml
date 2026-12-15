@@ -87,7 +87,9 @@ jobs:
           fi
           cargo build -p forgecrade-desktop --example native_probe --all-features --locked
           cargo test -p forgecrade-desktop --test native --all-features --locked sandbox_ -- --ignored --test-threads=1
-          cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --all-features --locked -- --ignored
+          # T3 role tests require a separately provisioned, pinned runtime.
+          cargo test -p forgecrade-runtime -p forgecrade-pilot --tests --all-features --locked -- --ignored
+          cargo test -p forgecrade-minutes --test profile --all-features --locked -- --ignored
           cargo test -p forgecrade-observer --test observed --all-features --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
           FORGECRADE_REQUIRE_CODA_SANDBOX=1 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 cargo test -p forgecrade-coda -p forgecrade-text --all-features --locked
       - name: Build Rust documentation

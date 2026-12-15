@@ -37,10 +37,11 @@ Eseguile su un account di test con Git, Bubblewrap, namespace utente, `prlimit` 
 
 ```sh
 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 FORGECRADE_REQUIRE_CODA_SANDBOX=1 cargo test -p forgecrade-git -p forgecrade-text -p forgecrade-coda --locked
-cargo test -p forgecrade-runtime -p forgecrade-minutes -p forgecrade-pilot --tests --locked -- --ignored
+cargo test -p forgecrade-runtime -p forgecrade-pilot --tests --locked -- --ignored
+cargo test -p forgecrade-minutes --test profile --locked -- --ignored
 cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
 cargo build -p forgecrade-desktop --example native_probe --locked
-cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_t3
+cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_
 ```
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
@@ -52,7 +53,8 @@ cargo build --locked -p forgecrade-t3 --bins --examples
 # Il test applicativo richiede il sidecar accanto al binario di test.
 install -m 755 target/debug/forgecrade-t3-sidecar target/debug/deps/forgecrade-t3-sidecar
 install -m755 target/debug/forgecrade-t3-sidecar target/debug/examples/forgecrade-t3-sidecar
-FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_t3 -- --ignored --test-threads=1
+bash packaging/linux/test-minutes-t3.sh "$T3_BUNDLE"
+FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-desktop --test native --locked pinned_ -- --ignored --test-threads=1
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked one_networkless_suggestion_survives_lost_window_reply -- --ignored --exact
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-invoice --locked --lib review_reopens_original -- --ignored
 FORGECRADE_TEST_T3_BUNDLE="$T3_BUNDLE" cargo test -p forgecrade-application --test desktop_flow --locked offline_invoice_ -- --ignored --test-threads=1
