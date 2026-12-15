@@ -1,0 +1,374 @@
+//! Private durable dispatch records. A corrupt record never grants send authority.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{ProviderError, TurnIntent, TurnReceipt, types::TurnInterval};
+
+const FILE_LIMIT: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Journal {
+    directory: PathBuf,
+    intervals: PathBuf,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Preflight {
+    #[serde(flatten)]
+    intent: TurnIntent,
+    branch: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Cancellation {
+    run: Uuid,
+}
+
+impl Journal {
+    pub(crate) fn open(root: &Path) -> Result<Self, ProviderError> {
+        check_directory(root)?;
+        let directory = root.join("t3-receipts");
+        create_private_directory(&directory)?;
+        Ok(Self {
+            directory,
+            intervals: root.join("intervals"),
+        })
+    }
+
+    fn path(&self, intent: &TurnIntent, suffix: &str) -> PathBuf {
+        self.directory.join(format!("{}.{suffix}", intent.key()))
+    }
+
+    pub(crate) fn intent(&self, expected: &TurnIntent) -> Result<bool, ProviderError> {
+        self.equal_file(&self.path(expected, "intent"), expected)
+    }
+
+    pub(crate) fn cancelled(&self, intent: &TurnIntent) -> Result<bool, ProviderError> {
+        self.equal_file(
+            &self.cancel_path(intent),
+            &Cancellation { run: intent.run() },
+        )
+    }
+
+    fn cancel_path(&self, intent: &TurnIntent) -> PathBuf {
+        self.directory.join(format!("{}.cancel", intent.run()))
+    }
+
+    pub(crate) fn cancel(&self, intent: &TurnIntent) -> Result<(), ProviderError> {
+        self.ensure_file(
+            &self.cancel_path(intent),
+            &Cancellation { run: intent.run() },
+        )
+    }
+
+    pub(crate) fn qualify_request(
+        &self,
+        intent: &TurnIntent,
+        message: &str,
+    ) -> Result<bool, ProviderError> {
+        check_directory(&self.directory)?;
+        const HEX: &[u8] = b"0123456789abcdef";
+        let digest = Sha256::digest(message.as_bytes())
+            .into_iter()
+            .flat_map(|byte| {
+                [
+                    char::from(HEX[usize::from(byte >> 4)]),
+                    char::from(HEX[usize::from(byte & 15)]),
+                ]
+            })
+            .collect();
+        let path = self.path(intent, "request");
+        let request = Request { sha256: digest };
+        let bound = self.intent(intent)?;
+        if bound {
+            // Records made by the legacy runtime did not include a message hash.
+            // Those records can be observed, but can never permit new dispatch.
+            self.equal_file(&path, &request)?;
+            return Ok(false);
+        }
+        if read(&self.path(intent, "receipt"))?.is_some() || self.cancelled(intent)? {
+            return Err(ProviderError::Conflict);
+        }
+        self.ensure_file(
+            &self.path(intent, "preflight"),
+            &Preflight {
+                intent: intent.clone(),
+                branch: intent.branch(),
+            },
+        )?;
+        self.ensure_file(&path, &request)?;
+        Ok(true)
+    }
+
+    pub(crate) fn claim(&self, intent: &TurnIntent, message: &str) -> Result<bool, ProviderError> {
+        let lock = self.lock()?;
+        if self.cancelled(intent)? {
+            return Err(ProviderError::Cancelled);
+        }
+        if !self.qualify_request(intent, message)? {
+            return Ok(false);
+        }
+        let created = publish(&self.path(intent, "intent"), intent, false)?;
+        drop(lock);
+        Ok(created)
+    }
+
+    pub(crate) fn read_receipt(
+        &self,
+        intent: &TurnIntent,
+    ) -> Result<Option<TurnReceipt>, ProviderError> {
+        check_directory(&self.directory)?;
+        let Some(bytes) = read(&self.path(intent, "receipt"))? else {
+            return Ok(None);
+        };
+        if !self.intent(intent)? {
+            return Err(ProviderError::Conflict);
+        }
+        let receipt: TurnReceipt = match serde_json::from_slice(&bytes) {
+            Ok(receipt) => receipt,
+            Err(error) if error.is_eof() => return Ok(None),
+            Err(_) => return Err(ProviderError::Conflict),
+        };
+        receipt.validate(intent)?;
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn record_receipt(
+        &self,
+        intent: &TurnIntent,
+        receipt: &TurnReceipt,
+    ) -> Result<(), ProviderError> {
+        receipt.validate(intent)?;
+        let _lock = self.lock()?;
+        if !self.intent(intent)? {
+            return Err(ProviderError::Conflict);
+        }
+        let path = self.path(intent, "receipt");
+        match read(&path)? {
+            None if publish(&path, receipt, false)? => Ok(()),
+            None => Err(ProviderError::Conflict),
+            Some(bytes) => {
+                match serde_json::from_slice::<TurnReceipt>(&bytes) {
+                    Ok(found) if &found == receipt => Ok(()),
+                    Err(error)
+                        if error.is_eof()
+                            && serde_json::to_vec(receipt)
+                                .map_err(|_| ProviderError::Protocol)?
+                                .starts_with(&bytes) =>
+                    {
+                        // Only legacy partial writes with the exact prefix can
+                        // be replaced, after independently verifying T3 and Git.
+                        publish(&path, receipt, true)?;
+                        Ok(())
+                    }
+                    _ => Err(ProviderError::Conflict),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_interval(
+        &self,
+        name: &str,
+        interval: &TurnInterval,
+    ) -> Result<(), ProviderError> {
+        check_directory(&self.intervals)?;
+        self.ensure_file(&self.intervals.join(format!("{name}.json")), interval)
+    }
+
+    pub(crate) fn interval(&self, name: &str) -> Result<TurnInterval, ProviderError> {
+        check_directory(&self.intervals)?;
+        let bytes =
+            read(&self.intervals.join(format!("{name}.json")))?.ok_or(ProviderError::Conflict)?;
+        serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)
+    }
+
+    pub(crate) fn verify_dispatch(&self, intent: &TurnIntent) -> Result<(), ProviderError> {
+        check_directory(&self.directory)?;
+        let expected = Preflight {
+            intent: intent.clone(),
+            branch: intent.branch(),
+        };
+        if !self.intent(intent)? || !self.equal_file(&self.path(intent, "preflight"), &expected)? {
+            return Err(ProviderError::Conflict);
+        }
+        if self.cancelled(intent)? {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn equal_file<T: DeserializeOwned + PartialEq>(
+        &self,
+        path: &Path,
+        expected: &T,
+    ) -> Result<bool, ProviderError> {
+        let Some(bytes) = read(path)? else {
+            return Ok(false);
+        };
+        let stored: T = serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+        if &stored == expected {
+            Ok(true)
+        } else {
+            Err(ProviderError::Conflict)
+        }
+    }
+
+    fn ensure_file<T: Serialize + DeserializeOwned + PartialEq>(
+        &self,
+        path: &Path,
+        value: &T,
+    ) -> Result<(), ProviderError> {
+        if self.equal_file(path, value)?
+            || publish(path, value, false)?
+            || self.equal_file(path, value)?
+        {
+            Ok(())
+        } else {
+            Err(ProviderError::Conflict)
+        }
+    }
+
+    fn lock(&self) -> Result<File, ProviderError> {
+        check_directory(&self.directory)?;
+        let path = self.directory.join(".turns.lock");
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                checked_metadata(&path)?.ok_or(ProviderError::Conflict)?;
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|_| ProviderError::Storage)?
+            }
+            Err(_) => return Err(ProviderError::Storage),
+        };
+        file.try_lock().map_err(|_| ProviderError::Conflict)?;
+        Ok(file)
+    }
+}
+
+fn publish<T: Serialize>(path: &Path, value: &T, replace: bool) -> Result<bool, ProviderError> {
+    let parent = path.parent().ok_or(ProviderError::Scope)?;
+    let bytes = serde_json::to_vec(value).map_err(|_| ProviderError::Protocol)?;
+    if bytes.len() > FILE_LIMIT {
+        return Err(ProviderError::Protocol);
+    }
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|_| ProviderError::Storage)?;
+    temporary
+        .write_all(&bytes)
+        .map_err(|_| ProviderError::Storage)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|_| ProviderError::Storage)?;
+    let target = if replace {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    };
+    match target {
+        Ok(_) => {
+            #[cfg(unix)]
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| ProviderError::Storage)?;
+            Ok(true)
+        }
+        Err(error) if !replace && error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(false)
+        }
+        Err(_) => Err(ProviderError::Storage),
+    }
+}
+
+pub(crate) fn create_private_directory(path: &Path) -> Result<(), ProviderError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            File::open(path.parent().ok_or(ProviderError::Scope)?)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| ProviderError::Storage)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err(ProviderError::Storage),
+    }
+    check_directory(path)
+}
+
+pub(crate) fn check_directory(path: &Path) -> Result<(), ProviderError> {
+    if !path.is_absolute()
+        || !path.is_dir()
+        || fs::canonicalize(path)
+            .map_err(|_| ProviderError::Scope)?
+            .as_os_str()
+            != path.as_os_str()
+    {
+        return Err(ProviderError::Scope);
+    }
+    Ok(())
+}
+
+fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>, ProviderError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ProviderError::Storage),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(ProviderError::Conflict);
+        }
+    }
+    if !meta.is_file() || meta.len() > FILE_LIMIT as u64 {
+        return Err(ProviderError::Conflict);
+    }
+    Ok(Some(meta))
+}
+
+fn read(path: &Path) -> Result<Option<Vec<u8>>, ProviderError> {
+    if checked_metadata(path)?.is_none() {
+        return Ok(None);
+    }
+    let file = File::open(path).map_err(|_| ProviderError::Storage)?;
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ProviderError::Storage)?;
+    if bytes.len() > FILE_LIMIT {
+        return Err(ProviderError::Conflict);
+    }
+    Ok(Some(bytes))
+}

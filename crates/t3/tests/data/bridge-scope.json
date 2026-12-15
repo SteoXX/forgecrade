@@ -1,0 +1,14 @@
+[
+  {"case":"bound text input","params":{"threadId":"peer-thread","input":[{"type":"text","text":"fixture"}]},"accept":true},
+  {"case":"explicit bound cwd","params":{"threadId":"peer-thread","cwd":"$checkout","input":[{"type":"text","text":"fixture"}]},"accept":true},
+  {"case":"different cwd","params":{"threadId":"peer-thread","cwd":"/unrelated","input":[{"type":"text","text":"fixture"}]},"accept":false},
+  {"case":"unknown thread","params":{"threadId":"other","input":[{"type":"text","text":"fixture"}]},"accept":false},
+  {"case":"external image","params":{"threadId":"peer-thread","input":[{"type":"image","url":"https://example.invalid/x.png"}]},"accept":false},
+  {"case":"empty inputs","params":{"threadId":"peer-thread","input":[]},"accept":false},
+  {"case":"input without text","params":{"threadId":"peer-thread","input":[{"type":"text"}]},"accept":false},
+  {"case":"null input","params":{"threadId":"peer-thread","input":[null]},"accept":false},
+  {"case":"non-string identity","params":{"threadId":[],"input":[{"type":"text","text":"fixture"}]},"accept":false},
+  {"case":"missing parameters","params":null,"accept":false},
+  {"case":"absent thread","params":{"input":[{"type":"text","text":"fixture"}]},"accept":false},
+  {"case":"non-string text","params":{"threadId":"peer-thread","input":[{"type":"text","text":9}]},"accept":false}
+]

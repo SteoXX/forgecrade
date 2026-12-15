@@ -328,6 +328,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-t3"
+version = "1.0.0-rc.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "forgecrade-text"
 version = "1.0.0-rc.1"
 dependencies = [
