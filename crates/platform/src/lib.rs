@@ -9,9 +9,26 @@ use std::path::{Path, PathBuf};
 
 /// Private, machine-local state, deliberately separate from a checkout or legacy data.
 pub fn data_root() -> io::Result<PathBuf> {
+    if let Some(root) = std::env::var_os("FORGECRADE_DATA_DIR") {
+        return explicit_root(PathBuf::from(root));
+    }
     ProjectDirs::from("io", "ForgeCrade", "ForgeCrade")
         .map(|dirs| dirs.data_local_dir().join("state"))
         .ok_or_else(|| io::Error::other("missing user data directory"))
+}
+
+fn explicit_root(root: PathBuf) -> io::Result<PathBuf> {
+    prepare(&root)?;
+    Ok(root)
+}
+
+/// Provide an isolated writable profile for WebView2 and WebKitGTK.
+pub fn webview_directory() -> io::Result<PathBuf> {
+    let root = data_root()?;
+    prepare(&root)?;
+    let path = root.join("webview");
+    prepare(&path)?;
+    Ok(path)
 }
 
 /// Create a directory builder with owner-only access on Unix.
@@ -164,6 +181,24 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_requires_an_absolute_private_directory() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("Città di prova");
+        assert!(explicit_root("relative".into()).is_err());
+        assert_eq!(explicit_root(root.clone())?, root);
+        let file = root.join("file");
+        File::create(&file)?;
+        assert!(explicit_root(file).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+            assert!(explicit_root(root).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn exclusive_owner_released_by_drop() -> io::Result<()> {

@@ -58,6 +58,7 @@ fn main() -> std::io::Result<()> {
     };
     let config = Config::new()
         .with_window(window)
+        .with_data_directory(forgecrade_platform::webview_directory()?)
         .with_custom_index(INDEX.to_owned())
         .with_root_name("dioxus-root")
         .with_menu(None)
