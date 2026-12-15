@@ -296,6 +296,12 @@ impl Session {
         if project.version != scope.version && !matches!(command, Command::Pause(_)) {
             return Err(AppError::Stale);
         }
+        if let Command::Pause(run) = command {
+            return Ok(Prepared::Workflow(
+                root,
+                Box::new(ProjectAction::RequestStop { scope, run }),
+            ));
+        }
         let repo = self.repo(&entry)?;
         self.offline_input(scope, &command, false)?;
         let action = match command {
@@ -367,7 +373,6 @@ impl Session {
                     confirmation,
                 }
             }
-            Command::Pause(run) => ProjectAction::RequestStop { scope, run },
             Command::Decide(run, gate, choice) => ProjectAction::Decide {
                 scope,
                 run,
@@ -379,9 +384,7 @@ impl Session {
         repo.revalidate()?;
         if matches!(
             action,
-            ProjectAction::Launch { .. }
-                | ProjectAction::RequestStop { .. }
-                | ProjectAction::Decide { .. }
+            ProjectAction::Launch { .. } | ProjectAction::Decide { .. }
         ) {
             return Ok(Prepared::Workflow(root, Box::new(action)));
         }

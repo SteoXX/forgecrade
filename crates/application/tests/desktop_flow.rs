@@ -1508,3 +1508,61 @@ async fn offline_replay_checks_bundle_choice_before_reopening_moved_checkout() {
     ));
     assert_eq!(before, fixture.journal());
 }
+
+#[tokio::test]
+async fn moved_checkout_does_not_block_stop_recovery() {
+    let fixture = PlanningFixture::new().await;
+    let id = fixture.request.runs[0].id;
+    let ready = fixture
+        .client
+        .execute_for(&fixture.request, Command::Suggest(id))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    let run = &ready.runs[0];
+    let p = run.planning.as_ref().unwrap();
+    let launch = ProjectAction::Launch {
+        scope: scope(&ready),
+        run: id,
+        sha: run.sha,
+        mode: WorkMode::Local,
+        plan: run.proposal.clone().unwrap(),
+        confirmation: Some(Confirmation {
+            attempt: p.id,
+            digest: p.digest.unwrap(),
+            selection: run.selection.clone().unwrap(),
+        }),
+    };
+    let mut store =
+        forgecrade_persistence::Store::open(&fixture.root.join("forgecrade.sqlite")).unwrap();
+    let root = store.projects().unwrap()[0].root.unwrap();
+    let running = store
+        .append_project_event(root, &launch, now_ms())
+        .unwrap()
+        .into_value();
+    drop(store);
+    fs::rename(&fixture.source, fixture.source.with_file_name("Moved")).unwrap();
+    let stopped = fixture
+        .client
+        .execute_for(&running, Command::Pause(id))
+        .await
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_eq!(
+        stopped.runs[0].workflow.as_ref().unwrap().reason(),
+        Some(WorkHold::Stopped)
+    );
+    assert_eq!(running.version + 2, stopped.version);
+    drop(fixture.client);
+    let reopened = Client::open_at(fixture.root).await.unwrap();
+    assert_eq!(
+        reopened
+            .execute(Command::Select(ready.id))
+            .await
+            .unwrap()
+            .selected,
+        Some(stopped)
+    );
+}

@@ -44,6 +44,23 @@ async fn pilot_persists_gate_across_reopen_and_exports_only_redacted_audit() {
         view
     };
     let gate = view.runs[0].workflow.as_ref().unwrap().gate().unwrap();
+    let mut intermediate = view.clone();
+    let flow = intermediate.runs[0].workflow.as_mut().unwrap();
+    let launched = flow.launch_version;
+    flow.phase = forgecrade_application::ApprovalPhase::Running;
+    let pause = Command::Pause(view.runs[0].id);
+    assert!(Pilot::accepts_revision(&intermediate, launched, &pause));
+    assert!(!Pilot::accepts_revision(
+        &intermediate,
+        launched - 1,
+        &pause
+    ));
+    assert!(!Pilot::accepts_revision(&view, launched, &pause));
+    assert!(!Pilot::accepts_revision(
+        &intermediate,
+        launched,
+        &Command::Pause(forgecrade_application::RunId::new())
+    ));
     let audit = Pilot::audit(&root).unwrap();
     assert_eq!(audit.remaining, 7);
     assert_eq!(audit.runs[0].candidate, Some(gate.candidate));

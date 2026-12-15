@@ -339,11 +339,7 @@ impl Client {
         let mut snapshot = self
             .blocking(move |state| state.navigate(command, reopen))
             .await?;
-        if let Some(selected) = snapshot
-            .selected
-            .as_ref()
-            .filter(|_| !snapshot.branches.is_empty())
-        {
+        if let Some(selected) = snapshot.selected.as_ref() {
             let project = selected.id;
             let pending: Vec<_> = selected
                 .runs
@@ -351,6 +347,14 @@ impl Client {
                 .filter(|r| {
                     r.workflow.as_ref().is_some_and(|flow| {
                         flow.mode == WorkMode::Local
+                            && (!snapshot.branches.is_empty()
+                                || matches!(
+                                    flow.phase,
+                                    ApprovalPhase::Paused {
+                                        reason: WorkHold::Stopping,
+                                        ..
+                                    }
+                                ))
                             && matches!(
                                 flow.phase,
                                 ApprovalPhase::Running

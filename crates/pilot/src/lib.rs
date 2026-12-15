@@ -213,6 +213,23 @@ impl Pilot {
         Ok(snapshot)
     }
 
+    /// Only a stop for the same still-running launch survives intermediate steps.
+    pub fn accepts_revision(view: &ProjectView, version: u64, command: &Command) -> bool {
+        if view.version == version {
+            return true;
+        }
+        let Command::Pause(id) = command else {
+            return false;
+        };
+        version < view.version
+            && view.runs.iter().any(|run| {
+                run.id == *id
+                    && run.workflow.as_ref().is_some_and(|flow| {
+                        flow.launch_version <= version && flow.phase == ApprovalPhase::Running
+                    })
+            })
+    }
+
     /// Apply a command to an exact rendered revision under the one-project Pilot policy.
     ///
     /// # Errors
@@ -230,7 +247,7 @@ impl Pilot {
         scope: forgecrade_application::CommandScope,
         command: Command,
     ) -> Result<Snapshot> {
-        if scope.project != view.id || scope.version != view.version {
+        if scope.project != view.id || !Self::accepts_revision(view, scope.version, &command) {
             return Err(PilotError::Stale);
         }
         self.apply_scoped(view, command, Some(scope)).await
@@ -271,7 +288,13 @@ impl Pilot {
         let active = self.client.execute(Command::Refresh).await?;
         validate_snapshot(&active)?;
         let current = active.selected.ok_or(PilotError::Stale)?;
-        if current.id != view.id || current.version != view.version {
+        if current.id != view.id
+            || !Self::accepts_revision(
+                &current,
+                scope.map_or(view.version, |s| s.version),
+                &command,
+            )
+        {
             return Err(PilotError::Stale);
         }
         match &command {
