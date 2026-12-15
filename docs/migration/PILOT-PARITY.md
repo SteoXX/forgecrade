@@ -206,3 +206,14 @@ try {
 ```
 
 </details>
+## Confronto delle tre coppie Testo
+
+Il 15 dicembre 2026 la prova aggiuntiva sul desktop release di `3010672` ha usato il client Rust e il servizio della baseline. Per ciascun caso creare due repository indipendenti tramite `seedText` da `apps/local/dist/tests/release-fixture.js` della baseline compilata. Tutte le basi hanno branch `main`, nessun remoto e commit `de44a17784578631d0deeeea1e24f71eb9ab6220`. Per ciascun elemento di `cases` registrare, configurare il profilo Test, inviare lo stesso testo con `criterion(case)` e budget di 15 secondi, richiedere il suggerimento e confermare la selezione con il digest ricevuto. Al gate leggere `index.mjs` con `git show` dalla base e dallo SHA candidato del repository di lavoro. Applicare `score` della stessa fixture ai due contenuti.
+
+| Caso | Base | Legacy | Rust | Albero Git candidato di entrambe le versioni |
+| --- | ---: | ---: | ---: | --- |
+| Bordi | 4/8 | 8/8 | 8/8 | `31484adf8e46ae0f63b1a3945d89e54b0e8de97f` |
+| Minuscole | 3/8 | 8/8 | 8/8 | `329b774eadc883e989a78c6186cd5ea0222aa6f4` |
+| Maiuscole | 3/8 | 8/8 | 8/8 | `8b93e2469a0fc48b751305849adae201ffc0290e` |
+
+Per ogni coppia `index.mjs` e `index.test.mjs` coincidono byte per byte. I sei commit hanno i due genitori ordinati di modulo e test. I dodici checkout QA e review puntano al rispettivo candidato. Tutte le suite prodotte accettano il candidato e falliscono due casi su tre sulla base. Alla riapertura Rust conserva gate, tentativi e diff. Il checkout di partenza conserva branch, indice, contenuti e SHA. Non si sono create ref di consegna in questa prova.
