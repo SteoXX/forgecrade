@@ -45,7 +45,7 @@ fn prepare(root: &Path) -> io::Result<()> {
 /// Keeps the exclusive OS file lock until the last background operation is finished.
 #[derive(Debug)]
 pub struct Instance {
-    _lock: File,
+    lock: File,
     root: PathBuf,
 }
 
@@ -65,12 +65,20 @@ impl Instance {
             .write(true)
             .open(path)?;
         lock.try_lock().map_err(io::Error::from)?;
-        Ok(Self { _lock: lock, root })
+        Ok(Self { lock, root })
     }
 
     /// The private application state directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the file description until exec.
+        // Release ownership immediately so restart does not race that child.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -93,7 +101,7 @@ impl Default for Preferences {
         Self {
             width: 1280.0,
             height: 820.0,
-            dark: false,
+            dark: true,
             compact: false,
         }
     }
@@ -165,7 +173,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("storage");
         let prefs = Preferences {
-            dark: true,
+            dark: false,
             ..Default::default()
         };
         prefs.write(&root)?;

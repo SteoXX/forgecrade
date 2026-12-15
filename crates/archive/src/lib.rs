@@ -534,7 +534,17 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     }
 }
 
-fn exclusive(path: &Path) -> Result<File> {
+struct ArchiveLock(File);
+
+impl Drop for ArchiveLock {
+    fn drop(&mut self) {
+        // Explicit unlock releases the open file description even when another
+        // thread has just forked a child that has yet to close CLOEXEC handles.
+        let _ = self.0.unlock();
+    }
+}
+
+fn exclusive(path: &Path) -> Result<ArchiveLock> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     let lock = if present(path)? {
@@ -551,7 +561,7 @@ fn exclusive(path: &Path) -> Result<File> {
         options.create_new(true).open(path)?
     };
     lock.try_lock().map_err(map_lock)?;
-    Ok(lock)
+    Ok(ArchiveLock(lock))
 }
 
 fn map_lock(error: TryLockError) -> ArchiveError {
@@ -562,14 +572,14 @@ fn map_lock(error: TryLockError) -> ArchiveError {
 }
 
 #[cfg(unix)]
-fn lock_directory(path: &Path) -> Result<Option<File>> {
+fn lock_directory(path: &Path) -> Result<Option<ArchiveLock>> {
     let file = File::open(path)?;
     file.try_lock().map_err(map_lock)?;
-    Ok(Some(file))
+    Ok(Some(ArchiveLock(file)))
 }
 
 #[cfg(not(unix))]
-fn lock_directory(_path: &Path) -> Result<Option<File>> {
+fn lock_directory(_path: &Path) -> Result<Option<ArchiveLock>> {
     // Legacy Linux directory-based owners are not runnable on this platform.
     Ok(None)
 }
