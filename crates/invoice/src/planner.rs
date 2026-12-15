@@ -66,7 +66,7 @@ pub struct Invoice {
     cancel: CancellationToken,
     #[cfg(test)]
     before_git: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     before_grant: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -106,7 +106,7 @@ impl Invoice {
             cancel: CancellationToken::new(),
             #[cfg(test)]
             before_git: None,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             before_grant: None,
         })
     }

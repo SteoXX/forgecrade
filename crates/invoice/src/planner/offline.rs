@@ -894,10 +894,12 @@ impl OfflineInvoice {
             }
             if live.status == Status::Reserved {
                 // A reaped peer proves cessation, never the outcome of an in-flight turn.
-                return Ok(vec![PlanEvent::Unconfirmed {
-                    at: invoice.now()?,
-                    token,
-                }]);
+                let at = invoice.now()?;
+                let mut stopped = vec![PlanEvent::Unconfirmed { at, token }];
+                if let Some(reason) = live.limit_reason(at, 0) {
+                    stopped.push(PlanEvent::Limited { at, reason });
+                }
+                return Ok(stopped);
             }
             if live.status != Status::Cancelling {
                 return Err(InvoiceError::LeaseLost);
@@ -1646,6 +1648,8 @@ async fn partial_wave_observes_committed_job_without_recharging() {
         let first: crate::model::Review = read_record(&proof).unwrap();
         let receipts = profile.invoice.workspace.join("t3-receipts");
         let lost = receipts.join(format!("{}-{role}.receipt", held.seed.run));
+        let grant: serde_json::Value = read_record(&lost.with_extension("invoice")).unwrap();
+        assert_eq!(grant["granted"], true);
         let original = std::fs::read(&lost).unwrap();
         std::fs::remove_file(&lost).unwrap();
         drop(profile);
@@ -1769,7 +1773,58 @@ async fn pause_between_preparation_and_grant_permits_only_the_original_first_sen
         )
         .unwrap();
         let run = original.run;
-        let worker = std::thread::spawn(move || original.drive(&rt));
+        // Preserve both pre-intent cut points in the same initial wave.
+        // One checkout has no claim yet. The other has a prepared job claim.
+        let engine = &original.invoice;
+        let reserved = engine
+            .update(|current, events| {
+                Ok(vec![PlanEvent::Reserved {
+                    at: engine.now()?,
+                    jobs: current.unwrap().next_wave()?,
+                    lease: Some(Lease {
+                        pid: std::process::id(),
+                        token: next(events),
+                    }),
+                }])
+            })
+            .unwrap();
+        let first = Invoice::required(&reserved.events).unwrap();
+        let token = first.lease.unwrap().token;
+        let repo = engine.repo().unwrap();
+        for job in &first.pending {
+            repo.prepare_offline(job, &|| engine.live_lease(&first, token))
+                .unwrap();
+        }
+        let job = &first.pending[1];
+        let input = repo.head(job).unwrap();
+        let role = job.name();
+        publish(
+            &area.join(format!("{role}.claim")),
+            &JobClaim {
+                version: 3,
+                request: Some(first.role_request(&role, input).unwrap()),
+                role,
+                run,
+                input,
+                parents: job.parents.clone(),
+            },
+        )
+        .unwrap();
+        engine
+            .control_offline(Control::new(run, crate::ControlAction::Pause))
+            .unwrap();
+        engine
+            .update(|_, _| {
+                Ok(vec![PlanEvent::Unconfirmed {
+                    at: engine.now()?,
+                    token,
+                }])
+            })
+            .unwrap();
+        engine
+            .control_offline(Control::new(run, crate::ControlAction::Resume))
+            .unwrap();
+        let worker = std::thread::spawn(move || original.resume(&rt));
         for _ in 0..2 {
             rx.recv_timeout(Duration::from_secs(90)).unwrap();
         }
@@ -1805,6 +1860,55 @@ async fn pause_between_preparation_and_grant_permits_only_the_original_first_sen
             assert_eq!(saved["granted"], true);
             assert!(path.with_extension("receipt").exists());
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires confined T3 0.1.16 and adjacent sidecar"]
+async fn global_deadline_after_grant_keeps_charges_and_stops_the_slow_peer() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let bundle = std::env::var_os("FORGECRADE_TEST_T3_BUNDLE").expect("bundle");
+    tokio::task::spawn_blocking(move || {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let offset = Arc::new(AtomicU64::new(0));
+        let clock = offset.clone();
+        let area = dir.path().join("invoice");
+        let engine = Invoice::with_clock(&dir.path().join("db"), &area, move || {
+            Ok(system_time()? + clock.load(Ordering::SeqCst))
+        })
+        .unwrap();
+        let profile = OfflineInvoice::authorize_inputs(
+            engine.clone(),
+            bundle.into(),
+            Limits::default(),
+            Some(crate::InvoiceInputs { net: 21, tax: 4 }),
+            &rt,
+        )
+        .unwrap();
+        let run = profile.run;
+        let task = std::thread::spawn(move || profile.drive(&rt));
+        let until = std::time::Instant::now() + Duration::from_secs(90);
+        for role in ["tax-1", "net-1"] {
+            let path = area
+                .join("t3-receipts")
+                .join(format!("{run}-{role}.invoice"));
+            while !read_record::<serde_json::Value>(&path).is_ok_and(|v| v["granted"] == true) {
+                assert!(std::time::Instant::now() < until && !task.is_finished());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        offset.store(300_000, Ordering::SeqCst);
+        let stopped = task.join().unwrap().unwrap();
+        assert_eq!(stopped.status, Status::BudgetExhausted);
+        assert_eq!(stopped.limit, Some(crate::BudgetLimit::Duration));
+        assert_eq!(stopped.turns, 2);
+        assert!(stopped.lease.is_none() && stopped.gate.is_none());
+        assert_eq!(engine.snapshot().unwrap(), Some(stopped));
+        assert!(!area.join("total-1.claim").exists());
     })
     .await
     .unwrap();
