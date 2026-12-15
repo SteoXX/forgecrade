@@ -79,6 +79,142 @@ impl OfflineInvoice {
         self.invoice.diff()
     }
 
+    /// Journal a scoped control, without granting authority on historical plans.
+    ///
+    /// # Errors
+    /// Refuses a different run, invalid transition or changed payload.
+    pub fn control(&self, command: Control) -> Result<Plan> {
+        self.invoice.control_with(command, |plan| {
+            if plan.seed.run != self.run || plan.seed.runtime != Some(Runtime::T3) {
+                return Err(InvoiceError::Conflict);
+            }
+            Ok(())
+        })
+    }
+
+    /// Reopen the runtime for observation only. The peer must attest all
+    /// four original turns, including the independent verdict on this SHA.
+    fn verify_turns(&self, rt: &Handle, plan: &Plan) -> Result<()> {
+        let cancel = &self.invoice.cancel;
+        let peer = rt
+            .block_on(self.check.invoice_adapter(&self.state, cancel))
+            .map_err(|_| InvoiceError::ExternalRuntime)?;
+        let result = (|| {
+            let verify = |role: &str, turn: &Turn, output: &str| {
+                let intent = TurnIntent::new(
+                    &format!("{}-{role}", self.run),
+                    &turn.input_sha.to_string(),
+                    DispatchVersion::Scoped,
+                )
+                .map_err(|_| InvoiceError::Conflict)?;
+                let Observation::Completed(receipt) = rt
+                    .block_on(peer.inspect_snapshot(&intent, cancel))
+                    .map_err(|_| InvoiceError::ExternalRuntime)?
+                else {
+                    return Err(InvoiceError::Conflict);
+                };
+                let t = receipt.turn();
+                if receipt.output() != output
+                    || t.thread_id() != turn.thread_id
+                    || t.worktree() != turn.worktree
+                    || t.project_id() != turn.project_id
+                    || t.run_id() != turn.run_id
+                    || t.started_at() != turn.started_at
+                    || t.completed_at() != turn.completed_at
+                    || t.input_sha() != turn.input_sha.to_string()
+                {
+                    return Err(InvoiceError::Conflict);
+                }
+                Ok(())
+            };
+            for review in &plan.reviews {
+                verify(
+                    &review.job().name(),
+                    review.turn.as_ref().ok_or(InvoiceError::Conflict)?,
+                    &review.task.expected().to_string(),
+                )?;
+            }
+            let candidate = plan
+                .candidate
+                .as_ref()
+                .filter(|c| c.pass)
+                .ok_or(InvoiceError::Conflict)?;
+            verify(
+                "review",
+                &candidate.turn,
+                &format!("APPROVE {}", candidate.sha),
+            )
+        })();
+        rt.block_on(peer.into_transport().shutdown())
+            .map_err(|_| InvoiceError::Shutdown)?;
+        result
+    }
+
+    /// Decide the exact reviewed candidate. A repeated approval may observe
+    /// an existing reference, but never attempts a second publication.
+    ///
+    /// # Errors
+    /// Refuses expired gates, changes of scope or unverifiable evidence.
+    pub fn decide(&self, rt: &Handle, decision: Decision) -> Result<Plan> {
+        let seen = self.snapshot()?;
+        if let Some(recorded) = &seen.decision {
+            if recorded != &decision {
+                return Err(InvoiceError::Conflict);
+            }
+            if seen.status != Status::Approved {
+                return Ok(seen);
+            }
+        } else if seen.status != Status::AwaitingApproval
+            || seen.paused
+            || seen.gate.as_ref() != Some(&decision.gate)
+            || self.invoice.now()? >= decision.gate.expires_at
+        {
+            return Err(InvoiceError::Conflict);
+        }
+        let repo = self.invoice.repo()?;
+        if decision.choice == Choice::Approve {
+            self.invoice.authority()?;
+            self.verify_turns(rt, &seen)?;
+            repo.diff(&seen)?;
+        }
+        let change = self.invoice.update(|current, _| {
+            if current != Some(&seen) {
+                return Err(InvoiceError::Conflict);
+            }
+            if seen.decision.is_some() {
+                return Ok(Vec::new());
+            }
+            self.invoice.authority()?;
+            Ok(vec![PlanEvent::Decided {
+                at: self.invoice.now()?,
+                decision: decision.clone(),
+                snapshot: None,
+            }])
+        })?;
+        let approved = Invoice::required(&change.events)?;
+        if approved.status != Status::Approved {
+            return Ok(approved);
+        }
+        let guard = || {
+            self.invoice.authority()?;
+            if self.invoice.now()? >= decision.gate.expires_at || self.snapshot()? != approved {
+                return Err(InvoiceError::Conflict);
+            }
+            Ok(())
+        };
+        let sha = repo.deliver_offline(&approved, change.appended, &guard)?;
+        let done = self.invoice.update(|current, _| {
+            if current != Some(&approved) {
+                return Err(InvoiceError::Conflict);
+            }
+            Ok(vec![PlanEvent::Integrated {
+                at: self.invoice.now()?,
+                sha,
+            }])
+        })?;
+        Invoice::required(&done.events)
+    }
+
     /// Execute reserved DAG jobs and the separate candidate review. Call on
     /// a blocking worker, with the runtime used for networkless RPC.
     ///

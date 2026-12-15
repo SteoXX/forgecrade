@@ -328,9 +328,17 @@ impl Invoice {
     ///
     /// Returns an error for an invalid transition, wrong run, or a reused key with a different payload.
     pub fn control(&self, command: Control) -> Result<Plan> {
+        self.control_with(command, Self::local)
+    }
+
+    fn control_with(
+        &self,
+        command: Control,
+        validate: impl FnOnce(&Plan) -> Result<()>,
+    ) -> Result<Plan> {
         let change = self.update(|current, events| {
             let plan = current.ok_or(InvoiceError::Conflict)?;
-            Self::local(plan)?;
+            validate(plan)?;
             if plan.seed.run != command.run {
                 return Err(InvoiceError::Conflict);
             }

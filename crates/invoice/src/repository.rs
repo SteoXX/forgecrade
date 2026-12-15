@@ -750,6 +750,63 @@ impl Repository {
         })
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn deliver_offline(
+        &self,
+        plan: &Plan,
+        owner: bool,
+        guard: &impl Fn() -> Result<()>,
+    ) -> Result<Oid> {
+        self.verify_history(plan)?;
+        let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;
+        let sha = gate.candidate_sha.ok_or(InvoiceError::Conflict)?;
+        verified(
+            plan.status == crate::Status::Approved
+                && plan
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|c| c.pass && c.sha == sha)
+                && self.base()? == gate.base_sha
+                && gate.sources.len() == 3,
+        )?;
+        let entries = files(&self.path, sha)?;
+        verified(entries.iter().map(|(name, _)| name.as_str()).eq([
+            "README.md",
+            "net.txt",
+            "tax.txt",
+            "total.txt",
+        ]))?;
+        for source in &gate.sources {
+            read(
+                &self.path,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &source.sha.to_string(),
+                    &sha.to_string(),
+                ],
+            )?;
+            let bytes = object(
+                &self.path,
+                &format!("{sha}:{}", file(plan, source.task)),
+                "blob",
+            )?
+            .1;
+            verified(numeric(&bytes)? == source.task.expected())?;
+        }
+        if owner {
+            verified(self.destination()?.is_none())?;
+            let updates = format!(
+                "verify refs/heads/main {}\ncreate {} {sha}\nprepare\n",
+                gate.base_sha,
+                Destination::REF
+            );
+            commit_reference(&self.path, &self.root, updates.as_bytes(), guard)?;
+        }
+        verified(self.destination()? == Some(sha))?;
+        Ok(sha)
+    }
+
     fn verify_history(&self, plan: &Plan) -> Result<()> {
         self.validate_metadata()?;
         let gate = plan.gate.as_ref().ok_or(InvoiceError::Conflict)?;

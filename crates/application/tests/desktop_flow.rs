@@ -1686,7 +1686,14 @@ async fn offline_invoice_runs_the_reserved_dag_and_reviews_exact_candidate()
         .map_err(|e| e.code)?;
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
-        assert_eq!(profile.snapshot()?.turns, 0);
+        use forgecrade_invoice::{Choice, Control, ControlAction, Decision};
+        let seed = profile.snapshot()?;
+        assert_eq!(seed.turns, 0);
+        let pause = Control::new(seed.seed.run, ControlAction::Pause);
+        assert!(profile.control(pause)?.paused);
+        assert!(profile.drive(&rt)?.paused);
+        assert_eq!(profile.control(pause)?.turns, 0);
+        profile.control(Control::new(seed.seed.run, ControlAction::Resume))?;
         let gate = profile.drive(&rt)?;
         assert_eq!(gate.status, forgecrade_invoice::Status::AwaitingApproval);
         assert_eq!(gate.turns, 4);
@@ -1702,6 +1709,26 @@ async fn offline_invoice_runs_the_reserved_dag_and_reviews_exact_candidate()
         let diff = profile.diff()?.unwrap();
         assert!(diff.contains("+122"));
         assert_eq!(profile.drive(&rt)?, gate);
+        assert_eq!(profile.diff()?.as_ref(), Some(&diff));
+        let decision = Decision {
+            gate: gate.gate.clone().unwrap(),
+            choice: Choice::Approve,
+        };
+        let done = profile.decide(&rt, decision.clone())?;
+        assert_eq!(done.integrated_sha, Some(review.sha));
+        assert_eq!(done.turns, 4);
+        assert_eq!(profile.decide(&rt, decision.clone())?, done);
+        assert!(
+            profile
+                .decide(
+                    &rt,
+                    Decision {
+                        choice: Choice::Reject,
+                        ..decision
+                    }
+                )
+                .is_err()
+        );
         assert_eq!(profile.diff()?.as_ref(), Some(&diff));
         Ok::<_, forgecrade_invoice::InvoiceError>(())
     })
