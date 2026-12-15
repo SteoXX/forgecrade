@@ -381,3 +381,37 @@ fn config_is_checked_again_after_changes_in_the_existing_repository() -> TestRes
     assert_eq!(repo.head("main")?, sha);
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn interruption_before_edit_installation_leaves_checkout_recoverable() -> TestResult {
+    let dir = tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let repo = IsolatedRepository::create(&root.join("repo"))?;
+    let base = repo.seed(&[("text.txt", b"seed\n")], "seed")?;
+    let id = Uuid::new_v4();
+    let tree = repo.checkout(id, &base)?;
+    let before = digest(b"seed\n");
+    let edits = [Edit {
+        path: "text.txt",
+        before: &before,
+        text: "changed\n",
+    }];
+    let residue = root.join("interrupted");
+    let result = repo.record_guarded(&tree, "offline task", &edits, &|| {
+        let staged = fs::read_dir(&root)?
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with(".edit-"))
+            .unwrap();
+        fs::rename(staged.path(), &residue)?;
+        Err(GitError::Unverified)
+    });
+    assert!(matches!(result, Err(GitError::Unverified)));
+    assert_eq!(fs::read(residue)?, b"changed\n");
+    assert_eq!(fs::read(tree.path().join("text.txt"))?, b"seed\n");
+    let resume = || repo.reconcile_edits(id, &base, "offline task", &edits, &|| Ok(()));
+    let sha = resume()?.sha;
+    assert_eq!(resume()?.sha, sha);
+    assert_eq!(repo.repository().parents(&sha)?, [base]);
+    Ok(())
+}

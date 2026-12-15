@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::GitError;
@@ -503,7 +503,18 @@ impl IsolatedRepository {
     ) -> Result<(), GitError> {
         let path = tree.path.join(edit.path);
         let parent = canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
-        let mut staging = NamedTempFile::new_in(parent)?;
+        // An interrupted staging file cannot become an untracked checkout path.
+        let scratch = canonical_dir(tree.path.parent().ok_or(GitError::InvalidInput)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fs::metadata(&scratch)?.dev() != fs::metadata(&parent)?.dev() {
+                return Err(GitError::Unverified);
+            }
+        }
+        let mut staging = tempfile::Builder::new()
+            .prefix(".edit-")
+            .tempfile_in(&scratch)?;
         let previous = regular(&path, CHANGE_LIMIT)?;
         staging.as_file().set_permissions(previous.permissions())?;
         staging.write_all(edit.text.as_bytes())?;
@@ -512,7 +523,17 @@ impl IsolatedRepository {
             return Err(GitError::Unverified);
         }
         guard()?;
+        if parent != canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?
+            || digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before
+        {
+            return Err(GitError::Unverified);
+        }
         staging.persist(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        {
+            fs::File::open(parent)?.sync_all()?;
+            fs::File::open(scratch)?.sync_all()?;
+        }
         Ok(())
     }
 
