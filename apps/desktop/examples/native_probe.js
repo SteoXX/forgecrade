@@ -84,9 +84,14 @@ setInterval(() => {
     if (contains('status','Piano T3 in sola lettura') && visible(document.querySelector('.gate-summary')) &&
         !button('Approva integrazione') && !button('Rifiuta integrazione') && !button('Riprendi piano') && !button('Annulla piano') && !button('Sospendi piano') &&
         !button('Riconcilia piano') && !button('Verifica consegna')) report('historical')
+    const resume=button('Riprendi piano')
+    if (resume && !resume.disabled && !seen.has('resume-invoice')) {
+        resume.focus()
+        report('resume-invoice')
+    }
     const modules=document.querySelector('.plan-list')
     const stop=button('Annulla piano')
-    if (visible(modules) && modules.innerText.includes('Prenotato · tentativo 1') && stop && !stop.disabled && !seen.has('reserved')) {
+    if (visible(modules) && (modules.innerText.includes('Prenotato · tentativo 1') || (seen.has('resume-invoice') && modules.innerText.includes('Prenotato · tentativo 2'))) && stop && !stop.disabled && !seen.has('reserved')) {
         stop.focus()
         report('reserved')
     }

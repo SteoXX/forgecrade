@@ -3,6 +3,9 @@
 use super::*;
 use invoice::{Control, Decision, Invoice, Plan, Scenario};
 
+/// Receives the recorded local reservation without any dispatch authority.
+pub type ReservationObserver = Arc<dyn Fn(&Plan) + Send + Sync>;
+
 /// Accept an existing dedicated Invoice journal or the original common journal.
 /// New installations keep all workflows in one database for coherent backups.
 pub(super) fn journal(
@@ -86,6 +89,7 @@ impl Client {
         let session = Arc::clone(&self.session);
         let cancel = self.cancellation.child_token();
         let changes = self.changes.clone();
+        let observer = self.invoice_reserved.clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| {
                 let engine = {
@@ -102,7 +106,13 @@ impl Client {
                         .map(Some)
                         .map_err(|_| AppError::Uncertain);
                 }
-                engine.resume_pending().map_err(|_| AppError::Uncertain)
+                engine
+                    .resume_observed(move |plan| {
+                        if let Some(observer) = &observer {
+                            observer(plan);
+                        }
+                    })
+                    .map_err(|_| AppError::Uncertain)
             })();
             if result.is_err() {
                 tracing::warn!("invoice resume requires reconciliation");

@@ -9,7 +9,7 @@ mod atlas;
 mod checks;
 mod fixtures;
 mod intents;
-pub use fixtures::InvoiceCommand;
+pub use fixtures::{InvoiceCommand, ReservationObserver};
 mod minutes;
 mod projects;
 mod receipts;
@@ -250,6 +250,7 @@ struct Session {
 pub struct Client {
     session: Arc<Mutex<Session>>,
     invoice_supported: bool,
+    invoice_reserved: Option<fixtures::ReservationObserver>,
     changes: watch::Sender<u64>,
     checks: Arc<Semaphore>,
     text: Arc<TextWorkflow>,
@@ -290,6 +291,14 @@ impl Client {
 
     /// Open one specific application root, also used for isolated end-to-end testing.
     pub async fn open_at(root: PathBuf) -> Result<Self, AppError> {
+        Self::open_observed(root, None).await
+    }
+
+    /// Observe committed local reservations outside SQLite and before their Git effects.
+    pub async fn open_observed(
+        root: PathBuf,
+        invoice_reserved: Option<fixtures::ReservationObserver>,
+    ) -> Result<Self, AppError> {
         let (mut session, text, invoice_supported, resume) =
             tokio::task::spawn_blocking(move || {
                 let owner = Instance::acquire(&root).map_err(state_error)?;
@@ -330,6 +339,7 @@ impl Client {
         let client = Self {
             session: Arc::new(Mutex::new(session)),
             invoice_supported,
+            invoice_reserved,
             text: Arc::new(text),
             checks: Arc::new(Semaphore::new(STANDALONE_CHECKS)),
             changes: watch::channel(0).0,

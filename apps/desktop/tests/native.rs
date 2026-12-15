@@ -1440,7 +1440,7 @@ fn select_directory(
 
 #[test]
 #[ignore = "requires pinned T3 0.1.16, Linux sandbox, private Xvfb and native_probe"]
-fn sandbox_invoice_reopens_networkless_candidate() -> TestResult<()> {
+fn pinned_invoice_reopens_networkless_candidate() -> TestResult<()> {
     use forgecrade_application::invoice::{Invoice, Status};
     let arena = tempfile::tempdir()?;
     let root = arena.path();
@@ -1504,5 +1504,52 @@ fn sandbox_invoice_reopens_networkless_candidate() -> TestResult<()> {
         thread::sleep(Duration::from_millis(200));
     }
     desktop.stop()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires private Xvfb and native_probe"]
+fn native_invoice_resume_retains_cancel_control() -> TestResult<()> {
+    use forgecrade_application::invoice::{Control, ControlAction, Invoice, Scenario, Status};
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let display = IsolatedDisplay::start(root)?;
+    let state = root.join("data/forgecrade/state");
+    let runtime = tokio::runtime::Runtime::new()?;
+    drop(runtime.block_on(Client::open_at(state.clone()))?);
+    let engine = Invoice::open(&state.join("forgecrade.sqlite"), &state.join("invoice"))?;
+    let paused = engine.run_observed(Scenario::Standard, None, |plan| {
+        engine
+            .control(Control::new(plan.seed.run, ControlAction::Pause))
+            .unwrap();
+    })?;
+    assert!(paused.paused);
+    let mut desktop = Desktop::launch(&display, root, Some("resume"))?;
+    let window = mapped(&display, &mut desktop)?;
+    display.click(window, 403, 34)?;
+    observed(&mut desktop, root, "resume-invoice")?;
+    display.focus_and_key(window, "Return")?;
+    observed(&mut desktop, root, "reserved")?;
+    let live = engine.snapshot()?.ok_or("resume")?;
+    assert_eq!(live.seed.run, paused.seed.run);
+    assert_eq!(live.status, Status::Reserved);
+    assert_eq!(live.pending, paused.next_wave()?);
+    assert_eq!(live.turns, paused.turns + 2);
+    display.focus_and_key(window, "Return")?;
+    wait_for("revoke resumed work", || {
+        Ok(engine
+            .snapshot()?
+            .filter(|p| p.status == Status::Cancelling))
+    })?;
+    fs::write(root.join("resume-release"), [])?;
+    let done = wait_for("cancel resumed work", || {
+        desktop.running()?;
+        Ok(engine.snapshot()?.filter(|p| p.status == Status::Cancelled))
+    })?;
+    assert_eq!(done.turns, live.turns);
+    assert!(done.integrated_sha.is_none() && done.lease.is_none());
+    desktop.stop()?;
+    let client = runtime.block_on(Client::open_at(state))?;
+    assert_eq!(runtime.block_on(client.invoice_snapshot())?, Some(done));
     Ok(())
 }

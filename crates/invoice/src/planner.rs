@@ -412,6 +412,14 @@ impl Invoice {
     ///
     /// Rejects inconsistent journal state and propagates scoped execution failures.
     pub fn resume_pending(&self) -> Result<Option<Plan>> {
+        self.resume_observed(|_| {})
+    }
+
+    /// Observe reservations made while consuming a durable local resume.
+    ///
+    /// # Errors
+    /// Propagates journal and execution errors.
+    pub fn resume_observed(&self, reserved: impl FnMut(&Plan)) -> Result<Option<Plan>> {
         let events = journal::load(&self.database)?;
         let Some(plan) = journal::state(&events)? else {
             return Ok(None);
@@ -421,7 +429,9 @@ impl Invoice {
             && !plan.paused
             && matches!(events.last(),Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
         {
-            return self.run(plan.seed.scenario, plan.seed.limits).map(Some);
+            return self
+                .run_observed(plan.seed.scenario, plan.seed.limits, reserved)
+                .map(Some);
         }
         Ok(Some(plan))
     }

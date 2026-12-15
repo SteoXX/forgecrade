@@ -35,6 +35,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Some(client)
         }
+        "resume" => {
+            let root = std::env::current_dir()?;
+            Some(
+                runtime.block_on(forgecrade_application::Client::open_observed(
+                    root.join("data/forgecrade/state"),
+                    Some(std::sync::Arc::new(move |_| {
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        while !root.join("resume-release").is_file()
+                            && std::time::Instant::now() < until
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    })),
+                ))?,
+            )
+        }
         "consent" | "invoice" | "inbox" | "history" | "minutes" | "planning" | "restore"
         | "atlas" => None,
         _ => return Err("unsupported scenario".into()),
@@ -110,6 +126,7 @@ fn Probe() -> Element {
                     | "consent"
                     | "choose"
                     | "proposed"
+                    | "resume-invoice"
                     | "reserved"
                     | "cancelling"
                     | "revoked"

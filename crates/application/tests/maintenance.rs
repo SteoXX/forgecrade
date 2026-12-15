@@ -733,3 +733,63 @@ async fn reopen_continues_only_the_unconsumed_invoice_resume() -> TestResult {
     assert_eq!(events, fixture.audit()?);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_during_reopened_resume_retains_exact_reservation() -> TestResult {
+    use forgecrade_application::{
+        Client,
+        invoice::{Control, ControlAction, Hold, Invoice, Scenario},
+    };
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = private_state(&temp)?;
+    let engine = Invoice::open(&root.join("forgecrade.sqlite"), &root.join("invoice"))?;
+    let paused = engine.run_observed(Scenario::Standard, None, |plan| {
+        engine
+            .control(Control::new(plan.seed.run, ControlAction::Pause))
+            .unwrap();
+    })?;
+    engine.control(Control::new(paused.seed.run, ControlAction::Resume))?;
+    let (release, latch) = mpsc::channel();
+    let latch = Mutex::new(latch);
+    let (entered, observed) = mpsc::channel();
+    let client = Client::open_observed(
+        root.clone(),
+        Some(Arc::new(move |plan| {
+            entered.send(plan.clone()).unwrap();
+            latch
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })),
+    )
+    .await?;
+    let active = observed.recv_timeout(Duration::from_secs(10))?;
+    assert_eq!(active.pending, paused.next_wave()?);
+    assert_eq!(active.turns, paused.turns + 2);
+    assert_eq!(active.seed, paused.seed);
+    assert_eq!(client.invoice_snapshot().await?, Some(active.clone()));
+    drop(client);
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.snapshot().unwrap().unwrap().lease.is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    let held = engine.snapshot()?.ok_or("state")?;
+    assert_eq!(held.hold, Some(Hold::Interrupted));
+    assert_eq!(held.pending, active.pending);
+    assert_eq!(held.turns, active.turns);
+    assert_eq!(held.reviews, paused.reviews);
+    assert_eq!(
+        Client::open_at(root).await?.invoice_snapshot().await?,
+        Some(held)
+    );
+    Ok(())
+}
