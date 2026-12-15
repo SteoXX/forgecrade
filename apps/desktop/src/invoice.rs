@@ -573,6 +573,7 @@ fn Gate(
     time: Option<u64>,
     submit: Callback<Action>,
 ) -> Element {
+    let mut gate_focus = use_signal(|| false);
     let expired = time.is_none_or(|value| value >= gate.expires_at);
     let expires_in = time.map_or(0, |time| {
         gate.expires_at.saturating_sub(time).div_ceil(1000)
@@ -592,13 +593,15 @@ fn Gate(
                     code { "{source.sha}" }
                 }
             }
-            if expired { p { class: "warning", "Approvazione scaduta" } }
+            if expired { {crate::visual::gate_notice(gate_focus, "Approvazione scaduta")} }
             else { p { class: "muted", "Scadenza tra {expires_in / 60}m {expires_in % 60}s" } }
             if enabled && !expired {
                 if !approve_enabled {
                     p { class: "muted", "Controlla «Diff e test» prima di approvare." }
                 }
                 div { class: "actions",
+                    onfocusin: move |_| gate_focus.set(true),
+                    onfocusout: move |_| gate_focus.set(false),
                     button {
                         r#type: "button", class: "btn accent", disabled: !approve_enabled,
                         onclick: move |_| {

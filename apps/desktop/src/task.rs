@@ -22,6 +22,7 @@ enum Action {
 pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Element {
     let mut snapshot = use_signal(|| None::<TaskState>);
     let mut problem = use_signal(|| None::<String>);
+    let mut gate_focus = use_signal(|| false);
     let mut clock = use_signal(now);
     let submit = use_callback(move |action: Action| {
         if *working.peek() {
@@ -159,12 +160,14 @@ pub(crate) fn Task(client: Signal<Option<Client>>, working: Signal<bool>) -> Ele
                                     ShaLine { value: gate.diff_hash.clone(), label: "Impronta del diff" }
                                     pre { class: "diff evidence", "{diff}" }
                                     if exact && !unexpired {
-                                        p { role: "status", class: "warning", "Approvazione scaduta" }
+                                        {crate::visual::gate_notice(gate_focus, "Approvazione scaduta")}
                                     }
                                     if exact && unexpired {
                                         div { class: "gate-summary",
                                             div { class: "eyebrow active", Icon { glyph: Glyph::Shield } "Audit locale · Rischio basso" }
                                             div { class: "actions",
+                                                onfocusin: move |_| gate_focus.set(true),
+                                                onfocusout: move |_| gate_focus.set(false),
                                                 button {
                                                     class: "btn accent", r#type: "button", disabled: busy,
                                                     onclick: move |_| {

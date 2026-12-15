@@ -9,6 +9,22 @@ const GEIST: &[u8] = include_bytes!("../assets/geist.woff2");
 const PLEX: &[u8] = include_bytes!("../assets/ibm-plex-mono.woff2");
 const PLEX_EXT: &[u8] = include_bytes!("../assets/ibm-plex-mono-ext.woff2");
 
+/// Capture focus during render, before the old controls dispatch focusout.
+pub(crate) fn gate_notice(mut focused: Signal<bool>, message: &'static str) -> Element {
+    let transfer = *focused.peek();
+    rsx! {
+        p { class: "warning", role: "status", tabindex: "-1",
+            onmounted: move |event| async move {
+                focused.set(false);
+                if transfer {
+                    let _ = event.data().set_focus(true).await;
+                }
+            },
+            "{message}"
+        }
+    }
+}
+
 pub(crate) fn serve_asset(request: AssetRequest, responder: RequestAsyncResponder) {
     let (content_type, bytes, status): (&str, &[u8], _) =
         match (request.method(), request.uri().path()) {

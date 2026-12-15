@@ -143,6 +143,7 @@ fn Candidate(
         ProjectMode::Standard => try_consume_context::<Signal<Option<Client>>>(),
         ProjectMode::Pilot(_) => None,
     };
+    let mut gate_focus = use_signal(|| false);
     let mut diff = use_signal(DiffState::default);
     let mut clock = use_signal(now);
     let _ = use_future(move || async move {
@@ -164,9 +165,7 @@ fn Candidate(
     );
     rsx! {
         div { class: "candidate",
-            p { class: "muted",
-                if expired { "Approvazione scaduta" } else { "Scadenza tra {remaining / 60}m {remaining % 60}s" }
-            }
+            if expired { {crate::visual::gate_notice(gate_focus, "Approvazione scaduta")} } else { p { class: "muted", "Scadenza tra {remaining / 60}m {remaining % 60}s" } }
             button {
                 r#type: "button", class: "btn outline action-start",
                 disabled: matches!(*diff.read(), DiffState::Checking),
@@ -206,6 +205,8 @@ fn Candidate(
             }
             if !disabled && !expired {
                 div { class: "actions",
+                    onfocusin: move |_| gate_focus.set(true),
+                    onfocusout: move |_| gate_focus.set(false),
                     button {
                         r#type: "button", class: "btn accent",
                         disabled: !valid,
