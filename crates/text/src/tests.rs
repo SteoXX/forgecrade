@@ -257,6 +257,11 @@ async fn local_text_executes_correction_and_delivers_only_exact_approved_candida
         launch,
     } = prepare()?;
     let initial = worker.read(scope)?;
+    let history = _temp.path().join("historical");
+    fs::create_dir(&history)?;
+    let database = history.join("state.sqlite");
+    Store::open(&worker.database)?.backup()?.save(&database)?;
+    let historical = TextWorkflow::new(database, history);
     let supported = forgecrade_runtime::probe_check_support().await;
     let token = CancellationToken::new();
     let result = worker.apply(scope.root, launch, token.clone()).await;
@@ -278,6 +283,7 @@ async fn local_text_executes_correction_and_delivers_only_exact_approved_candida
         return Err(TextError::State);
     };
     let flow = workflow(scope, &view)?;
+    historical_gate_is_inert(&worker, &historical, scope, &initial, flow, gate).await?;
     assert!(flow.attempts.iter().any(|entry| {
         entry.task == WorkTask::Qa
             && entry
@@ -665,6 +671,82 @@ async fn orphan_stop_waits_for_inherited_lease_and_reconciles_once() -> Result<(
             .reconcile(scope.root, scope.project, scope.run)
             .await?,
         done
+    );
+    Ok(())
+}
+
+async fn historical_gate_is_inert(
+    source: &TextWorkflow,
+    history: &TextWorkflow,
+    scope: Scope,
+    initial: &ProjectView,
+    flow: &Workflow,
+    gate: WorkGate,
+) -> Result<()> {
+    // Reuse the valid timing, graph and QA results of the local run in an
+    // independent synthetic T3 journal with one distinct turn per agent.
+    for event in Store::open(&source.database)?.project_events(scope.root, scope.project)? {
+        if event.version <= initial.version {
+            continue;
+        }
+        let mut action = event.data;
+        match &mut action {
+            ProjectAction::Launch { mode, .. } => *mode = WorkMode::T3,
+            ProjectAction::Step {
+                step: WorkStep::Finish { outcome },
+                ..
+            } => {
+                let attempt = flow
+                    .attempts
+                    .iter()
+                    .find(|a| a.id == outcome.id)
+                    .ok_or(TextError::State)?;
+                if attempt.task != WorkTask::Qa {
+                    outcome.turn = Some(forgecrade_domain::PlanTurn {
+                        project_id: "synthetic".into(),
+                        thread_id: format!("thread-{}", event.version),
+                        run_id: format!("run-{}", event.version),
+                        worktree: format!("tree-{}", event.version),
+                        input_sha: attempt.input,
+                        started_at: attempt.started_at,
+                        completed_at: event.at,
+                    });
+                }
+            }
+            _ => {}
+        }
+        history.append_at(scope, &action, event.at)?;
+    }
+    let before = history.read(scope)?;
+    assert_eq!(phase(scope, &before)?, ApprovalPhase::Gate(gate));
+    let events = Store::open(&history.database)?.project_events(scope.root, scope.project)?;
+    for choice in [Choice::Approve, Choice::Reject] {
+        let decision = ProjectAction::Decide {
+            scope: CommandScope {
+                key: OperationId::new(),
+                project: scope.project,
+                version: before.version,
+            },
+            run: scope.run,
+            gate,
+            choice,
+        };
+        assert!(matches!(
+            history
+                .apply(scope.root, decision, CancellationToken::new())
+                .await,
+            Err(TextError::Unavailable)
+        ));
+        assert_eq!(
+            history
+                .reconcile(scope.root, scope.project, scope.run)
+                .await?,
+            before
+        );
+    }
+    assert_eq!(
+        Store::open(&history.database)?.project_events(scope.root, scope.project)?,
+        events
     );
     Ok(())
 }
