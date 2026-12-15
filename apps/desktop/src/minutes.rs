@@ -117,13 +117,8 @@ pub(crate) fn Minutes(
                             }
                         }
                         if data.status == MinutesStatus::Registered {
-                            button { class: "btn accent action-start", r#type: "button",
-                                disabled: busy || !checks_available,
-                                onclick: move |_| submit.call(Action::Start(project)),
-                                "Avvia Minutes con peer locale"
-                            }
-                            if !checks_available {
-                                p { role: "status", class: "notice warning", "Avvio non disponibile. I controlli isolati richiesti da Minutes non sono disponibili su questo sistema." }
+                            MinutesStart { busy, checks_available,
+                                start: move |_| submit.call(Action::Start(project))
                             }
                         }
                     }
@@ -219,5 +214,41 @@ const fn status_label(status: MinutesStatus) -> (&'static str, &'static str) {
         MinutesStatus::Rejected => ("Consegna rifiutata", "bad"),
         MinutesStatus::Delivered => ("Consegnato nella ref locale", "positive"),
         MinutesStatus::Uncertain => ("Decisione registrata · Consegna da verificare", "warning"),
+    }
+}
+
+#[component]
+fn MinutesStart(busy: bool, checks_available: bool, start: EventHandler<()>) -> Element {
+    rsx! {
+        button { class: "btn accent action-start", r#type: "button",
+            disabled: busy || !checks_available,
+            onclick: move |_| start.call(()),
+            "Avvia Minutes con peer locale"
+        }
+        if !checks_available {
+            p { role: "status", class: "notice warning", "Avvio non disponibile. I controlli isolati richiesti da Minutes non sono disponibili su questo sistema." }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn start_explains_unavailable_checks_and_disables_during_work() {
+        for (busy, checks_available) in [(false, true), (true, true), (false, false)] {
+            let mut dom = VirtualDom::new_with_props(
+                |(busy, checks_available)| {
+                    rsx! {
+                        MinutesStart { busy, checks_available, start: |_| {} }
+                    }
+                },
+                (busy, checks_available),
+            );
+            dom.rebuild_in_place();
+            let markup = dioxus_ssr::render(&dom);
+            assert_eq!(markup.contains("disabled"), busy || !checks_available);
+            assert_eq!(markup.contains("Avvio non disponibile"), !checks_available);
+        }
     }
 }
