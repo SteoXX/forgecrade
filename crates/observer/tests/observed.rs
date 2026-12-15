@@ -43,6 +43,17 @@ fn write_json(path: &Path, value: &Value) -> Result<(), Box<dyn std::error::Erro
 #[tokio::test]
 async fn verifies_legacy_author_commit_and_detects_worktree_and_receipt_drift()
 -> Result<(), Box<dyn std::error::Error>> {
+    verify(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires Linux Bubblewrap user namespaces and temporary overlay support"]
+async fn recovers_missing_receipt_through_native_read_only_overlay()
+-> Result<(), Box<dyn std::error::Error>> {
+    verify(true).await
+}
+
+async fn verify(reconstruct: bool) -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
@@ -196,6 +207,103 @@ async fn verifies_legacy_author_commit_and_detects_worktree_and_receipt_drift()
         observe_worker(&request, Default::default()).await.reason,
         Reason::TurnUnconfirmed
     );
+    if reconstruct {
+        use forgecrade_observer::{OverlayRuntime, observe_worker_with_overlay};
+
+        let runtime = area.join("t3-runtime");
+        let title = format!("forgecrade {key} {base}");
+        let thread = json!({
+            "projectId":"project", "threadId":"thread", "latestRunId":"turn",
+            "title":title,
+        });
+        let mut detail_thread = thread.clone();
+        let data = detail_thread
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("invalid fixture thread"))?;
+        data.extend([
+            ("providerInstanceId".to_owned(), json!("codex")),
+            ("model".to_owned(), json!("gpt-6-luna")),
+            ("runCount".to_owned(), json!(1)),
+            ("pendingRequestCount".to_owned(), json!(0)),
+            ("status".to_owned(), json!("completed")),
+            ("branch".to_owned(), json!(branch)),
+            ("worktreePath".to_owned(), json!(tree)),
+        ]);
+        let list = runtime.join("fixture-list.json");
+        let detail = runtime.join("fixture-detail.json");
+        write_json(&list, &json!([thread]))?;
+        let mut wire = json!({
+            "thread":detail_thread, "messages":[{"role":"assistant","runId":"turn","text":"DONE"}], "error":null,
+        });
+        write_json(&detail, &wire)?;
+
+        let bundle = root.join("bundle");
+        std::fs::create_dir(&bundle)?;
+        let binary = bundle.join("t3");
+        let compiled = Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&binary)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/t3_fixture.rs"))
+            .status()?;
+        assert!(compiled.success());
+        let config = OverlayRuntime {
+            t3_binary: binary,
+            helper: Path::new(env!("CARGO_BIN_EXE_forgecrade-observer")).canonicalize()?,
+        };
+        let observed = observe_worker_with_overlay(&request, &config, Default::default()).await;
+        assert_eq!(observed.reason, Reason::EvidenceVerified, "{observed:?}");
+        assert_eq!(
+            observed.commit.map(|sha| sha.to_string()).as_deref(),
+            Some(candidate.as_str())
+        );
+        assert!(!receipt_path.exists());
+        assert!(!runtime.join("overlay-only").exists());
+        assert!(!runtime.join("worktrees/should-remain-readonly").exists());
+        assert!(!repo.join(".git/should-remain-readonly").exists());
+
+        let socket = runtime.join("unexpected.sock");
+        use std::os::fd::AsRawFd;
+        let runtime_dir = std::fs::File::open(&runtime)?;
+        // /proc/self/fd keeps the synthetic socket address short enough for sun_path.
+        let listener = std::os::unix::net::UnixListener::bind(format!(
+            "/proc/self/fd/{}/unexpected.sock",
+            runtime_dir.as_raw_fd()
+        ))?;
+        assert_eq!(
+            observe_worker_with_overlay(&request, &config, Default::default())
+                .await
+                .reason,
+            Reason::TurnUnconfirmed,
+        );
+        assert!(!receipt_path.exists());
+        drop(listener);
+        std::fs::remove_file(socket)?;
+
+        wire["thread"]["status"] = json!("running");
+        write_json(&detail, &wire)?;
+        let pending = observe_worker_with_overlay(&request, &config, Default::default()).await;
+        assert_eq!(pending.reason, Reason::TurnPending);
+        assert!(pending.commit.is_none());
+        assert!(!receipt_path.exists());
+
+        // Rechecking a stored receipt against the saved T3 state detects a
+        // conflicting turn instead of trusting or overwriting the old receipt.
+        wire["thread"]["status"] = json!("completed");
+        let mut wrong_receipt = receipt.clone();
+        wrong_receipt["turn"]["runId"] = json!("different-turn");
+        write_json(&receipt_path, &wrong_receipt)?;
+        write_json(&detail, &wire)?;
+        assert_eq!(
+            observe_worker_with_overlay(&request, &config, Default::default())
+                .await
+                .reason,
+            Reason::TurnUnconfirmed,
+        );
+        assert_eq!(
+            std::fs::read(&receipt_path)?,
+            serde_json::to_vec(&wrong_receipt)?
+        );
+    }
     write_json(&receipt_path, &receipt)?;
     let observed = observe_worker(&request, Default::default()).await;
     assert_eq!(observed.reason, Reason::EvidenceVerified, "{observed:?}");

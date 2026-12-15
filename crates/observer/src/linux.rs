@@ -1,5 +1,5 @@
 use crate::{
-    ObserverReport, ObserverRequest, Reason,
+    ObserverReport, ObserverRequest, OverlayRuntime, Reason, overlay,
     snapshot::{Snapshot, bounded, canonical},
 };
 use forgecrade_domain::{
@@ -43,12 +43,17 @@ fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Reason> {
     serde_json::from_slice(&bytes).map_err(|_| Reason::TurnUnconfirmed)
 }
 
-pub(crate) async fn observe(request: ObserverRequest, cancel: CancellationToken) -> ObserverReport {
+pub(crate) async fn observe(
+    request: ObserverRequest,
+    configuration: Option<OverlayRuntime>,
+    cancel: CancellationToken,
+) -> ObserverReport {
     let runtime = tokio::runtime::Handle::current();
     let token = cancel.child_token();
     let child_token = token.clone();
-    let worker =
-        tokio::task::spawn_blocking(move || observe_locked(&request, &child_token, &runtime));
+    let worker = tokio::task::spawn_blocking(move || {
+        observe_locked(&request, configuration.as_ref(), &child_token, &runtime)
+    });
     let reason = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Reason::Timeout),
@@ -63,18 +68,20 @@ pub(crate) async fn observe(request: ObserverRequest, cancel: CancellationToken)
 
 fn observe_locked(
     request: &ObserverRequest,
+    configuration: Option<&OverlayRuntime>,
     cancel: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> Result<ObserverReport, Reason> {
     let end = Instant::now() + MAX_WAIT;
     let snapshot = Snapshot::open(&request.state_dir)?;
-    let result = observe_copy(request, &snapshot, end, cancel, runtime);
+    let result = observe_copy(request, configuration, &snapshot, end, cancel, runtime);
     snapshot.verify()?;
     result
 }
 
 fn observe_copy(
     request: &ObserverRequest,
+    configuration: Option<&OverlayRuntime>,
     snapshot: &Snapshot,
     end: Instant,
     cancel: &CancellationToken,
@@ -141,7 +148,17 @@ fn observe_copy(
     verify_roots(&repo, &source, run)?;
     verify_prior(&workflow, &repo, run)?;
 
-    let observed = receipt(&workflow, &intent)?;
+    let stored = archived_receipt(&workflow, &intent)?;
+    let (observed, overlay_proof) = if let Some(configuration) = configuration {
+        let (receipt, proof) =
+            overlay::recover(configuration, &workflow, &intent, end, cancel, runtime)?;
+        if stored.as_ref().is_some_and(|prior| prior != &receipt) {
+            return Err(Reason::TurnUnconfirmed);
+        }
+        (receipt, Some(proof))
+    } else {
+        (stored.clone().ok_or(Reason::TurnUnconfirmed)?, None)
+    };
     let turn = observed.turn();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -202,10 +219,13 @@ fn observe_copy(
     verify_roots(&repo, &source, run)?;
     verify_prior(&workflow, &repo, run)?;
     snapshot.verify()?;
-    if receipt(&workflow, &intent)? != observed || check()? != candidate {
+    if archived_receipt(&workflow, &intent)? != stored || check()? != candidate {
         return Err(Reason::WorkUnconfirmed);
     }
     verify_interval(&workflow, &intent, &observed)?;
+    if let Some(proof) = overlay_proof {
+        proof.verify(end, cancel)?;
+    }
     Ok(ObserverReport {
         status: "paused",
         reason: Reason::EvidenceVerified,
@@ -277,7 +297,7 @@ fn intent(a: &AttemptRecord) -> Result<TurnIntent, Reason> {
     .map_err(|_| Reason::TurnUnconfirmed)
 }
 
-fn receipt(root: &Path, intent: &TurnIntent) -> Result<TurnReceipt, Reason> {
+fn archived_receipt(root: &Path, intent: &TurnIntent) -> Result<Option<TurnReceipt>, Reason> {
     let receipts = root.join("t3-receipts");
     canonical(&receipts).map_err(|_| Reason::TurnUnconfirmed)?;
     let key = intent.key();
@@ -286,7 +306,14 @@ fn receipt(root: &Path, intent: &TurnIntent) -> Result<TurnReceipt, Reason> {
     if recorded != *intent || preflight.intent != *intent || preflight.branch != intent.branch() {
         return Err(Reason::TurnUnconfirmed);
     }
-    json(&receipts.join(format!("{key}.receipt")))
+    bounded(&receipts.join(format!("{key}.receipt")), PROOF_BYTES)
+        .map_err(|_| Reason::TurnUnconfirmed)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Reason::TurnUnconfirmed))
+        .transpose()
+}
+
+fn receipt(root: &Path, intent: &TurnIntent) -> Result<TurnReceipt, Reason> {
+    archived_receipt(root, intent)?.ok_or(Reason::TurnUnconfirmed)
 }
 
 fn verify_prior(root: &Path, repo: &Repository, run: &IntakeRun) -> Result<(), Reason> {
@@ -378,8 +405,16 @@ fn worktree(
     intent: &TurnIntent,
     receipt: &TurnReceipt,
 ) -> Result<std::path::PathBuf, Reason> {
+    verify_checkout(root, repo, intent, receipt.turn().worktree())
+}
+
+pub(crate) fn verify_checkout(
+    root: &Path,
+    repo: &Repository,
+    intent: &TurnIntent,
+    name: &str,
+) -> Result<std::path::PathBuf, Reason> {
     let reason = Reason::WorkUnconfirmed;
-    let name = receipt.turn().worktree();
     if !safe_name(name) {
         return Err(reason);
     }

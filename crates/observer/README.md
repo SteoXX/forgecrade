@@ -20,13 +20,34 @@ tentativo e SHA. Il codice di uscita è 0 per l'evidenza confermata, 2 per
 un caso inconcludente e 1 per argomenti non validi.
 
 La CLI conserva lo stato sospeso. Non pubblica ref, non scrive il database
-originale e non invia turni. La verifica riguarda ricevute T3 già
-persistite. Una ricevuta assente o parziale restituisce `turn_unconfirmed`.
-La ricostruzione dalla CLI T3 in un overlay isolato non è disponibile in
-questo percorso. Invoice non aveva una variante della diagnostica
-`observe-worker` nella baseline.
+originale e non invia turni. La lettura locale verifica le ricevute T3 già persistite. Per ricostruire
+una ricevuta mancante o confrontare una ricevuta con la cronologia T3,
+imposta `FORGECRADE_T3_BINARY` sul percorso canonico del binario T3 0.1.16
+qualificato ed esegui lo stesso comando. Occorrono Bubblewrap con namespace
+utente e overlay temporaneo e `prlimit`. Su sistemi senza queste garanzie
+l'esito rimane inconcludente.
+
+L'overlay usa copie private e limitate dello stato T3, dei metadati Git e
+delle prove. Rifiuta symlink, hardlink, socket, file speciali e variazioni
+delle copie sorgente. Avvia il servizio T3 senza bootstrap in un namespace
+con il solo loopback. Il processo espone soltanto le letture pubbliche
+`thread list` e `thread show` al verificatore. Le scritture di servizio
+rimangono nell'overlay. Non vengono montati broker, controllo, home utente
+o strumenti di inferenza. Il risultato ricostruito resta in memoria.
+
+Una ricevuta parziale o discordante restituisce `turn_unconfirmed`.
+Un turno pendente restituisce `turn_pending`. Invoice non aveva una
+variante della diagnostica `observe-worker` nella baseline.
 
 `cargo test -p forgecrade-observer --locked` usa solo fixture temporanee.
 Verifica la lettura del WAL, il rifiuto di un lock occupato o di una coda
 WAL parziale, l'identità di un vero worktree Git e la mancata
 conferma dopo aver alterato il checkout o rimosso la ricevuta.
+
+
+Per la prova con un peer T3 sintetico Rust, esegui
+`cargo test -p forgecrade-observer --locked -- --ignored` su Linux con
+overlay attivo. La prova verifica ricostruzione senza scritture,
+turno pendente, rifiuto di un socket nello stato e conflitto con una
+ricevuta. La compatibilità del binario esterno è stata controllata con
+`--version` nella sandbox. Nessun provider reale è stato avviato.

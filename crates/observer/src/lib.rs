@@ -5,6 +5,11 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod overlay;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use overlay::overlay_entry;
+#[cfg(target_os = "linux")]
 mod snapshot;
 
 use forgecrade_domain::{AttemptId, ProjectId, RunId, Sha};
@@ -25,6 +30,16 @@ pub struct ObserverRequest {
     pub run: RunId,
     /// Scoped author attempt.
     pub attempt: AttemptId,
+}
+
+/// Trust settings for an opt-in observation of archived T3 state.
+/// The supplied observer executable is entered only inside Bubblewrap.
+#[derive(Clone, Debug)]
+pub struct OverlayRuntime {
+    /// Canonical executable in the qualified T3 0.1.16 release bundle.
+    pub t3_binary: PathBuf,
+    /// Canonical path to the packaged ForgeCrade observer executable.
+    pub helper: PathBuf,
 }
 
 /// Stable outcomes of observation. None changes the worker's paused state.
@@ -51,6 +66,14 @@ pub enum Reason {
     EvidenceVerified,
     /// The observation budget elapsed or the caller interrupted it.
     Timeout,
+    /// The saved provider report identified a rate limit.
+    RateLimit,
+    /// The saved provider report identified a quota stop.
+    Quota,
+    /// The saved provider report identified an authentication stop.
+    Auth,
+    /// The saved provider report identified an unavailable provider or model.
+    Provider,
 }
 
 /// Output containing only public diagnostic codes and confirmed identifiers.
@@ -93,15 +116,34 @@ pub async fn observe_worker(
     request: &ObserverRequest,
     cancel: CancellationToken,
 ) -> ObserverReport {
+    observe(request, None, cancel).await
+}
+
+/// Observe the saved turn through the qualified T3 CLI in a Linux overlay.
+/// The CLI reads a bounded copy and has no access to the original database,
+/// original checkout, provider, credentials or host network.
+pub async fn observe_worker_with_overlay(
+    request: &ObserverRequest,
+    configuration: &OverlayRuntime,
+    cancel: CancellationToken,
+) -> ObserverReport {
+    observe(request, Some(configuration), cancel).await
+}
+
+async fn observe(
+    request: &ObserverRequest,
+    configuration: Option<&OverlayRuntime>,
+    cancel: CancellationToken,
+) -> ObserverReport {
     if cancel.is_cancelled() {
         return ObserverReport::paused(Reason::Timeout);
     }
     #[cfg(target_os = "linux")]
-    return linux::observe(request.clone(), cancel).await;
+    return linux::observe(request.clone(), configuration.cloned(), cancel).await;
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = request;
+        let _ = (request, configuration);
         ObserverReport::paused(Reason::Unavailable)
     }
 }

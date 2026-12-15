@@ -1,6 +1,9 @@
 #[cfg(target_os = "linux")]
 mod entry {
-    use forgecrade_observer::{ObserverReport, ObserverRequest, observe_worker};
+    use forgecrade_observer::{
+        ObserverReport, ObserverRequest, OverlayRuntime, observe_worker,
+        observe_worker_with_overlay, overlay_entry,
+    };
     use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
     const USAGE: &str = "Usage: forgecrade-observer <state-directory> <projects-directory> <project-id> <run-id> <attempt-id>";
@@ -31,6 +34,17 @@ mod entry {
     #[tokio::main(flavor = "current_thread")]
     pub(super) async fn run() -> ExitCode {
         let args: Vec<_> = std::env::args_os().skip(1).take(6).collect();
+        if let [option, workflow, key, sha] = args.as_slice()
+            && option == "--internal-overlay-read"
+        {
+            if let (Some(key), Some(sha)) = (key.to_str(), sha.to_str())
+                && let Some(result) = overlay_entry(workflow.into(), key, sha).await
+            {
+                println!("{result}");
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::from(2);
+        }
         if args == ["--help"] {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -39,9 +53,22 @@ mod entry {
             eprintln!("{USAGE}");
             return ExitCode::from(1);
         };
+        let configuration = std::env::var_os("FORGECRADE_T3_BINARY").map(|path| OverlayRuntime {
+            t3_binary: PathBuf::from(path),
+            helper: std::env::current_exe()
+                .and_then(|exe| exe.canonicalize())
+                .unwrap_or_default(),
+        });
         let cancel = tokio_util::sync::CancellationToken::new();
+        let observe = async {
+            if let Some(configuration) = &configuration {
+                observe_worker_with_overlay(&request, configuration, cancel.clone()).await
+            } else {
+                observe_worker(&request, cancel.clone()).await
+            }
+        };
         tokio::select! {
-            report = observe_worker(&request, cancel.clone()) => emit(&report),
+            report = observe => emit(&report),
             _ = tokio::signal::ctrl_c() => {
                 cancel.cancel();
                 emit(&observe_worker(&request, cancel).await)

@@ -24,7 +24,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    fn new(info: &Metadata) -> Self {
+    pub(crate) fn new(info: &Metadata) -> Self {
         Self {
             dev: info.dev(),
             inode: info.ino(),
