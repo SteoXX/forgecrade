@@ -53,7 +53,7 @@ fn repeats(command: &Command, action: &ProjectAction) -> bool {
                 ..
             },
         )
-        | (Command::Pause(id), A::Pause { run, .. }) => id == run,
+        | (Command::Pause(id), A::Pause { run, .. } | A::RequestStop { run, .. }) => id == run,
         (Command::Compose(id, value), A::Compose { run, selection, .. }) => {
             id == run && value == selection
         }
@@ -306,7 +306,7 @@ impl Session {
                     confirmation,
                 }
             }
-            Command::Pause(run) => ProjectAction::Pause { scope, run },
+            Command::Pause(run) => ProjectAction::RequestStop { scope, run },
             Command::Decide(run, gate, choice) => ProjectAction::Decide {
                 scope,
                 run,
@@ -319,7 +319,7 @@ impl Session {
         if matches!(
             action,
             ProjectAction::Launch { .. }
-                | ProjectAction::Pause { .. }
+                | ProjectAction::RequestStop { .. }
                 | ProjectAction::Decide { .. }
         ) {
             return Ok(Prepared::Workflow(root, Box::new(action)));

@@ -83,7 +83,10 @@ impl Replay {
                 && current.checked_add(1) == Some(version)
                 && data.expected_version().is_none_or(|expected| {
                     expected == current
-                        || (matches!(data, ProjectAction::Pause { .. }) && expected < current)
+                        || (matches!(
+                            data,
+                            ProjectAction::Pause { .. } | ProjectAction::RequestStop { .. }
+                        ) && expected < current)
                 }),
             DomainError::StaleIntake,
         )?;
@@ -310,7 +313,7 @@ impl Replay {
                 run.status = IntakeStatus::Workflow;
                 Ok(())
             }
-            ProjectAction::Pause { scope, run } => {
+            ProjectAction::Pause { scope, run } | ProjectAction::RequestStop { scope, run } => {
                 let run = self.configured_run(*run)?;
                 let flow = require_option(run.workflow.as_ref(), DomainError::StaleIntake)?;
                 require(
@@ -321,7 +324,11 @@ impl Replay {
                 advance_work(
                     run,
                     &WorkStep::Hold {
-                        reason: WorkHold::Stopping,
+                        reason: if matches!(event.data, ProjectAction::RequestStop { .. }) {
+                            WorkHold::Stopping
+                        } else {
+                            WorkHold::Stopped
+                        },
                     },
                     at,
                 )

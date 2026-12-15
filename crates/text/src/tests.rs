@@ -314,7 +314,7 @@ async fn durable_pause_is_scoped_to_the_launched_run() -> Result<()> {
         version: view.version,
     };
     let token = CancellationToken::new();
-    let wrong = ProjectAction::Pause {
+    let wrong = ProjectAction::RequestStop {
         scope: valid,
         run: RunId::new(),
     };
@@ -324,7 +324,7 @@ async fn durable_pause_is_scoped_to_the_launched_run() -> Result<()> {
             .await
             .is_err()
     );
-    let pause = ProjectAction::Pause {
+    let pause = ProjectAction::RequestStop {
         scope: valid,
         run: scope.run,
     };

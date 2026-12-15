@@ -263,7 +263,9 @@ fn action(action: &ProjectAction) -> Option<(RunId, &'static str)> {
         ProjectAction::CancelPlanner { run, .. } => (*run, "cancelPlanner"),
         ProjectAction::Suggested { run, .. } => (*run, "suggested"),
         ProjectAction::Launch { run, .. } => (*run, "launch"),
-        ProjectAction::Pause { run, .. } => (*run, "pause"),
+        ProjectAction::RequestStop { run, .. } | ProjectAction::Pause { run, .. } => {
+            (*run, "pause")
+        }
         ProjectAction::Decide { run, .. } => (*run, "decide"),
         ProjectAction::Step { run, step, .. } => (
             *run,

@@ -164,7 +164,7 @@ impl TextWorkflow {
         let run = match &action {
             ProjectAction::Launch { run, .. }
             | ProjectAction::Decide { run, .. }
-            | ProjectAction::Pause { run, .. } => *run,
+            | ProjectAction::RequestStop { run, .. } => *run,
             _ => return Err(TextError::State),
         };
         let scope = Scope {
@@ -178,7 +178,7 @@ impl TextWorkflow {
         // Journal fences both non-executing commands without acquiring the worker lock.
         if matches!(
             &action,
-            ProjectAction::Pause { .. }
+            ProjectAction::RequestStop { .. }
                 | ProjectAction::Decide {
                     choice: Choice::Reject,
                     ..

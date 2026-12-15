@@ -762,7 +762,15 @@ pub enum ProjectAction {
         )]
         confirmation: Option<Confirmation>,
     },
-    /// Stop dispatching work for this run.
+    /// Fence dispatch pending confirmation from the worker owner.
+    RequestStop {
+        /// Project, version and operation key.
+        #[serde(flatten)]
+        scope: CommandScope,
+        /// Run whose worker must terminate.
+        run: RunId,
+    },
+    /// Historical synchronous pause retained for replay.
     Pause {
         /// Project, version and operation key.
         #[serde(flatten)]
@@ -809,6 +817,7 @@ impl ProjectAction {
             | Self::Suggest { scope, .. }
             | Self::CancelPlanner { scope, .. }
             | Self::Launch { scope, .. }
+            | Self::RequestStop { scope, .. }
             | Self::Pause { scope, .. }
             | Self::Decide { scope, .. } => scope.project,
         }
@@ -879,6 +888,7 @@ impl ProjectAction {
             | Self::Suggest { scope, .. }
             | Self::CancelPlanner { scope, .. }
             | Self::Launch { scope, .. }
+            | Self::RequestStop { scope, .. }
             | Self::Pause { scope, .. }
             | Self::Decide { scope, .. } => Some(*scope),
             Self::Result { .. } | Self::Suggested { .. } | Self::Step { .. } => None,
@@ -895,6 +905,7 @@ impl ProjectAction {
             | Self::Suggest { run, .. }
             | Self::CancelPlanner { run, .. }
             | Self::Launch { run, .. }
+            | Self::RequestStop { run, .. }
             | Self::Pause { run, .. }
             | Self::Decide { run, .. }
             | Self::Result { run, .. }
@@ -916,7 +927,7 @@ impl ProjectAction {
             Self::CancelPlanner { .. } => ProjectEventKind::CancelPlanner,
             Self::Suggested { .. } => ProjectEventKind::Suggested,
             Self::Launch { .. } => ProjectEventKind::Launch,
-            Self::Pause { .. } => ProjectEventKind::Pause,
+            Self::RequestStop { .. } | Self::Pause { .. } => ProjectEventKind::Pause,
             Self::Decide { .. } => ProjectEventKind::Decide,
             Self::Step { .. } => ProjectEventKind::Step,
         }
