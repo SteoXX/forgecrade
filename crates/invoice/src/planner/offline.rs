@@ -311,6 +311,9 @@ impl Invoice {
                 && plan.seed.runtime == Some(Runtime::T3)
             {
                 self.recover_orphan(&plan)?;
+                if self.authorized_offline() && self.pending_resume()? {
+                    self.expire_resume()?;
+                }
             }
             return Ok(());
         }
@@ -324,6 +327,27 @@ impl Invoice {
         {
             self.install_seed(&binding.seed, true)?;
         }
+        Ok(())
+    }
+
+    fn expire_resume(&self) -> Result<()> {
+        let binding = self.binding()?;
+        self.update(|current, events| {
+            let plan = current.ok_or(InvoiceError::Conflict)?;
+            if plan.seed != binding.seed {
+                return Err(InvoiceError::Conflict);
+            }
+            if !plan.paused && plan.lease.is_none()
+                && matches!(plan.status, Status::Running | Status::Reserved)
+                && matches!(events.last(), Some(PlanEvent::Controlled { command, .. }) if command.action == crate::ControlAction::Resume)
+            {
+                let at = self.now()?;
+                if let Some(reason) = plan.limit_reason(at, 0) {
+                    return Ok(vec![PlanEvent::Limited { at, reason }]);
+                }
+            }
+            Ok(Vec::new())
+        })?;
         Ok(())
     }
 
@@ -899,7 +923,7 @@ impl OfflineInvoice {
     /// # Errors
     /// Refuses unbound or unverifiable runs.
     pub fn resume(&self, rt: &Handle) -> Result<Plan> {
-        self.invoice.binding()?;
+        self.invoice.expire_resume()?;
         if !self.invoice.pending_resume()? {
             return self.snapshot();
         }
@@ -981,8 +1005,8 @@ impl OfflineInvoice {
                 }
                 let at = invoice.now()?;
                 if recoverable(&seen) {
-                    if seen.limit_reason(at, 0).is_some() {
-                        return Err(InvoiceError::Expired);
+                    if let Some(reason) = seen.limit_reason(at, 0) {
+                        return Ok(vec![PlanEvent::Limited { at, reason }]);
                     }
                     return Ok(vec![PlanEvent::Reclaimed {
                         at,
@@ -1598,6 +1622,44 @@ mod tests {
         assert!(stopped.lease.is_none());
         assert_eq!(stopped.turns, 2);
         assert_eq!(open().reconcile().unwrap(), Some(stopped));
+    }
+
+    #[test]
+    fn expired_resume_is_terminal_even_across_reopen_without_tools() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        for restart in [true, false] {
+            let state = tempfile::tempdir().unwrap();
+            let clock = Arc::new(AtomicU64::new(system_time().unwrap()));
+            let open = || {
+                let clock = clock.clone();
+                Invoice::with_clock(&state.path().join("db"), state.path(), move || {
+                    Ok(clock.load(Ordering::SeqCst))
+                })
+                .unwrap()
+            };
+            let engine = open();
+            let limits = Limits::default();
+            let seed = engine.prepare_seed(limits).unwrap();
+            engine
+                .bind_initial(&seed, state.path().join("absent"))
+                .unwrap();
+            engine.recover_authorization().unwrap();
+            let resume = Control::new(seed.run, crate::ControlAction::Resume);
+            if restart {
+                engine.control_offline(resume).unwrap();
+            }
+            clock.fetch_add(limits.duration_ms, Ordering::SeqCst);
+            if !restart {
+                engine.control_offline(resume).unwrap();
+            }
+            open().recover_authorization().unwrap();
+            let done = open().snapshot().unwrap().unwrap();
+            assert_eq!(done.status, Status::BudgetExhausted);
+            assert_eq!(done.limit, Some(crate::BudgetLimit::Duration));
+            assert_eq!(done.turns, 0);
+            assert_eq!(open().control_offline(resume).unwrap(), done);
+            assert!(!open().pending_resume().unwrap());
+        }
     }
 
     #[test]

@@ -377,6 +377,14 @@ impl Invoice {
             }
             let at = self.now()?;
             let mut append = vec![PlanEvent::Controlled { at, command }];
+            if command.action == crate::ControlAction::Resume
+                && plan.seed.runtime.is_some()
+                && plan.lease.is_none()
+                && matches!(plan.status, Status::Running | Status::Reserved)
+                && let Some(reason) = plan.limit_reason(at, 0)
+            {
+                append.push(PlanEvent::Limited { at, reason });
+            }
             if command.action == crate::ControlAction::Cancel
                 && plan.seed.runtime.is_some()
                 && plan.status == Status::Reserved
