@@ -20,3 +20,8 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+# The upstream fuzzer support crate includes the University of Illinois license.
+[[licenses.exceptions]]
+name = "libfuzzer-sys"
+allow = ["NCSA"]

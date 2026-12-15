@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/platform"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "1.0.0-rc.1"
@@ -21,18 +21,20 @@ dbg_macro = "deny"
 allow_attributes_without_reason = "deny"
 
 [workspace.dependencies]
-forgecrade-domain = { path = "crates/domain" }
-forgecrade-persistence = { path = "crates/persistence" }
-forgecrade-application = { path = "crates/application" }
-forgecrade-platform = { path = "crates/platform" }
-forgecrade-runtime = { path = "crates/runtime" }
-forgecrade-git = { path = "crates/git" }
-forgecrade-t3 = { path = "crates/t3" }
-forgecrade-preview = { path = "crates/preview" }
-forgecrade-invoice = { path = "crates/invoice" }
+arboard = { version = "3.6", default-features = false }
+forgecrade-domain = { version = "=1.0.0-rc.1", path = "crates/domain" }
+forgecrade-persistence = { version = "=1.0.0-rc.1", path = "crates/persistence" }
+forgecrade-application = { version = "=1.0.0-rc.1", path = "crates/application" }
+forgecrade-platform = { version = "=1.0.0-rc.1", path = "crates/platform" }
+forgecrade-runtime = { version = "=1.0.0-rc.1", path = "crates/runtime" }
+forgecrade-git = { version = "=1.0.0-rc.1", path = "crates/git" }
+forgecrade-t3 = { version = "=1.0.0-rc.1", path = "crates/t3" }
+forgecrade-preview = { version = "=1.0.0-rc.1", path = "crates/preview" }
+forgecrade-invoice = { version = "=1.0.0-rc.1", path = "crates/invoice" }
+forgecrade-text = { version = "=1.0.0-rc.1", path = "crates/text" }
 dioxus = { version = "0.7.10", default-features = false, features = ["minimal", "desktop", "document", "mounted"] }
 dioxus-ssr = "0.7.10"
-rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 directories = "6"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }

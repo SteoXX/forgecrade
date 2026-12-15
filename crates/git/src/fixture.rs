@@ -1,0 +1,697 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, TempDir};
+use uuid::Uuid;
+
+use crate::GitError;
+use crate::command::{Git, line, private_file, run};
+use crate::identity::{canonical_dir, command_path, create_dir, regular, reject_existing};
+use crate::repository::{
+    Mode, ObjectKind, Repository, default_deadline, validate_relative_path, validate_sha,
+};
+
+const FILE_LIMIT: u64 = 256 * 1024;
+const CHANGE_LIMIT: u64 = 16 * 1024;
+const MAX_TREE_ENTRIES: usize = 2048;
+const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
+const MARKER: &str = "forgecrade-owner-v1";
+const LOCK: &str = "forgecrade.lock";
+const DATE: &str = "2001-01-01T00:00:00Z";
+
+/// A proposed replacement for a file in a leased synthetic worktree.
+#[derive(Clone, Debug)]
+pub struct Edit<'a> {
+    /// Git path within the tree.
+    pub path: &'a str,
+    /// Lower-case SHA-256 of the bytes authorized for replacement.
+    pub before: &'a str,
+    /// The entire replacement file.
+    pub text: &'a str,
+}
+
+/// An immutable commit retained under the given attempt's private ref.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitEvidence {
+    /// Verified candidate commit.
+    pub sha: String,
+    /// Stable attempt identifier.
+    pub attempt_id: Uuid,
+}
+
+/// A checkout confined to a run directory and linked to its isolated object store.
+#[derive(Debug)]
+pub struct Worktree {
+    path: PathBuf,
+    index: PathBuf,
+    metadata: PathBuf,
+    input: String,
+    id: Uuid,
+}
+
+impl Worktree {
+    /// The detached checkout path passed to a confined fixture process.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The immutable base revision.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    /// Worktree directory, top-level entries and index bound to approval staging.
+    pub fn snapshot_paths(&self) -> Result<Vec<PathBuf>, GitError> {
+        canonical_dir(&self.path)?;
+        let mut paths = vec![self.path.clone(), self.index.clone()];
+        for item in fs::read_dir(&self.path)? {
+            paths.push(item?.path());
+        }
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+/// A repository created by ForgeCrade inside a dedicated fixture run directory.
+pub struct IsolatedRepository {
+    pub(crate) repository: Repository,
+    pub(crate) run_root: PathBuf,
+    config_fingerprint: String,
+}
+
+impl IsolatedRepository {
+    /// Initialize a fresh SHA-1 repository beneath an existing private run directory.
+    ///
+    /// The provided path is the repository itself, whose worktrees use sibling UUID paths.
+    /// No existing directory is overwritten. On failure, the directory may be retained.
+    pub fn create(path: &Path) -> Result<Self, GitError> {
+        let parent = path.parent().ok_or(GitError::InvalidInput)?;
+        let run_root = canonical_dir(parent)?;
+        let filename = path.file_name().ok_or(GitError::InvalidInput)?;
+        let path = run_root.join(filename);
+        create_dir(&path)?;
+        let git = Git::discover()?;
+        run(
+            &mut git.at(&path),
+            [
+                "init",
+                "--template=",
+                "--object-format=sha1",
+                "-q",
+                "-b",
+                "main",
+            ],
+            &[],
+        )?;
+        let repository = Repository::inspect(&path)?;
+        let config_fingerprint = config_digest(&repository)?;
+        let marker = repository.metadata.join(MARKER);
+        let mut owner = private_file().open(marker)?;
+        writeln!(owner, "{}", repository.identity())?;
+        writeln!(owner, "{config_fingerprint}")?;
+        owner.sync_all()?;
+        private_file().open(repository.metadata.join(LOCK))?;
+        Ok(Self {
+            repository,
+            run_root,
+            config_fingerprint,
+        })
+    }
+
+    /// Reopen a Rust-owned run and verify the identity and original Git configuration.
+    pub fn open(path: &Path) -> Result<Self, GitError> {
+        let repository = Repository::inspect(path)?;
+        let run_root = repository
+            .path
+            .parent()
+            .ok_or(GitError::Unverified)?
+            .to_owned();
+        let marker = repository.metadata.join(MARKER);
+        regular(&marker, 256)?;
+        let marker = fs::read_to_string(marker)?;
+        let config_fingerprint = config_digest(&repository)?;
+        if marker != format!("{}\n{config_fingerprint}\n", repository.identity()) {
+            return Err(GitError::Unverified);
+        }
+        repository.require_local()?;
+        Ok(Self {
+            repository,
+            run_root,
+            config_fingerprint,
+        })
+    }
+
+    /// Read-only Git repository operations for the isolated object store.
+    pub fn repository(&self) -> &Repository {
+        &self.repository
+    }
+
+    /// Seed the empty fixture from a bounded set of ordinary flat files.
+    pub fn seed(&self, files: &[(&str, &[u8])], message: &str) -> Result<String, GitError> {
+        if message.is_empty() || message.contains(['\n', '\r', '\0']) || message.len() > 240 {
+            return Err(GitError::InvalidInput);
+        }
+        let _owner = self.lock()?;
+        self.empty()?;
+        let tree = self.seed_files(files)?;
+        let commit = self.commit_tree(&tree, &[], message)?;
+        self.start_branch(&commit)?;
+        Ok(commit)
+    }
+
+    /// Reconstruct the exact authorized base of a flat fixture without copying its checkout.
+    ///
+    /// A parented source commit becomes a shallow boundary in the private repository.
+    pub fn reproduce_flat(
+        &self,
+        source: &Repository,
+        base: &str,
+        names: &[&str],
+    ) -> Result<(), GitError> {
+        let _owner = self.lock()?;
+        self.empty()?;
+        source.require_local()?;
+        let files = source.read_flat(base, names)?;
+        let commit = source.commit(base, source.ready()?)?;
+        let files: Vec<_> = names
+            .iter()
+            .copied()
+            .zip(files.iter().map(Vec::as_slice))
+            .collect();
+        let tree = self.seed_files(&files)?;
+        if tree != commit.tree {
+            return Err(GitError::Unverified);
+        }
+        let copied = self.write_object(ObjectKind::Commit, &commit.bytes)?;
+        if copied != base {
+            return Err(GitError::Unverified);
+        }
+        if !commit.parents.is_empty() {
+            let mut shallow = private_file().open(self.repository.metadata.join("shallow"))?;
+            writeln!(shallow, "{base}")?;
+            shallow.sync_all()?;
+        }
+        self.start_branch(base)
+    }
+
+    /// Allocate a detached worktree from a verified commit and check its initial state.
+    pub fn checkout(&self, id: Uuid, sha: &str) -> Result<Worktree, GitError> {
+        let _owner = self.lock()?;
+        self.verify_tree(sha)?;
+        let path = self.run_root.join(id.to_string());
+        reject_existing(&path)?;
+        let mut arguments = vec![
+            "worktree".into(),
+            "add".into(),
+            "--detach".into(),
+            "-q".into(),
+        ];
+        arguments.extend([command_path(&path), sha.into()]);
+        self.run(arguments, &[])?;
+        let worktree = self.read_worktree(id, sha)?;
+        if !run(
+            &mut self.worktree_command(&worktree),
+            [
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored",
+            ],
+            &[],
+        )?
+        .is_empty()
+        {
+            return Err(GitError::Unverified);
+        }
+        Ok(worktree)
+    }
+
+    /// Verify a recorded checkout and the bytes of its full candidate commit.
+    pub fn verify_worktree(
+        &self,
+        id: Uuid,
+        input: &str,
+        candidate: &str,
+    ) -> Result<Worktree, GitError> {
+        self.ready()?;
+        let worktree = self.read_worktree(id, input)?;
+        let entries = self.verify_tree(candidate)?;
+        let names = workspace_paths(worktree.path(), &worktree.path)?;
+        if names.len() != entries.len() {
+            return Err(GitError::Unverified);
+        }
+        for entry in entries {
+            if !names.contains(&entry.path) {
+                return Err(GitError::Unverified);
+            }
+            let bytes = working_file(&worktree.path, &entry.path, FILE_LIMIT)?;
+            if crate::repository::object_sha(ObjectKind::Blob, &bytes) != entry.sha {
+                return Err(GitError::Unverified);
+            }
+        }
+        Ok(worktree)
+    }
+
+    /// Replace the explicitly scoped files, record a commit and retain its attempt ref.
+    pub fn record(
+        &self,
+        worktree: &Worktree,
+        node: &str,
+        edits: &[Edit<'_>],
+    ) -> Result<GitEvidence, GitError> {
+        let _owner = self.lock()?;
+        let tree = self.verify_worktree(worktree.id, &worktree.input, &worktree.input)?;
+        let mut names = BTreeSet::new();
+        if edits.is_empty() || edits.len() > 16 {
+            return Err(GitError::InvalidInput);
+        }
+        for edit in edits {
+            validate_relative_path(edit.path)?;
+            if !names.insert(edit.path)
+                || edit.text.len() as u64 > CHANGE_LIMIT
+                || edit.text.contains('\0')
+                || digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before
+            {
+                return Err(GitError::Unverified);
+            }
+        }
+        for edit in edits {
+            let path = tree.path.join(edit.path);
+            let parent = canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
+            let mut staging = NamedTempFile::new_in(parent)?;
+            let previous = regular(&path, CHANGE_LIMIT)?;
+            staging.as_file().set_permissions(previous.permissions())?;
+            staging.write_all(edit.text.as_bytes())?;
+            staging.as_file().sync_all()?;
+            if digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before {
+                return Err(GitError::Unverified);
+            }
+            staging.persist(path).map_err(|error| error.error)?;
+        }
+        self.record_checked(&tree, node, &names.into_iter().collect::<Vec<_>>())
+    }
+
+    /// Commit already-written confined fixture outputs using a separate index.
+    ///
+    /// Every other path must match the input. The verified worktree HEAD and real index
+    /// remain at that input. This method does not execute files from the worktree.
+    pub fn record_existing(
+        &self,
+        worktree: &Worktree,
+        node: &str,
+        paths: &[&str],
+    ) -> Result<GitEvidence, GitError> {
+        let _owner = self.lock()?;
+        self.record_checked(worktree, node, paths)
+    }
+
+    /// Read the durable private attempt ref and verify it identifies the expected commit.
+    pub fn verify_evidence(&self, evidence: &GitEvidence) -> Result<(), GitError> {
+        if self
+            .repository
+            .exact_ref(&attempt_ref(evidence.attempt_id))?
+            != evidence.sha
+        {
+            return Err(GitError::Unverified);
+        }
+        self.verify_tree(&evidence.sha)?;
+        Ok(())
+    }
+
+    /// Merge verified commits in the declared parent order inside the isolated object store.
+    pub fn join(&self, parents: &[&str]) -> Result<String, GitError> {
+        if parents.is_empty() || parents.len() > 4 {
+            return Err(GitError::InvalidInput);
+        }
+        let _owner = self.lock()?;
+        for parent in parents {
+            self.verify_tree(parent)?;
+        }
+        let mut current = parents[0].to_owned();
+        for other in &parents[1..] {
+            if current == *other {
+                continue;
+            }
+            let tree = self
+                .line(["merge-tree", "--write-tree", &current, other])
+                .map_err(|error| match error {
+                    GitError::Exit(Some(1)) => GitError::Collision,
+                    other => other,
+                })?;
+            current = self.commit_tree(&tree, &[&current, other], "Join verified tasks")?;
+        }
+        self.verify_tree(&current)?;
+        Ok(current)
+    }
+
+    fn record_checked(
+        &self,
+        worktree: &Worktree,
+        node: &str,
+        paths: &[&str],
+    ) -> Result<GitEvidence, GitError> {
+        let worktree = self.read_worktree(worktree.id, &worktree.input)?;
+        let expected = self.verify_tree(&worktree.input)?;
+        let workspace = workspace_paths(&worktree.path, &worktree.path)?;
+        let allowed: BTreeSet<_> = paths.iter().copied().collect();
+        if workspace.len() != expected.len()
+            || paths.is_empty()
+            || paths.len() > 16
+            || allowed.len() != paths.len()
+            || node.len() > 160
+            || node.is_empty()
+            || node.contains(['\n', '\r', '\0'])
+        {
+            return Err(GitError::Unverified);
+        }
+        let index = TempDir::new_in(&self.run_root)?;
+        let git = || {
+            let mut git = self.worktree_command(&worktree);
+            git.env("GIT_INDEX_FILE", command_path(&index.path().join("index")));
+            git
+        };
+        run(&mut git(), ["read-tree", &worktree.input], &[])?;
+        let mut changed = Vec::new();
+        for entry in expected {
+            if !workspace.contains(&entry.path) {
+                return Err(GitError::Unverified);
+            }
+            let bytes = working_file(&worktree.path, &entry.path, FILE_LIMIT)?;
+            let hash = crate::repository::object_sha(ObjectKind::Blob, &bytes);
+            if hash == entry.sha {
+                continue;
+            }
+            if !allowed.contains(entry.path.as_str()) || bytes.len() as u64 > CHANGE_LIMIT {
+                return Err(GitError::Unverified);
+            }
+            let sha = self.write_object(ObjectKind::Blob, &bytes)?;
+            let mode = if entry.executable { "100755" } else { "100644" };
+            run(
+                &mut git(),
+                [
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    mode,
+                    &sha,
+                    &entry.path,
+                ],
+                &[],
+            )?;
+            changed.push(entry.path);
+        }
+        if changed.len() != allowed.len() {
+            return Err(GitError::Unverified);
+        }
+        let tree = line(run(&mut git(), ["write-tree"], &[])?)?;
+        let commit = self.commit_tree(&tree, &[&worktree.input], node)?;
+        let observed = self.repository.changed_paths(&worktree.input, &commit)?;
+        if observed.iter().map(String::as_str).collect::<BTreeSet<_>>() != allowed
+            || self.repository.parents(&commit)? != [worktree.input.as_str()]
+        {
+            return Err(GitError::Unverified);
+        }
+        self.verify_worktree(worktree.id, &worktree.input, &commit)?;
+        self.run(
+            [
+                "update-ref",
+                "--no-deref",
+                &attempt_ref(worktree.id),
+                &commit,
+                "",
+            ],
+            &[],
+        )?;
+        Ok(GitEvidence {
+            sha: commit,
+            attempt_id: worktree.id,
+        })
+    }
+
+    fn read_worktree(&self, id: Uuid, sha: &str) -> Result<Worktree, GitError> {
+        validate_sha(sha)?;
+        let path = canonical_dir(&self.run_root.join(id.to_string()))?;
+        let locator = path.join(".git");
+        regular(&locator, 4096)?;
+        let bytes = fs::read(&locator)?;
+        let text = line(bytes)?;
+        let metadata = canonical_dir(Path::new(
+            text.strip_prefix("gitdir: ").ok_or(GitError::Unverified)?,
+        ))?;
+        let common = &self.repository.metadata;
+        if metadata.parent() != Some(&common.join("worktrees"))
+            || metadata.file_name() != Some(OsStr::new(&id.to_string()))
+        {
+            return Err(GitError::Unverified);
+        }
+        let index = metadata.join("index");
+        regular(&index, 2 * 1024 * 1024)?;
+        regular(&metadata.join("HEAD"), 1024)?;
+        if fs::read_to_string(metadata.join("HEAD"))? != format!("{sha}\n") {
+            return Err(GitError::Unverified);
+        }
+        let commondir = metadata.join("commondir");
+        regular(&commondir, 16)?;
+        if fs::read_to_string(commondir)? != "../..\n" {
+            return Err(GitError::Unverified);
+        }
+        Ok(Worktree {
+            path,
+            index,
+            metadata,
+            input: sha.to_owned(),
+            id,
+        })
+    }
+
+    fn worktree_command(&self, worktree: &Worktree) -> std::process::Command {
+        self.repository
+            .git
+            .explicit(&worktree.path, &worktree.metadata)
+    }
+
+    pub(crate) fn ready(&self) -> Result<(), GitError> {
+        self.repository.ready()?;
+        if config_digest(&self.repository)? != self.config_fingerprint
+            || canonical_dir(&self.run_root)? != self.run_root
+        {
+            return Err(GitError::Unverified);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock(&self) -> Result<File, GitError> {
+        self.ready()?;
+        let lock = self.repository.metadata.join(LOCK);
+        regular(&lock, 0)?;
+        let file = OpenOptions::new().read(true).write(true).open(lock)?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => GitError::Busy,
+            std::fs::TryLockError::Error(error) => GitError::Io(error),
+        })?;
+        self.ready()?;
+        Ok(file)
+    }
+
+    fn empty(&self) -> Result<(), GitError> {
+        if self.run(["for-each-ref"], &[])?.is_empty()
+            && fs::read_dir(&self.repository.path)?.count() == 1
+        {
+            Ok(())
+        } else {
+            Err(GitError::Unverified)
+        }
+    }
+
+    fn seed_files(&self, files: &[(&str, &[u8])]) -> Result<String, GitError> {
+        let mut names = BTreeSet::new();
+        if files.is_empty() || files.len() > 32 {
+            return Err(GitError::InvalidInput);
+        }
+        for &(name, bytes) in files {
+            validate_relative_path(name)?;
+            if name.contains('/') || !names.insert(name) || bytes.len() as u64 > FILE_LIMIT {
+                return Err(GitError::InvalidInput);
+            }
+        }
+        for &(name, bytes) in files {
+            let path = self.repository.path.join(name);
+            private_file().open(path)?.write_all(bytes)?;
+            let sha = self.write_object(ObjectKind::Blob, bytes)?;
+            self.run(
+                ["update-index", "--add", "--cacheinfo", "100644", &sha, name],
+                &[],
+            )?;
+        }
+        self.line(["write-tree"])
+    }
+
+    fn start_branch(&self, commit: &str) -> Result<(), GitError> {
+        self.run(
+            ["update-ref", "--no-deref", "refs/heads/main", commit, ""],
+            &[],
+        )?;
+        if self.repository.head("main")? != commit {
+            return Err(GitError::Unverified);
+        }
+        Ok(())
+    }
+
+    fn write_object(&self, kind: ObjectKind, bytes: &[u8]) -> Result<String, GitError> {
+        let written = line(self.run(["hash-object", "-t", kind.name(), "-w", "--stdin"], bytes)?)?;
+        if written != crate::repository::object_sha(kind, bytes) {
+            return Err(GitError::Unverified);
+        }
+        Ok(written)
+    }
+
+    fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String, GitError> {
+        validate_sha(tree)?;
+        let mut args = vec!["commit-tree", tree, "-m", message];
+        for parent in parents {
+            validate_sha(parent)?;
+            args.extend(["-p", parent]);
+        }
+        let sha = self.line(args)?;
+        let commit = self.repository.commit(&sha, default_deadline())?;
+        if commit.tree != tree || commit.parents != parents {
+            return Err(GitError::Unverified);
+        }
+        Ok(sha)
+    }
+
+    pub(crate) fn verify_tree(&self, sha: &str) -> Result<Vec<VerifiedFile>, GitError> {
+        verify_tree(&self.repository, sha)
+    }
+
+    pub(crate) fn run(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        input: &[u8],
+    ) -> Result<Vec<u8>, GitError> {
+        self.ready()?;
+        let mut git = self.repository.command();
+        git.env("GIT_AUTHOR_DATE", DATE)
+            .env("GIT_COMMITTER_DATE", DATE)
+            .args(["-c", "core.protectNTFS=true", "-c", "core.protectHFS=true"]);
+        run(&mut git, args, input)
+    }
+
+    fn line(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String, GitError> {
+        line(self.run(args, &[])?)
+    }
+}
+
+pub(crate) struct VerifiedFile {
+    pub(crate) path: String,
+    pub(crate) sha: String,
+    executable: bool,
+}
+
+pub(crate) fn verify_tree(repo: &Repository, sha: &str) -> Result<Vec<VerifiedFile>, GitError> {
+    let deadline = repo.ready()?;
+    let tree = repo.commit(sha, deadline)?.tree;
+    let mut pending = VecDeque::from([(String::new(), tree)]);
+    let mut files = Vec::new();
+    let mut count = 0;
+    let mut total_bytes = 0;
+    while let Some((parent, tree)) = pending.pop_front() {
+        let entries = repo.tree(&tree, deadline)?;
+        count += entries.len();
+        if count > MAX_TREE_ENTRIES {
+            return Err(GitError::Limit);
+        }
+        for entry in entries {
+            let name = String::from_utf8(entry.name)?;
+            let path = if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            };
+            validate_relative_path(&path)?;
+            match entry.mode {
+                Mode::Tree => pending.push_back((path, entry.sha)),
+                Mode::File | Mode::Executable => {
+                    let bytes = repo.object(ObjectKind::Blob, &entry.sha, FILE_LIMIT, deadline)?;
+                    total_bytes += bytes.len();
+                    if total_bytes > MAX_TREE_BYTES {
+                        return Err(GitError::Limit);
+                    }
+                    files.push(VerifiedFile {
+                        path,
+                        sha: entry.sha,
+                        executable: entry.mode == Mode::Executable,
+                    });
+                }
+                Mode::Submodule | Mode::Symlink => return Err(GitError::Unverified),
+            }
+        }
+    }
+    repo.revalidate()?;
+    Ok(files)
+}
+
+fn config_digest(repo: &Repository) -> Result<String, GitError> {
+    let config = repo.metadata.join("config");
+    regular(&config, 64 * 1024)?;
+    Ok(digest(&fs::read(config)?))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    crate::repository::hex(&Sha256::digest(bytes))
+}
+
+fn attempt_ref(id: Uuid) -> String {
+    format!("refs/forgecrade/attempts/{id}")
+}
+
+fn working_file(root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, GitError> {
+    validate_relative_path(path)?;
+    let path = root.join(path);
+    canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
+    regular(&path, limit)?;
+    let bytes = fs::read(&path)?;
+    if bytes.len() as u64 > limit {
+        return Err(GitError::Limit);
+    }
+    Ok(bytes)
+}
+
+fn workspace_paths(root: &Path, path: &Path) -> Result<BTreeSet<String>, GitError> {
+    let mut pending = Vec::from([path.to_owned()]);
+    let mut entries = BTreeSet::new();
+    let mut count = 0;
+    while let Some(path) = pending.pop() {
+        canonical_dir(&path)?;
+        for entry in fs::read_dir(&path)? {
+            count += 1;
+            if count > MAX_TREE_ENTRIES {
+                return Err(GitError::Limit);
+            }
+            let entry = entry?;
+            let path = entry.path();
+            if path == root.join(".git") {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let relative = path.strip_prefix(root).map_err(|_| GitError::Unverified)?;
+                let name = relative
+                    .to_str()
+                    .ok_or(GitError::InvalidInput)?
+                    .replace('\\', "/");
+                validate_relative_path(&name)?;
+                entries.insert(name);
+            } else {
+                return Err(GitError::Unverified);
+            }
+        }
+    }
+    Ok(entries)
+}
