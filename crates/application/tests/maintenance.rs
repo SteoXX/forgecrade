@@ -364,6 +364,25 @@ fn planner_cli_retains_limits_and_replays_controls() -> TestResult {
     let plan = invoke(&root, &["plan-start"], Some(&limits), 0)?;
     assert_eq!(plan["seed"]["limits"], limits);
     let mut pause = json!({"run":plan["seed"]["run"],"actor":"local-reviewer","key":"bb598bee-d45d-42e5-b311-54f074effa07","action":"pause"});
+    {
+        use forgecrade_persistence::{StoreError, TaskCommand};
+        let mut writer = Store::open(&root.join("forgecrade.sqlite"))?;
+        let result = writer.task_command(
+            &TaskCommand::Register {
+                key: "synthetic-lock",
+            },
+            1,
+            |_| {
+                invoke(&root, &["plan-control"], Some(&pause), 75)
+                    .map_err(|_| StoreError::Conflict("unexpected CLI output"))?;
+                Err(StoreError::Conflict("release test lock"))
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(StoreError::Conflict("release test lock"))
+        ));
+    }
     let paused = invoke(&root, &["plan-control"], Some(&pause), 0)?;
     assert_eq!(paused["paused"], true);
     assert_eq!(invoke(&root, &["plan-control"], Some(&pause), 0)?, paused);
