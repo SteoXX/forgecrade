@@ -326,9 +326,22 @@ pub fn restore_archive_pack(
             return Err(GitError::Unverified);
         }
     }
-    for tip in history.all_tips() {
+    let tips = history.all_tips();
+    for tip in &tips {
         command(&["merge-base", "--is-ancestor", &history.base, tip], &[])?;
-        let tree = command(&["ls-tree", "-z", "-r", "-t", tip], &[])?;
+    }
+    let input: String = tips.into_iter().map(|tip| format!("{tip}\n")).collect();
+    let chain = command(
+        &["rev-list", "--max-count=130", "--stdin"],
+        input.as_bytes(),
+    )?;
+    let commits = String::from_utf8(chain)?;
+    if commits.lines().count() > MAX_TIPS + 1 {
+        return Err(GitError::Limit);
+    }
+    for commit in commits.lines() {
+        validate_sha(commit)?;
+        let tree = command(&["ls-tree", "-z", "-r", "-t", commit], &[])?;
         let mut count = 0;
         for row in tree.split(|&byte| byte == 0).filter(|row| !row.is_empty()) {
             let delimiter = row

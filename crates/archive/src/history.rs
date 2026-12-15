@@ -1,0 +1,561 @@
+use std::path::Path;
+
+use forgecrade_domain::{
+    AttemptId, Digest, IntakeStatus, ProjectView, RepairReason, RunId, Sha, SuggestionOutput,
+    WorkTask, WorkVerdict, WorkflowStatus, parse_suggestion, work_ref,
+};
+use forgecrade_git::{
+    ArchiveHistory, ArchivedRef, HeldCommit, RefEvidence, Repository, read_archive_ref,
+};
+use forgecrade_invoice::{Module, Plan, PlanEvent, Status, replay};
+use forgecrade_persistence::{Store, TaskState, TaskTransition};
+use forgecrade_t3::{TurnBinding, TurnIntent, TurnReceipt};
+use serde::{Deserialize, Serialize};
+
+use crate::minutes::{Minutes, NativeMinutes, read_minutes, read_native};
+use crate::{ArchiveError, Result, read_json};
+
+const INVOICE_REF: &str = "refs/forgecrade/private/invoice";
+const PILOT_BASE: &str = "c9b654a8df01c7da6187ff3d49b3f9a807c4833f";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchiveRecords {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<Minutes>,
+    #[serde(
+        default,
+        rename = "nativeMinutes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_minutes: Option<NativeMinutes>,
+    pub held: Vec<Held>,
+    pub receipts: Vec<Receipt>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Held {
+    run: RunId,
+    attempt: AttemptId,
+    commit: Sha,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Receipt {
+    pub intent: TurnIntent,
+    pub receipt: TurnReceipt,
+}
+
+pub(crate) struct Inventory {
+    pub projects: Vec<(Digest, ProjectView)>,
+    task: TaskState,
+    invoice: Option<Plan>,
+}
+
+impl Inventory {
+    pub(crate) fn load(main: &mut Store, invoice: Option<&mut Store>) -> Result<Self> {
+        let mut projects = main
+            .projects()?
+            .into_iter()
+            .map(|entry| {
+                let root = entry
+                    .root
+                    .ok_or(ArchiveError::Invalid("missing project root"))?;
+                Ok((root, main.read_project(root, entry.id)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        projects.sort_by_key(|(_, project)| project.id);
+        let task = main.task_state()?;
+        let primary = main.invoice_events::<PlanEvent>()?;
+        let dedicated = invoice
+            .map(|db| db.invoice_events::<PlanEvent>())
+            .transpose()?
+            .unwrap_or_default();
+        if !primary.is_empty() && !dedicated.is_empty() {
+            return Err(ArchiveError::Invalid(
+                "Invoice has two authoritative journals",
+            ));
+        }
+        let events = if primary.is_empty() {
+            &dedicated
+        } else {
+            &primary
+        };
+        let invoice = if events.is_empty() {
+            None
+        } else {
+            Some(replay(events).map_err(|_| ArchiveError::Invalid("Invoice journal replay"))?)
+        };
+        Ok(Self {
+            projects,
+            task,
+            invoice,
+        })
+    }
+}
+
+pub(crate) struct History {
+    pub area: String,
+    pub git: ArchiveHistory,
+}
+
+impl History {
+    pub(crate) fn new(area: String, base: String) -> Result<Self> {
+        let branch = if area.starts_with("workflows/") && base == PILOT_BASE {
+            "pilot-base"
+        } else {
+            "main"
+        };
+        Ok(Self {
+            area,
+            git: ArchiveHistory::new(base, branch.into())?,
+        })
+    }
+
+    pub(crate) fn tip(&mut self, edge: impl ToString) {
+        self.git.tips.insert(edge.to_string());
+    }
+
+    pub(crate) fn reference(&mut self, name: String, sha: impl ToString, evidence: RefEvidence) {
+        self.git.refs.insert(
+            name,
+            ArchivedRef {
+                commit: sha.to_string(),
+                evidence,
+            },
+        );
+    }
+}
+
+pub(crate) struct Histories {
+    pub repositories: Vec<History>,
+    pub unresolved: usize,
+}
+
+pub(crate) struct Evidence<'a> {
+    records: &'a mut ArchiveRecords,
+    source: Option<&'a Path>,
+    next_receipt: usize,
+    held: usize,
+}
+
+impl Evidence<'_> {
+    pub(crate) fn veto_available(&self, history: &History, key: &str) -> bool {
+        if let Some(root) = self.source {
+            let base = root.join(&history.area).join("t3-receipts");
+            let intent = crate::present(&base.join(format!("{key}.intent")));
+            let receipt = crate::present(&base.join(format!("{key}.receipt")));
+            matches!((intent, receipt), (Ok(true), Ok(true)))
+        } else {
+            self.records
+                .receipts
+                .get(self.next_receipt)
+                .is_some_and(|entry| entry.intent.key() == key)
+        }
+    }
+
+    pub(crate) fn turn(
+        &mut self,
+        history: &mut History,
+        key: &str,
+        expected: &impl Serialize,
+        version: Option<u8>,
+        output_ok: impl FnOnce(&str) -> bool,
+    ) -> Result<String> {
+        if let Some(root) = self.source {
+            let base = root.join(&history.area).join("t3-receipts");
+            let intent = read_json(&base.join(format!("{key}.intent")), 4_096)?;
+            let receipt = read_json(&base.join(format!("{key}.receipt")), 4_096)?;
+            self.records.receipts.push(Receipt { intent, receipt });
+        }
+        let proof = self
+            .records
+            .receipts
+            .get(self.next_receipt)
+            .ok_or(ArchiveError::Invalid("missing recorded provider receipt"))?;
+        let expected = serde_json::from_slice::<TurnBinding>(&serde_json::to_vec(expected)?)?;
+        let scoped = proof
+            .intent
+            .branch()
+            .starts_with(&format!("factory/{}/", proof.intent.run()));
+        let output = proof.receipt.output();
+        if proof.intent.key() != key
+            || proof.intent.sha() != expected.input_sha()
+            || scoped != (version == Some(2))
+            || proof.receipt.turn() != &expected
+            || output.encode_utf16().count() > 64
+            || !valid_binding(&expected)
+            || !output_ok(output)
+        {
+            return Err(ArchiveError::Invalid("provider receipt mismatch"));
+        }
+        history.reference(
+            format!("refs/heads/{}", proof.intent.branch()),
+            proof.intent.sha(),
+            RefEvidence::Exact,
+        );
+        history.tip(proof.intent.sha());
+        self.next_receipt += 1;
+        Ok(output.to_owned())
+    }
+
+    fn unfinished(
+        &mut self,
+        history: &History,
+        run: RunId,
+        attempt: AttemptId,
+    ) -> Result<Option<Sha>> {
+        let found = if let Some(root) = self.source {
+            let repo = Repository::inspect(&root.join(&history.area).join("repo"))?;
+            read_archive_ref(&repo, &format!("refs/forgecrade/attempts/{attempt}"))?
+                .map(|sha| {
+                    sha.parse()
+                        .map_err(|_| ArchiveError::Invalid("held commit revision"))
+                })
+                .transpose()?
+        } else {
+            self.records
+                .held
+                .iter()
+                .find(|entry| entry.run == run && entry.attempt == attempt)
+                .map(|entry| entry.commit)
+        };
+        if let Some(commit) = found {
+            if self.source.is_some() {
+                self.records.held.push(Held {
+                    run,
+                    attempt,
+                    commit,
+                });
+            }
+            self.held += 1;
+        }
+        Ok(found)
+    }
+}
+
+pub(crate) fn records_for_capture(root: &Path) -> Result<ArchiveRecords> {
+    let native_minutes = read_native(root)?;
+    let minutes = if native_minutes.is_none() {
+        read_minutes(root)?
+    } else {
+        None
+    };
+    Ok(ArchiveRecords {
+        minutes,
+        native_minutes,
+        held: Vec::new(),
+        receipts: Vec::new(),
+    })
+}
+
+pub(crate) fn derive(
+    inventory: &Inventory,
+    records: &mut ArchiveRecords,
+    source: Option<&Path>,
+) -> Result<Histories> {
+    if records.held.len() > 128 || records.receipts.len() > 512 {
+        return Err(ArchiveError::Invalid("receipt count exceeds limit"));
+    }
+    let minutes = records.minutes.clone();
+    let native_minutes = records.native_minutes.clone();
+    if minutes.is_some() && native_minutes.is_some() {
+        return Err(ArchiveError::Invalid(
+            "Minutes has two authoritative journals",
+        ));
+    }
+    let mut evidence = Evidence {
+        records,
+        source,
+        next_receipt: 0,
+        held: 0,
+    };
+    let mut repositories = Vec::new();
+    let mut unresolved = 0;
+    if let Some(TaskTransition::Registered { base_sha, .. }) =
+        inventory.task.events.first().map(|event| &event.transition)
+    {
+        let mut history = History::new("toy".into(), base_sha.to_string())?;
+        if inventory
+            .task
+            .events
+            .iter()
+            .any(|entry| matches!(entry.transition, TaskTransition::Testing { .. }))
+        {
+            history.reference(
+                "refs/heads/factory/m2/task".into(),
+                base_sha,
+                RefEvidence::Exact,
+            );
+        }
+        if inventory.task.events.last().is_some_and(|event| {
+            matches!(
+                event.transition,
+                TaskTransition::Dispatched
+                    | TaskTransition::Testing { .. }
+                    | TaskTransition::Paused
+                    | TaskTransition::Queued
+            )
+        }) {
+            unresolved += 1;
+        }
+        repositories.push(history);
+    }
+    if let Some(plan) = &inventory.invoice {
+        let mut history = History::new("invoice".into(), plan.seed.base_sha.to_string())?;
+        for review in &plan.reviews {
+            history.tip(review.sha);
+            for parent in &review.parents {
+                history.tip(parent);
+            }
+            if let Some(turn) = &review.turn {
+                let key = format!(
+                    "{}-{}-{}",
+                    plan.seed.run,
+                    module_name(review.task),
+                    review.attempt
+                );
+                evidence.turn(
+                    &mut history,
+                    &key,
+                    turn,
+                    plan.seed.dispatch_version,
+                    |output| {
+                        (1..=3).contains(&output.len())
+                            && output.bytes().all(|b| b.is_ascii_digit())
+                    },
+                )?;
+            }
+        }
+        if let Some(candidate) = &plan.candidate {
+            let text = format!(
+                "{} {}",
+                if candidate.pass { "APPROVE" } else { "REJECT" },
+                candidate.sha
+            );
+            evidence.turn(
+                &mut history,
+                &format!("{}-review", plan.seed.run),
+                &candidate.turn,
+                plan.seed.dispatch_version,
+                |output| output == text,
+            )?;
+        }
+        if let Some(candidate) = plan.gate.as_ref().and_then(|gate| gate.candidate_sha) {
+            history.tip(candidate);
+        }
+        if let Some(commit) = plan.integrated_sha {
+            history.reference(INVOICE_REF.into(), commit, RefEvidence::Exact);
+        }
+        if plan.paused
+            || matches!(
+                plan.status,
+                Status::Reserved | Status::Running | Status::Approved | Status::Cancelling
+            )
+        {
+            unresolved += 1;
+        }
+        repositories.push(history);
+    }
+    if let Some(minutes) = minutes {
+        let (history, issues) = minutes.history(&mut evidence)?;
+        unresolved += issues;
+        repositories.push(history);
+    }
+
+    if let Some(minutes) = native_minutes {
+        let (history, issues) = minutes.history()?;
+        unresolved += issues;
+        repositories.push(history);
+    }
+
+    for (_, project) in &inventory.projects {
+        for run in &project.runs {
+            let planning = run.planning.as_ref();
+            if matches!(run.status, IntakeStatus::Checking | IntakeStatus::Planning)
+                || planning.is_some_and(|p| p.issue.is_some())
+            {
+                unresolved += 1;
+            }
+            if let Some((planning, turn)) = planning.and_then(|p| p.turn().map(|t| (p, t))) {
+                let mut history = History::new(
+                    format!("workflows/suggest-{}", planning.id),
+                    run.sha().to_string(),
+                )?;
+                let output = evidence.turn(
+                    &mut history,
+                    &format!("{}-suggest", planning.id),
+                    turn,
+                    Some(2),
+                    |text| text.starts_with('{'),
+                )?;
+                let parsed = parse_suggestion(&output)
+                    .map_err(|_| ArchiveError::Invalid("planner reply"))?;
+                if !matches!(
+                    parsed,
+                    SuggestionOutput::Suggestion(proposal)
+                        if run.selection.as_ref().is_some_and(|selection| selection.operations == proposal.ops)
+                ) {
+                    return Err(ArchiveError::Invalid(
+                        "planner receipt did not authorize the selection",
+                    ));
+                }
+                repositories.push(history);
+            }
+            let Some(work) = &run.workflow else { continue };
+            if matches!(
+                work.status(),
+                WorkflowStatus::Paused | WorkflowStatus::Running | WorkflowStatus::Approved
+            ) {
+                unresolved += 1;
+            }
+            if work.attempts.is_empty() {
+                continue;
+            }
+            let mut history = History::new(format!("workflows/{}", run.id), run.sha().to_string())?;
+            for attempt in &work.attempts {
+                history.tip(attempt.input);
+                for parent in &attempt.parents {
+                    history.tip(parent);
+                }
+                let reference = format!("refs/forgecrade/attempts/{}", attempt.id);
+                let Some(outcome) = &attempt.outcome else {
+                    if let Some(commit) = evidence.unfinished(&history, run.id, attempt.id)? {
+                        if matches!(attempt.task, WorkTask::Qa | WorkTask::Review) {
+                            return Err(ArchiveError::Invalid(
+                                "read-only attempt has a writer commit",
+                            ));
+                        }
+                        history.reference(reference, commit, RefEvidence::Exact);
+                        history.git.held.push(HeldCommit {
+                            commit: commit.to_string(),
+                            parent: attempt.input.to_string(),
+                            subject: format!(
+                                "{} {} {}",
+                                task_name(attempt.task),
+                                attempt.number,
+                                attempt.id
+                            ),
+                        });
+                    }
+                    continue;
+                };
+                history.tip(outcome.commit);
+                if outcome.verdict == WorkVerdict::Written {
+                    history.reference(reference, outcome.commit, RefEvidence::Exact);
+                }
+                if let Some(turn) = &outcome.turn {
+                    let role = match attempt.task {
+                        WorkTask::Examples => "examples",
+                        WorkTask::Review => "audit",
+                        _ => "module",
+                    };
+                    evidence.turn(
+                        &mut history,
+                        &format!("{}-{role}", attempt.id),
+                        turn,
+                        Some(2),
+                        |text| {
+                            if role == "audit" {
+                                match verdict(text, attempt.input) {
+                                    Some((true, None)) => outcome.verdict == WorkVerdict::Approved,
+                                    Some((false, reason)) => {
+                                        outcome.verdict == WorkVerdict::Rejected
+                                            && outcome.reason
+                                                == Some(reason.unwrap_or(RepairReason::Other))
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                text == "DONE"
+                            }
+                        },
+                    )?;
+                }
+            }
+            if let Some(gate) = work.gate() {
+                history.tip(gate.candidate);
+                if work.status() == WorkflowStatus::Delivered {
+                    history.reference(work_ref(run.id), gate.candidate, RefEvidence::Historical);
+                }
+            }
+            repositories.push(history);
+        }
+    }
+    if evidence.records.receipts.len() != evidence.next_receipt
+        || evidence.records.held.len() != evidence.held
+        || evidence.records.held.len() > 128
+        || evidence.records.receipts.len() > 512
+        || repositories.len() > 64
+    {
+        return Err(ArchiveError::Invalid(
+            "archive contains unexpected evidence",
+        ));
+    }
+    Ok(Histories {
+        repositories,
+        unresolved,
+    })
+}
+
+pub(crate) fn verdict(text: &str, sha: Sha) -> Option<(bool, Option<RepairReason>)> {
+    let mut fields = text.split(' ');
+    let action = fields.next()?;
+    if fields.next()? != sha.as_str() {
+        return None;
+    }
+    let reason = match (action, fields.next()) {
+        ("APPROVE" | "REJECT", None) => None,
+        ("REJECT", Some("LOGIC")) => Some(RepairReason::Logic),
+        ("REJECT", Some("TESTS")) => Some(RepairReason::Tests),
+        ("REJECT", Some("SCOPE")) => Some(RepairReason::Scope),
+        ("REJECT", Some("UNREADABLE")) => Some(RepairReason::Unreadable),
+        ("REJECT", Some("OTHER")) => Some(RepairReason::Other),
+        _ => return None,
+    };
+    fields
+        .next()
+        .is_none()
+        .then_some((action == "APPROVE", reason))
+}
+
+fn module_name(module: Module) -> &'static str {
+    match module {
+        Module::Net => "net",
+        Module::Tax => "tax",
+        Module::Total => "total",
+        Module::Summary => "summary",
+    }
+}
+
+fn task_name(task: WorkTask) -> &'static str {
+    match task {
+        WorkTask::Trim => "trim",
+        WorkTask::Spaces => "spaces",
+        WorkTask::Upper => "upper",
+        WorkTask::Lower => "lower",
+        WorkTask::Examples => "examples",
+        WorkTask::Qa => "qa",
+        WorkTask::Review => "review",
+    }
+}
+
+fn valid_binding(turn: &TurnBinding) -> bool {
+    [turn.project_id(), turn.thread_id(), turn.run_id()]
+        .into_iter()
+        .all(|id| {
+            (1..=100).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'%' | b'-'))
+        })
+        && (1..=160).contains(&turn.worktree().len())
+        && turn
+            .worktree()
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && turn.started_at() <= turn.completed_at()
+        && turn.completed_at() <= 8_640_000_000_000_000
+}
