@@ -19,6 +19,21 @@ trap '
 ' EXIT
 
 ditto -x -k "$1" "$scratch"
+# Executing Contents/MacOS directly bypasses Launch Services' minimum OS check.
+minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$scratch/ForgeCrade.app/Contents/Info.plist")
+host=$(sw_vers -productVersion)
+if ! awk -v minimum="$minimum" -v host="$host" 'BEGIN {
+    split(minimum, required, /[.]/)
+    split(host, actual, /[.]/)
+    for (i = 1; i <= 3; i++) {
+        if (required[i]+0 > actual[i]+0) exit 1
+        if (required[i]+0 < actual[i]+0) exit 0
+    }
+}' </dev/null; then
+    printf 'Bundle minimum macOS %s exceeds test host %s\n' "$minimum" "$host" >&2
+    exit 1
+fi
+printf 'Packaged minimum macOS %s verified on %s\n' "$minimum" "$host"
 xcrun swiftc -o "$scratch/window" "$root/window.swift"
 install -dm700 "$scratch/state" "$scratch/temp"
 cd -- "$scratch"
