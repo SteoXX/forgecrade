@@ -1447,11 +1447,19 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(pending.join("t3-runtime/forgecrade.lock"))?;
-                for quarantined in [false, true] {
+                let path = pending.join("t3-receipts/epoch-v1");
+                let stopped = fs::read(&path)?;
+                let mut live: serde_json::Value = serde_json::from_slice(&stopped).unwrap();
+                live["stopped"] = false.into();
+                // Model the durable state left by an exited coordinator with
+                // its lock released, independently of a live or poisoned lock.
+                for (held, quarantined) in [(true, false), (false, true), (false, false)] {
                     if quarantined {
                         lock.set_len(1)?;
-                    } else {
+                    } else if held {
                         lock.try_lock().unwrap();
+                    } else {
+                        fs::write(&path, serde_json::to_vec(&live).unwrap())?;
                     }
                     let _blocked = service.execute(
                         project,
@@ -1467,8 +1475,11 @@ mod tests {
                     }
                     if quarantined {
                         lock.set_len(0)?;
-                    } else {
+                    } else if held {
                         lock.unlock()?;
+                    } else {
+                        assert_eq!(fs::read(&path)?, serde_json::to_vec(&live).unwrap());
+                        fs::write(&path, &stopped)?;
                     }
                 }
                 Ok(())
