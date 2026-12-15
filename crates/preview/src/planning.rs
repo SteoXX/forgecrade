@@ -87,47 +87,62 @@ pub async fn plan_preview<P, F>(
     peer: P,
 ) -> Result<Response>
 where
-    P: FnOnce(ContextPacket) -> F,
-    F: Future<Output = Result<PeerReply>>,
+    P: FnOnce(ContextPacket) -> F + Send + 'static,
+    F: Future<Output = Result<PeerReply>> + Send + 'static,
 {
-    journal.require_state_outside(root)?;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(input.manifest.limits.planning_ms);
-    let intent = make_intent(root, input, deadline)?;
-    let key = intent.context.key();
-    if !journal.reserve(&intent)? {
-        return journal.response(&key, false);
-    }
-
+    let mut worker = journal.worker();
+    let root = root.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || {
+        worker.require_state_outside(&root)?;
+        let intent = make_intent(&root, input, deadline)?;
+        let key = intent.context.key();
+        if !worker.reserve(&intent)? {
+            return Ok(Err(worker.response(&key, false)?));
+        }
+        Ok::<_, Refusal>(Ok((worker, root, intent, key)))
+    })
+    .await
+    .map_err(|_| Refusal::IncompatibleReplay)??;
+    let (mut worker, root, intent, key) = match prepared {
+        Ok(job) => job,
+        Err(response) => return Ok(response),
+    };
     let packet = ContextPacket {
         context: intent.context.clone(),
         context_digest: intent.context_digest.clone(),
     };
-    let result = async {
+    let reply = async {
         ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
-        let reply = tokio::time::timeout_at(deadline.into(), peer(packet))
+        // A peer may need blocking setup, including reading a bounded fixture.
+        // Its asynchronous reply remains cancellable by dropping the future.
+        let future = tokio::task::spawn_blocking(move || peer(packet))
             .await
-            .map_err(|_| Refusal::PlanningTimeout)??;
-        if Instant::now() >= deadline {
-            return Err(Refusal::PlanningTimeout);
-        }
-        let outcome = check_reply(reply, &intent, started)?;
-        verify_current(root, &intent, deadline)?;
-        Ok(outcome)
+            .map_err(|_| Refusal::PeerUnavailable)?;
+        tokio::time::timeout_at(deadline.into(), future)
+            .await
+            .map_err(|_| Refusal::PlanningTimeout)?
     }
     .await;
-
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(reason) => Outcome::Refusal {
+    tokio::task::spawn_blocking(move || {
+        let result = reply.and_then(|reply| {
+            ensure(Instant::now() < deadline, Refusal::PlanningTimeout)?;
+            let outcome = check_reply(reply, &intent, started)?;
+            verify_current(&root, &intent, deadline)?;
+            Ok(outcome)
+        });
+        let outcome = result.unwrap_or_else(|reason| Outcome::Refusal {
             reason: if Instant::now() >= deadline {
                 Refusal::PlanningTimeout
             } else {
                 reason
             },
-        },
-    };
-    journal.finish(&key, &outcome)
+        });
+        worker.finish(&key, &outcome)
+    })
+    .await
+    .map_err(|_| Refusal::IncompatibleReplay)?
 }
 
 fn check_reply(reply: PeerReply, intent: &Intent, started: Instant) -> Result<Outcome> {

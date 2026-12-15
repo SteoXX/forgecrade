@@ -733,14 +733,18 @@ async fn deadline_is_recorded_as_one_refusal() {
     // independently of the host's Git process startup time.
     let f = Fixture::new();
     let mut journal = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
-    let mut dispatched = false;
-    let response = plan_preview(&mut journal, &f.root, f.input(), |_| {
-        dispatched = true;
+    let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = dispatched.clone();
+    let response = plan_preview(&mut journal, &f.root, f.input(), move |_| {
+        observed.store(true, std::sync::atomic::Ordering::Release);
         std::future::pending()
     })
     .await
     .unwrap();
-    assert!(dispatched, "the timeout must occur after reservation");
+    assert!(
+        dispatched.load(std::sync::atomic::Ordering::Acquire),
+        "the timeout must occur after reservation"
+    );
     assert!(matches!(
         response,
         Response::Refusal {
@@ -806,4 +810,42 @@ fn question_replay_and_new_revision_keep_original_receipt_order() {
         .map(|event| event["sequence"].as_u64().unwrap())
         .collect();
     assert_eq!(sequences, [1, 2, 3, 4]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_peer_setup_keeps_timer_live_and_cancelled_reservation_inert() {
+    use std::time::Duration;
+    let f = Fixture::new();
+    let mut journal = PreviewJournal::open(&f.state, JournalMode::Create, Some(&f.root)).unwrap();
+    let (enter, entered) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, completed) = tokio::sync::oneshot::channel();
+    {
+        let operation = plan_preview(&mut journal, &f.root, f.input(), move |_| {
+            enter.send(()).unwrap();
+            let released = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+            done.send(released).unwrap();
+            std::future::pending()
+        });
+        tokio::pin!(operation);
+        tokio::select! {
+            _=&mut operation=>panic!("peer must remain pending"),
+            status=entered=>status.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release.send(()).unwrap();
+    assert!(completed.await.unwrap());
+    let replay = plan_preview(&mut journal, &f.root, f.input(), |_| async {
+        panic!("cancelled intent must not resend")
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay,
+        Response::Refusal {
+            reason: Refusal::PlanningPending,
+            ..
+        }
+    ));
 }

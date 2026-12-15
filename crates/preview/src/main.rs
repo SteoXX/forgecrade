@@ -17,10 +17,9 @@ use forgecrade_preview::{
 
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let result = run(&args).await;
+    let result = run(&args);
     let (encoded, exit) = match result {
         Ok(Output::Context(packet)) => (serde_json::to_string(&packet), 0),
         Ok(Output::Response(response)) => {
@@ -63,7 +62,7 @@ impl From<Response> for Output {
     }
 }
 
-async fn run(args: &[OsString]) -> Result<Output> {
+fn run(args: &[OsString]) -> Result<Output> {
     let (command, args) = args.split_first().ok_or(Refusal::InvalidInput)?;
     match (string(command)?, args) {
         ("plan-preview-context", [root, brief, manifest]) => {
@@ -76,10 +75,15 @@ async fn run(args: &[OsString]) -> Result<Output> {
             let input = PreviewInput::from_files(Path::new(brief), Path::new(manifest))?;
             let mut journal =
                 PreviewJournal::open(Path::new(state), JournalMode::Create, Some(root))?;
-            let response = plan_preview(&mut journal, root, input, |_| async {
-                PeerReply::from_file(Path::new(reply))
-            })
-            .await?;
+            let reply = std::path::PathBuf::from(reply);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| Refusal::PeerUnavailable)?;
+            let response =
+                runtime.block_on(plan_preview(&mut journal, root, input, move |_| {
+                    std::future::ready(PeerReply::from_file(&reply))
+                }))?;
             Ok(response.into())
         }
         (command @ ("plan-preview-read" | "plan-preview-status"), [state, run, revision]) => {

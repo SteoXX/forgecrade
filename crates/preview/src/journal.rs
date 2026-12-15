@@ -64,7 +64,7 @@ impl PreviewRecord {
 
 /// A connection to one local SQLite v2 preview journal.
 pub struct PreviewJournal {
-    db: Connection,
+    db: std::sync::Arc<std::sync::Mutex<Connection>>,
     file: PathBuf,
 }
 
@@ -134,7 +134,17 @@ impl PreviewJournal {
             }
             tx.commit().map_err(sqlite_error)?;
         }
-        Ok(Self { db, file: path })
+        Ok(Self {
+            db: std::sync::Arc::new(std::sync::Mutex::new(db)),
+            file: path,
+        })
+    }
+
+    pub(crate) fn worker(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            file: self.file.clone(),
+        }
     }
 
     pub(crate) fn require_state_outside(&self, root: &Path) -> Result<()> {
@@ -416,8 +426,8 @@ impl PreviewJournal {
         treatment: TransactionBehavior,
         use_db: impl FnOnce(&Connection, Option<u64>) -> Result<T>,
     ) -> Result<T> {
-        let tx = self
-            .db
+        let mut connection = self.db.lock().map_err(|_| Refusal::IncompatibleReplay)?;
+        let tx = connection
             .transaction_with_behavior(treatment)
             .map_err(sqlite_error)?;
         let (continuous, latest): (bool, Option<i64>) = tx.query_row(
