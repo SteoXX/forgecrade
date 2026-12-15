@@ -362,6 +362,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "forgecrade-pilot"
+version = "1.0.0-rc.1"
+dependencies = [
+ "forgecrade-application",
+ "forgecrade-archive",
+ "forgecrade-git",
+ "forgecrade-invoice",
+ "forgecrade-persistence",
+ "forgecrade-runtime",
+ "forgecrade-task",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "forgecrade-platform"
 version = "1.0.0-rc.1"
 dependencies = [

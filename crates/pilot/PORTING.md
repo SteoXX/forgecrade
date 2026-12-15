@@ -1,0 +1,32 @@
+# Pilot offline e prove sintetiche
+
+Il comando Rust `forgecrade-pilot` usa il registro SQLite e il motore Testo condivisi con il desktop. La modalità Pilot registra solamente il repository sintetico generato con branch `pilot-base` e SHA `c9b654a8df01c7da6187ff3d49b3f9a807c4833f`. I ruoli sono deterministici. Il profilo ammette al massimo otto richieste, un'attività autorizzata alla volta e il controllo del target. La build del target e i provider esterni sono esclusi. L'esecuzione richiede Linux, Git e la sandbox Bubblewrap con Node per i soli test del repository sintetico.
+
+```sh
+cargo build -p forgecrade-pilot --release --locked
+root="$(mktemp -d)"
+target/release/forgecrade-pilot init "$root/pilot"
+target/release/forgecrade-pilot run "$root/pilot"
+target/release/forgecrade-pilot audit "$root/pilot"
+```
+
+`init` rifiuta una directory già esistente. `run` conduce una richiesta sintetica fissa fino alla decisione o rilegge quella già presente. La procedura registra una proposta del peer e conferma esclusivamente il digest e la trasformazione sintetica attesi. L'audit emette le sequenze, i ruoli, gli SHA, lo stato e le durate disponibili da una copia SQLite isolata. I testi originali, il diff, i percorsi e i token di autorizzazione rimangono nel rispettivo ambito.
+
+Una decisione richiede lo SHA intero pubblicato nell'audit. Riesaminare il candidato prima di scegliere `approve` o `reject`.
+
+```sh
+target/release/forgecrade-pilot decide "$root/pilot" "$candidate" approve
+target/release/forgecrade-pilot snapshot "$root/pilot"
+target/release/forgecrade-pilot restore "$root/pilot" "$manifest_digest"
+```
+
+Il ripristino autentica il manifest, ricostruisce un archivio storico privato e lascia inalterato lo stato attivo. Gli archivi e il database sono riservati all'operatore. I percorsi moderni separano `state` da `projects`. La lettura di un registro legacy con identità valida resta possibile via `audit`; l'avvio operativo sul layout precedente richiede una migrazione separata.
+
+`benchmark` misura tre esecuzioni per Atlas, Invoice e Invoice limitato in directory temporanee nuove. `scale` misura separatamente la creazione e la verifica Git in batch del baseline storico del catalogo, con 1.029 file, 32.768 righe e 1.032 oggetti raggiungibili. I tempi riguardano il controllo dell'inventario iniziale. La qualifica del DAG catalogo, della suite finale e del suo confronto M14 richiede le relative prove separate.
+
+```sh
+cargo test -p forgecrade-pilot --locked
+cargo test -p forgecrade-pilot --locked -- --ignored
+```
+
+La seconda suite richiede un host Linux in grado di avviare i test confinati. Verifica la conservazione del gate attraverso la riapertura, il rifiuto di uno SHA diverso, la creazione singola della ref approvata, la conservazione dell'indice e delle modifiche locali, e la ricostruzione dell'archivio. I casi ignorati dalla suite generale vanno riportati come tali finché non sono stati eseguiti su un host qualificato.
