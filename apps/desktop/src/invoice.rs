@@ -36,16 +36,41 @@ pub(crate) fn Invoice(
     client: Signal<Option<Client>>,
     working: Signal<bool>,
     control_pending: Signal<bool>,
+    open_atlas: EventHandler<()>,
 ) -> Element {
     let mut plan = use_signal(|| None::<Plan>);
     let mut scenario = use_signal(Scenario::default);
-    let tab = use_signal(|| Tab::Plan);
+    let mut tab = use_signal(|| Tab::Plan);
     let mut failure = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut revision = use_signal(|| 0u64);
     let mut reads = use_signal(|| 0u64);
     let mut time = use_signal(now);
     let mut inbox = use_signal(|| false);
+    let mut atlas = use_signal(|| None::<Option<u64>>);
+    let _ = use_future(move || async move {
+        loop {
+            let handle = client.peek().clone();
+            if let Some(handle) = handle {
+                let latest = handle.task_snapshot().await.ok().map(|state| {
+                    state
+                        .events
+                        .last()
+                        .and_then(|event| match &event.transition {
+                            forgecrade_application::TaskTransition::AwaitingApproval {
+                                gate,
+                                ..
+                            } => Some(gate.expires_at),
+                            _ => None,
+                        })
+                });
+                if latest != *atlas.peek() {
+                    atlas.set(latest);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
     let submit = use_callback(move |action: Action| {
         let handle = client.peek().clone();
         let Some(handle) = handle else {
@@ -183,11 +208,13 @@ pub(crate) fn Invoice(
     let pending = working();
     let command_pending = control_pending();
     let plan_data = plan.read();
-    let inbox_count = usize::from(
-        plan_data
-            .as_ref()
-            .is_some_and(|plan| plan.status == Status::AwaitingApproval),
-    );
+    let invoice_expiry = plan_data
+        .as_ref()
+        .filter(|plan| plan.status == Status::AwaitingApproval && !plan.paused)
+        .and_then(|plan| plan.gate.as_ref().map(|gate| gate.expires_at));
+    let [invoice_pending, atlas_pending] = pending_gates(time(), invoice_expiry, atlas().flatten());
+    let inbox_count = usize::from(invoice_pending) + usize::from(atlas_pending);
+    let queue_count = 1 + usize::from(atlas_pending);
 
     rsx! {
         section { class: "fixture", aria_label: "Fixture sintetiche",
@@ -215,16 +242,26 @@ pub(crate) fn Invoice(
             div { class: "panel fixture-board",
                 aside { aria_label: "Attività",
                     div { class: "fixture-tabs",
-                        button { r#type: "button", aria_pressed: !inbox(), onclick: move |_| inbox.set(false), Icon { glyph: Glyph::Rows } "Coda 1" }
+                        button { r#type: "button", aria_pressed: !inbox(), onclick: move |_| inbox.set(false), Icon { glyph: Glyph::Rows } "Coda {queue_count}" }
                         button { r#type: "button", aria_pressed: inbox(), onclick: move |_| inbox.set(true), Icon { glyph: Glyph::Inbox } "Inbox {inbox_count}" }
                     }
-                    if !inbox() || inbox_count > 0 {
-                        div { class: "fixture-row",
+                    if !inbox() || invoice_pending {
+                        button { class: "fixture-row", r#type: "button", onclick: move |_| tab.set(if invoice_pending {Tab::Review} else {Tab::Plan}),
                             span { class: "mono active", "Invoice Toy" }
                             b { "Calcolo della fattura" }
                             small { class: "muted", "{plan_data.as_ref().map_or(\"Da avviare\", |current| plan_status(current).0)}" }
                         }
-                    } else {
+                    }
+                    if atlas_pending {
+                        button { class: "fixture-row", r#type: "button", onclick: move |_| open_atlas.call(()),
+                            span { class: "mono active", "Atlas Toy" }
+                            b { "Genera la prova di esecuzione" }
+                            small { class: "muted", "In attesa di decisione" }
+                        }
+                    }
+                    if atlas().is_none() {
+                        p { role: "status", "Stato Atlas da verificare" }
+                    } else if inbox() && inbox_count == 0 && ready && failure.read().is_none() {
                         p { class: "notice muted", "Nessuna decisione in attesa." }
                     }
                 }
@@ -598,5 +635,22 @@ const fn event_name(event: EventKind) -> &'static str {
         EventKind::Conflict => "Conflitto rilevato",
         EventKind::Invalidated => "Approvazione invalidata",
         EventKind::Integrated => "Integrazione verificata",
+    }
+}
+
+fn pending_gates(time: Option<u64>, invoice: Option<u64>, atlas: Option<u64>) -> [bool; 2] {
+    [invoice, atlas].map(|expiry| time.zip(expiry).is_some_and(|(now, end)| now < end))
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    #[test]
+    fn pending_decisions_follow_expiry_and_concurrent_consumption() {
+        assert_eq!(pending_gates(Some(1), None, None), [false, false]);
+        assert_eq!(pending_gates(Some(1), None, Some(3)), [false, true]);
+        assert_eq!(pending_gates(Some(1), Some(2), Some(3)), [true, true]);
+        assert_eq!(pending_gates(Some(2), Some(2), Some(3)), [false, true]);
+        assert_eq!(pending_gates(Some(2), Some(2), None), [false, false]);
     }
 }

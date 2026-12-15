@@ -23,6 +23,11 @@ impl Session {
 }
 
 impl Client {
+    /// Read Atlas without reconciling or claiming any work for the Inbox.
+    pub async fn task_snapshot(&self) -> Result<TaskState, AppError> {
+        self.blocking(|s| Ok(s.task().read(&s.store)?)).await
+    }
+
     /// Observe the local task or display historical external activity without dispatch.
     pub async fn task_view(&self) -> Result<TaskState, AppError> {
         self.blocking(|s| {
