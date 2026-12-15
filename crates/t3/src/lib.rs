@@ -2,6 +2,10 @@
 //! Local T3 turn orchestration with durable dispatch evidence and observation-only recovery.
 
 pub mod bridge;
+#[cfg(target_os = "linux")]
+mod local_relay;
+#[cfg(target_os = "linux")]
+pub use local_relay::relay_local;
 mod journal;
 pub mod labs;
 mod m2;
