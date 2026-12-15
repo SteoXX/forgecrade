@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forgecrade_persistence::{InvoiceUpdate, StoreError};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::journal;
@@ -42,6 +43,8 @@ pub enum InvoiceError {
     LeaseLost,
     #[error("the Invoice approval expired before publication")]
     Expired,
+    #[error("the Invoice session is closing")]
+    Shutdown,
     #[error("the local Invoice filesystem operation failed")]
     Io(#[from] std::io::Error),
     #[error("the local clock cannot timestamp Invoice events")]
@@ -57,6 +60,7 @@ pub struct Invoice {
     database: PathBuf,
     workspace: PathBuf,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+    cancel: CancellationToken,
 }
 
 impl Invoice {
@@ -78,7 +82,17 @@ impl Invoice {
             database: std::path::absolute(database)?,
             workspace: std::path::absolute(workspace)?,
             clock: Arc::new(clock),
+            cancel: CancellationToken::new(),
         })
+    }
+
+    /// Bind shutdown authority to this planner and any clones made from it.
+    ///
+    /// Closing the session prevents further leased writes and new publication.
+    /// A Git operation already sent to its owner may finish and is reconciled from evidence.
+    pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Whether this host has the Git and inherited filesystem lock required for local execution.
@@ -148,10 +162,12 @@ impl Invoice {
     ///
     /// Returns an error for an incompatible run, unsupported host, invalid limits, or inaccessible state.
     pub fn run(&self, scenario: Scenario, limits: Option<Limits>) -> Result<Plan> {
+        self.authority()?;
         let chosen_limits = limits.unwrap_or_default();
         chosen_limits.validate()?;
         let repo = self.repo()?;
         let started = self.update(|current, _| {
+            self.authority()?;
             if let Some(plan) = current {
                 Self::local(plan)?;
                 if plan.seed.scenario != scenario
@@ -165,7 +181,7 @@ impl Invoice {
             Ok(vec![PlanEvent::Planned(Seed {
                 at,
                 run: Uuid::new_v4(),
-                base_sha: repo.seed()?,
+                base_sha: repo.seed(&|| self.authority())?,
                 graph: Graph::local(),
                 scenario,
                 limits: Some(chosen_limits),
@@ -178,11 +194,14 @@ impl Invoice {
         let mut plan = self.recover(&repo, current)?;
         while plan.status == Status::Running && !plan.paused {
             let claim = self.update(|current, events| {
+                self.authority()?;
                 let Some(plan) = current.filter(|p| p.status == Status::Running && !p.paused)
                 else {
                     return Ok(Vec::new());
                 };
-                if repo.verify(plan, true).is_err() {
+                let verified = repo.verify(plan, true).is_ok();
+                self.authority()?;
+                if !verified {
                     return Ok(vec![PlanEvent::Invalidated { at: self.now()? }]);
                 }
                 let jobs = plan.next_wave()?;
@@ -204,6 +223,7 @@ impl Invoice {
                         }),
                     }
                 };
+                self.authority()?;
                 Ok(vec![event])
             })?;
             let current = Self::required(&claim.events)?;
@@ -221,6 +241,7 @@ impl Invoice {
     ///
     /// Returns an error when state cannot be validated or the local effect cannot be observed safely.
     pub fn reconcile(&self) -> Result<Option<Plan>> {
+        self.authority()?;
         let Some(plan) = self.snapshot()? else {
             return Ok(None);
         };
@@ -274,8 +295,10 @@ impl Invoice {
     ///
     /// Returns an error for a mismatched decision or when durable state and effects cannot be verified.
     pub fn decide(&self, decision: Decision) -> Result<Plan> {
+        self.authority()?;
         let repo = self.repo()?;
         let committed = self.update(|current, _| {
+            self.authority()?;
             let plan = current.ok_or(InvoiceError::Conflict)?;
             Self::local(plan)?;
             if plan.decision.as_ref() == Some(&decision) {
@@ -289,6 +312,7 @@ impl Invoice {
             }
             let valid = repo.verify(plan, true).is_ok();
             let at = self.now()?;
+            self.authority()?;
             let event = if valid && at < decision.gate.expires_at {
                 PlanEvent::Decided {
                     at,
@@ -338,6 +362,7 @@ impl Invoice {
         let prepared = self.prepare(repo, token);
         if let Ok(inputs) = prepared {
             let values = thread::scope(|scope| {
+                self.authority()?;
                 let workers: Vec<_> = inputs
                     .iter()
                     .map(|input| scope.spawn(|| input.calculate()))
@@ -376,6 +401,7 @@ impl Invoice {
                         | InvoiceError::GitBusy
                         | InvoiceError::Io(_)
                         | InvoiceError::LeaseLost
+                        | InvoiceError::Shutdown
                         | InvoiceError::SymbolicRef,
                     ) => {}
                     Err(error) => return Err(error),
@@ -388,13 +414,19 @@ impl Invoice {
                 | InvoiceError::GitBusy
                 | InvoiceError::Io(_)
                 | InvoiceError::LeaseLost
+                | InvoiceError::Shutdown
                 | InvoiceError::SymbolicRef)
         ) {
             prepared?;
         }
         let current = self.collect(repo, Some(token))?;
         if current.lease.is_some_and(|lease| lease.token == token) {
-            self.stop(repo, token, StopReason::Uncertain)
+            let reason = if self.cancel.is_cancelled() {
+                StopReason::Interrupted
+            } else {
+                StopReason::Uncertain
+            };
+            self.stop(repo, token, reason)
         } else {
             Ok(current)
         }
@@ -452,7 +484,8 @@ impl Invoice {
     fn collect(&self, repo: &Repository, token: Option<u64>) -> Result<Plan> {
         let collected = self.update(|current, _| {
             let plan = current.ok_or(InvoiceError::Conflict)?;
-            if plan.status != Status::Reserved
+            if self.cancel.is_cancelled()
+                || plan.status != Status::Reserved
                 || plan.lease.map(|lease| lease.token) != token
                 || plan.lease_expired(self.now()?)
             {
@@ -473,7 +506,7 @@ impl Invoice {
                 .filter_map(|job| repo.review(plan, job).ok())
                 .collect();
             let at = self.now()?;
-            if plan.lease_expired(at) {
+            if self.cancel.is_cancelled() || plan.lease_expired(at) {
                 return Ok(Vec::new());
             }
             if reviews.len() == plan.pending.len() && !reviews.is_empty() {
@@ -543,7 +576,7 @@ impl Invoice {
             let owner = Some(events.len()) == approval_sequence;
             let guard = || {
                 if self.now()? < decision.gate.expires_at {
-                    Ok(())
+                    self.authority()
                 } else {
                     Err(InvoiceError::Expired)
                 }
@@ -585,12 +618,21 @@ impl Invoice {
         (self.clock)()
     }
 
+    fn authority(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(InvoiceError::Shutdown)
+        } else {
+            Ok(())
+        }
+    }
+
     fn lease(&self, plan: &Plan, token: u64) -> Result<()> {
+        self.authority()?;
         if plan.status == Status::Reserved
             && plan.lease.is_some_and(|lease| lease.token == token)
             && !plan.lease_expired(self.now()?)
         {
-            Ok(())
+            self.authority()
         } else {
             Err(InvoiceError::LeaseLost)
         }
@@ -648,7 +690,7 @@ mod tests {
         let event = PlanEvent::Planned(Seed {
             at: now,
             run: Uuid::new_v4(),
-            base_sha: repo.seed()?,
+            base_sha: repo.seed(&|| Ok(()))?,
             scenario: Scenario::Standard,
             graph: Graph::local(),
             limits: Some(Limits::default()),
@@ -787,6 +829,84 @@ mod tests {
         let expired = invoice.execute(&repo, 2).unwrap();
         assert_eq!(expired.hold, Some(Hold::Expired));
         assert!(!temp.path().join("invoice/net-1").exists());
+    }
+
+    #[test]
+    fn closing_a_reserved_wave_stops_it_without_new_checkouts_or_claims() {
+        let (temp, invoice, clock) = test_fixture().unwrap();
+        let token = CancellationToken::new();
+        let invoice = invoice.with_cancellation(token.clone());
+        let repo = invoice.repo().unwrap();
+        let reserved = reserve(
+            &invoice,
+            &repo,
+            clock.load(Ordering::SeqCst),
+            std::process::id(),
+        )
+        .unwrap();
+        token.cancel();
+        let stopped = invoice
+            .execute(&repo, reserved.lease.unwrap().token)
+            .unwrap();
+        assert_eq!(stopped.status, Status::Reserved);
+        assert_eq!(stopped.hold, Some(Hold::Interrupted));
+        assert!(stopped.lease.is_none());
+        assert!(!temp.path().join("invoice/net-1").exists());
+        assert!(matches!(
+            invoice.run(Scenario::Standard, None),
+            Err(InvoiceError::Shutdown)
+        ));
+        assert_eq!(
+            invoice
+                .audit()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == EventKind::Reserved)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn shutdown_after_git_ref_preparation_aborts_an_already_durable_approval() {
+        let (temp, invoice, _) = test_fixture().unwrap();
+        let token = CancellationToken::new();
+        let invoice = invoice.with_cancellation(token.clone());
+        let staged = invoice.run(Scenario::Standard, None).unwrap();
+        let gate = staged.gate.unwrap();
+        let decided = invoice
+            .update(|_, _| {
+                Ok(vec![PlanEvent::Decided {
+                    at: invoice.now()?,
+                    decision: Decision {
+                        gate,
+                        choice: Choice::Approve,
+                    },
+                    snapshot: None,
+                }])
+            })
+            .unwrap();
+        let plan = Invoice::required(&decided.events).unwrap();
+        let repo = invoice.repo().unwrap();
+        let ref_file = temp
+            .path()
+            .join("invoice/repo/.git")
+            .join(crate::Destination::REF);
+        let lock = ref_file.with_extension("lock");
+        let attempt = repo.integrate(&plan, true, &|| {
+            if lock.is_file() {
+                token.cancel();
+            }
+            invoice.authority()
+        });
+        assert!(matches!(attempt, Err(InvoiceError::Shutdown)));
+        assert!(!ref_file.exists() && !lock.exists());
+        let reopened = invoice.with_cancellation(CancellationToken::new());
+        assert_eq!(
+            reopened.reconcile().unwrap().unwrap().status,
+            Status::Approved
+        );
+        assert!(!ref_file.exists());
     }
 
     #[test]

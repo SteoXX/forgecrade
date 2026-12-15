@@ -116,19 +116,9 @@ impl Output {
     }
 }
 
-// Git effects run as the child of a trusted system flock. --no-fork preserves the
-// lock after the coordinator dies, until Git itself exits. Fail closed without it.
-fn git<I, A>(
-    cwd: &Path,
-    args: I,
-    input: &[u8],
-    allowed: &[i32],
-    write_root: Option<&Path>,
-) -> Result<Output>
-where
-    I: IntoIterator<Item = A>,
-    A: AsRef<OsStr>,
-{
+// Git effects use a trusted flock. The Git process retains this lock if the
+// coordinator exits before a child finishes.
+fn git_command(cwd: &Path, write_root: Option<&Path>) -> Result<Command> {
     directory(cwd)?;
     let mut command = if let Some(root) = write_root {
         directory(root)?;
@@ -174,7 +164,23 @@ where
             "commit.gpgSign=false",
             "-c",
             "gc.auto=0",
-        ])
+        ]);
+    Ok(command)
+}
+
+fn git<I, A>(
+    cwd: &Path,
+    args: I,
+    input: &[u8],
+    allowed: &[i32],
+    write_root: Option<&Path>,
+) -> Result<Output>
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
+    let mut command = git_command(cwd, write_root)?;
+    command
         .args(args)
         .stdin(if input.is_empty() {
             Stdio::null()
@@ -387,7 +393,8 @@ impl Repository {
         git(cwd, args, &[], &[0], Some(&self.root))
     }
 
-    pub(crate) fn seed(&self) -> Result<Oid> {
+    pub(crate) fn seed(&self, guard: &impl Fn() -> Result<()>) -> Result<Oid> {
+        guard()?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -400,6 +407,7 @@ impl Repository {
         if missing(&self.path)? {
             let stage = Builder::new().prefix(".seed-").tempdir_in(&self.root)?;
             let staging = fs::canonicalize(stage.path())?;
+            guard()?;
             self.shell(
                 &staging,
                 &[
@@ -411,15 +419,19 @@ impl Repository {
                     "main",
                 ],
             )?;
+            guard()?;
             let path = staging.join("README.md");
             OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(path)?
                 .write_all(BASE.as_bytes())?;
+            guard()?;
             self.shell(&staging, &["add", "--", "README.md"])?;
+            guard()?;
             self.shell(&staging, &["commit", "-qm", "seed"])?;
             verified(missing(&self.path)?)?;
+            guard()?;
             let stage_path = stage.keep();
             fs::rename(stage_path, &self.path)?;
         }
@@ -977,17 +989,11 @@ impl Repository {
         };
         guard()?;
         let updates = format!(
-            "verify refs/heads/main {}\ncreate {} {sha}\n",
+            "verify refs/heads/main {}\ncreate {} {sha}\nprepare\n",
             plan.seed.base_sha,
             Destination::REF
         );
-        git(
-            &self.path,
-            ["update-ref", "--no-deref", "--stdin"],
-            updates.as_bytes(),
-            &[0],
-            Some(&self.root),
-        )?;
+        commit_reference(&self.path, &self.root, updates.as_bytes(), guard)?;
         Ok(
             if self.readable(sha).is_ok() && self.destination()? == Some(sha) {
                 Publication::Integrated(sha)
@@ -995,6 +1001,87 @@ impl Repository {
                 Publication::Pending
             },
         )
+    }
+}
+
+// A prepared Git transaction owns the exact base and destination locks. Until
+// "commit" is sent, shutdown can abort without creating the private ref.
+fn commit_reference(
+    cwd: &Path,
+    root: &Path,
+    preparation: &[u8],
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    struct Child(std::process::Child);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let replies = tempfile::NamedTempFile::new_in(root)?;
+    let writer = replies.reopen()?;
+    let mut output = replies.reopen()?;
+    let mut command = git_command(cwd, Some(root))?;
+    command
+        .args(["update-ref", "--no-deref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::null());
+    guard()?;
+    let mut child = Child(command.spawn()?);
+    let mut input = child.0.stdin.take().ok_or(InvoiceError::Repository)?;
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let mut send = |bytes: &[u8], reply: &[u8]| -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(InvoiceError::GitTimeout);
+        }
+        input.write_all(bytes)?;
+        let mut received = [0; 16];
+        let mut read = 0;
+        while read < reply.len() {
+            read += output.read(&mut received[read..reply.len()])?;
+            verified(reply.starts_with(&received[..read]))?;
+            if read == reply.len() {
+                return Ok(());
+            }
+            if let Some(status) = child.0.try_wait()? {
+                return Err(if status.code() == Some(75) {
+                    InvoiceError::GitBusy
+                } else {
+                    InvoiceError::Repository
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(InvoiceError::GitTimeout);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Err(InvoiceError::Repository)
+    };
+
+    send(b"start\n", b"start: ok\n")?;
+    send(preparation, b"prepare: ok\n")?;
+    let authorized = guard();
+    if authorized.is_ok() {
+        send(b"commit\n", b"commit: ok\n")?;
+    } else {
+        send(b"abort\n", b"abort: ok\n")?;
+    }
+    drop(input);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            verified(status.success())?;
+            return authorized;
+        }
+        if Instant::now() >= deadline {
+            return Err(InvoiceError::GitTimeout);
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
