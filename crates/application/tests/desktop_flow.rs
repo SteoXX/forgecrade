@@ -1334,7 +1334,15 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
     };
     let proof = forgecrade_text::planner_proof(&root, plan.id);
     let original = fs::read(&proof).unwrap();
+    let snapshot = client.archive_capture().await.unwrap();
+    let copy = client.archive_restore(snapshot.digest).await.unwrap();
+    assert_eq!(copy.receipts, 1);
+    assert!(matches!(
+        Client::open_at(root.join("restored").join(copy.folder)).await,
+        Err(AppError::HistoricalState)
+    ));
     fs::write(&proof, b"{}").unwrap();
+    assert!(client.archive_capture().await.is_err());
     assert!(
         client
             .execute_for(&after, Command::ConfirmLaunch(id, confirm.clone()))
@@ -1364,6 +1372,15 @@ async fn one_networkless_suggestion_survives_lost_window_reply() {
     );
     drop(client);
     let reopened = Client::open_at(root.clone()).await.unwrap();
+    let snapshot = reopened.archive_capture().await.unwrap();
+    assert_eq!(
+        reopened
+            .archive_restore(snapshot.digest)
+            .await
+            .unwrap()
+            .receipts,
+        1
+    );
     assert_eq!(
         reopened
             .execute(Command::Select(view.id))
@@ -1430,6 +1447,66 @@ async fn reserved_t3(dir: &TempDir, at: Option<u64>) -> (PathBuf, ProjectView, P
             },
         },
     )
+}
+
+#[tokio::test]
+async fn archive_retains_bound_proposal_and_refuses_mismatched_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, view, mut receipt) = reserved_t3(&dir, None).await;
+    let run = &view.runs[0];
+    let p = run.planning.as_ref().unwrap();
+    let selection = planner_input(run).unwrap().selection;
+    let WorkResolution::Proposal { proposal: plan, .. } =
+        propose_work(view.id, run, &selection, Some(PlanSource::Standard))
+    else {
+        panic!("proposal")
+    };
+    let ProjectAction::Suggested { observation, .. } = &mut receipt else {
+        panic!("receipt")
+    };
+    observation.result = SuggestionResult::Proposal(Box::new(SuggestionProposal {
+        suggestion: Suggestion::new(selection.operations.clone()).unwrap(),
+        selection,
+        digest: suggestion_digest(p, &plan).unwrap(),
+        plan,
+        turn: Some(PlanTurn {
+            project_id: "project".into(),
+            thread_id: "thread".into(),
+            run_id: "turn".into(),
+            worktree: "candidate".into(),
+            input_sha: run.sha(),
+            started_at: p.started_at,
+            completed_at: p.started_at,
+        }),
+    }));
+    let mut store = forgecrade_persistence::Store::open(&root.join("forgecrade.sqlite")).unwrap();
+    let digest = store.projects().unwrap()[0].root.unwrap();
+    store
+        .append_project_event(digest, &receipt, now_ms())
+        .unwrap();
+    drop(store);
+    let mut claim = DispatchClaim(digest, view.id, run.id, p.reservation);
+    let path = root.join(format!("t3-claim-{}.json", p.id));
+    fs::write(&path, serde_json::to_vec(&claim).unwrap()).unwrap();
+    fs::write(
+        forgecrade_text::planner_proof(&root, p.id),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    let client = Client::open_at(root.clone()).await.unwrap();
+    let snapshot = client.archive_capture().await.unwrap();
+    let copy = client.archive_restore(snapshot.digest).await.unwrap();
+    assert_eq!(copy.receipts, 1);
+    assert!(matches!(
+        Client::open_at(root.join("restored").join(copy.folder)).await,
+        Err(AppError::HistoricalState)
+    ));
+    claim.0 = Digest::from_bytes([0; 32]);
+    fs::write(path, serde_json::to_vec(&claim).unwrap()).unwrap();
+    assert!(matches!(
+        client.archive_capture().await,
+        Err(AppError::Uncertain)
+    ));
 }
 
 #[tokio::test]

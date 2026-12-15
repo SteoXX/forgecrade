@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+mod evidence;
 mod identity;
+pub use evidence::{DispatchClaim, TurnEvidence};
 mod model;
 mod replay;
 mod suggestion;

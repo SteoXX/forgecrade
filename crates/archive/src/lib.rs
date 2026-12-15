@@ -399,7 +399,7 @@ fn materialize(
     Ok(Counts {
         projects: inventory.projects.len(),
         repositories: history.repositories.len(),
-        receipts: records.receipts.len(),
+        receipts: records.receipts.len() + records.proposals.len(),
         unresolved: history.unresolved,
     })
 }

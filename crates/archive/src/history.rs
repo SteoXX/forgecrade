@@ -29,6 +29,8 @@ pub(crate) struct ArchiveRecords {
         skip_serializing_if = "Option::is_none"
     )]
     pub native_minutes: Option<NativeMinutes>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<forgecrade_domain::TurnEvidence>,
     pub held: Vec<Held>,
     pub receipts: Vec<Receipt>,
 }
@@ -246,6 +248,7 @@ pub(crate) fn records_for_capture(root: &Path) -> Result<ArchiveRecords> {
     Ok(ArchiveRecords {
         minutes,
         native_minutes,
+        proposals: Vec::new(),
         held: Vec::new(),
         receipts: Vec::new(),
     })
@@ -371,7 +374,8 @@ pub(crate) fn derive(
         repositories.push(history);
     }
 
-    for (_, project) in &inventory.projects {
+    let mut proposals = 0;
+    for (root_digest, project) in &inventory.projects {
         for run in &project.runs {
             let planning = run.planning.as_ref();
             if matches!(run.status, IntakeStatus::Checking | IntakeStatus::Planning)
@@ -380,29 +384,54 @@ pub(crate) fn derive(
                 unresolved += 1;
             }
             if let Some((planning, turn)) = planning.and_then(|p| p.turn().map(|t| (p, t))) {
-                let mut history = History::new(
-                    format!("workflows/suggest-{}", planning.id),
-                    run.sha().to_string(),
-                )?;
-                let output = evidence.turn(
-                    &mut history,
-                    &format!("{}-suggest", planning.id),
-                    turn,
-                    Some(2),
-                    |text| text.starts_with('{'),
-                )?;
-                let parsed = parse_suggestion(&output)
-                    .map_err(|_| ArchiveError::Invalid("planner reply"))?;
-                if !matches!(
-                    parsed,
-                    SuggestionOutput::Suggestion(proposal)
-                        if run.selection.as_ref().is_some_and(|selection| selection.operations == proposal.ops)
-                ) {
-                    return Err(ArchiveError::Invalid(
-                        "planner receipt did not authorize the selection",
-                    ));
+                if let Some(root) = source {
+                    let claim = root.join(format!("t3-claim-{}.json", planning.id));
+                    let receipt = root.join(format!("t3-proposal-{}.json", planning.id));
+                    if crate::present(&claim)? || crate::present(&receipt)? {
+                        evidence.records.proposals.push(
+                            forgecrade_domain::TurnEvidence::Proposal {
+                                claim: read_json(&claim, 16384)
+                                    .map_err(|_| ArchiveError::Invalid("dispatch claim"))?,
+                                receipt: read_json(&receipt, 16384)
+                                    .map_err(|_| ArchiveError::Invalid("dispatch receipt"))?,
+                            },
+                        );
+                    }
                 }
-                repositories.push(history);
+                if evidence
+                    .records
+                    .proposals
+                    .get(proposals)
+                    .is_some_and(|proof| proof.matches_run(*root_digest, project.id, run))
+                {
+                    proposals += 1;
+                } else if source.is_some() && evidence.records.proposals.len() > proposals {
+                    return Err(ArchiveError::Invalid("dispatch evidence"));
+                } else {
+                    let mut history = History::new(
+                        format!("workflows/suggest-{}", planning.id),
+                        run.sha().to_string(),
+                    )?;
+                    let output = evidence.turn(
+                        &mut history,
+                        &format!("{}-suggest", planning.id),
+                        turn,
+                        Some(2),
+                        |text| text.starts_with('{'),
+                    )?;
+                    let parsed = parse_suggestion(&output)
+                        .map_err(|_| ArchiveError::Invalid("planner reply"))?;
+                    if !matches!(
+                        parsed,
+                        SuggestionOutput::Suggestion(proposal)
+                            if run.selection.as_ref().is_some_and(|selection| selection.operations == proposal.ops)
+                    ) {
+                        return Err(ArchiveError::Invalid(
+                            "planner receipt did not authorize the selection",
+                        ));
+                    }
+                    repositories.push(history);
+                }
             }
             let Some(work) = &run.workflow else { continue };
             if matches!(
@@ -484,7 +513,8 @@ pub(crate) fn derive(
             repositories.push(history);
         }
     }
-    if evidence.records.receipts.len() != evidence.next_receipt
+    if proposals != evidence.records.proposals.len()
+        || evidence.records.receipts.len() != evidence.next_receipt
         || evidence.records.held.len() != evidence.held
         || evidence.records.held.len() > 128
         || evidence.records.receipts.len() > 512

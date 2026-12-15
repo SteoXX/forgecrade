@@ -441,7 +441,8 @@ fn claim_dispatch(
         .owner
         .root()
         .join(format!("t3-claim-{}.json", reservation.id));
-    receipts::write(&path, &(root, project, id, reservation)).map_err(|_| ProviderError::Conflict)
+    receipts::write(&path, &DispatchClaim(root, project, id, reservation))
+        .map_err(|_| ProviderError::Conflict)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
