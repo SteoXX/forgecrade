@@ -140,7 +140,7 @@ impl Client {
                     return resumed.map(Some).map_err(AppError::from);
                 }
                 engine
-                    .resume_observed(move |plan| {
+                    .resume_for_observed(expected, move |plan| {
                         if let Some(observer) = &observer {
                             observer(plan);
                         }

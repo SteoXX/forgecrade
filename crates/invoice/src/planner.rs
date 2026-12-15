@@ -65,6 +65,8 @@ pub struct Invoice {
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
     cancel: CancellationToken,
     #[cfg(test)]
+    before_reserve: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     before_git: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     before_grant: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -104,6 +106,8 @@ impl Invoice {
             workspace: std::path::absolute(workspace)?,
             clock: Arc::new(clock),
             cancel: CancellationToken::new(),
+            #[cfg(test)]
+            before_reserve: None,
             #[cfg(test)]
             before_git: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -207,6 +211,16 @@ impl Invoice {
         &self,
         scenario: Scenario,
         limits: Option<Limits>,
+        reserved: impl FnMut(&Plan),
+    ) -> Result<Plan> {
+        self.run_bound(scenario, limits, None, reserved)
+    }
+
+    fn run_bound(
+        &self,
+        scenario: Scenario,
+        limits: Option<Limits>,
+        resume: Option<Control>,
         mut reserved: impl FnMut(&Plan),
     ) -> Result<Plan> {
         self.authority()?;
@@ -267,7 +281,20 @@ impl Invoice {
         while plan.status == Status::Running && !plan.paused {
             let verified = repo.verify(&plan, true).is_ok();
             let observed = &plan;
+            #[cfg(test)]
+            if let Some(hook) = &self.before_reserve {
+                hook();
+            }
             let claim = self.update(|current, events| {
+                if let Some(expected) = resume {
+                    let latest = events.iter().rev().find_map(|event| match event {
+                        PlanEvent::Controlled { command, .. } => Some(*command),
+                        _ => None,
+                    });
+                    if latest != Some(expected) {
+                        return Ok(Vec::new());
+                    }
+                }
                 self.authority()?;
                 let Some(plan) = current.filter(|p| *p == observed) else {
                     return Ok(Vec::new());
@@ -454,6 +481,21 @@ impl Invoice {
     /// # Errors
     /// Propagates journal and execution errors.
     pub fn resume_observed(&self, reserved: impl FnMut(&Plan)) -> Result<Option<Plan>> {
+        match self.pending_resume_command()? {
+            Some(expected) => self.resume_for_observed(expected, reserved),
+            None => self.snapshot(),
+        }
+    }
+
+    /// Consume only the named local resume, including at the reservation boundary.
+    ///
+    /// # Errors
+    /// Propagates storage and execution errors for the matching resume.
+    pub fn resume_for_observed(
+        &self,
+        expected: Control,
+        reserved: impl FnMut(&Plan),
+    ) -> Result<Option<Plan>> {
         let events = journal::load(&self.database)?;
         let Some(plan) = journal::state(&events)? else {
             return Ok(None);
@@ -461,10 +503,15 @@ impl Invoice {
         if plan.seed.runtime.is_none()
             && plan.status == Status::Running
             && !plan.paused
-            && matches!(events.last(),Some(PlanEvent::Controlled{command,..}) if command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
+            && matches!(events.last(),Some(PlanEvent::Controlled{command,..}) if *command == expected && command.run==plan.seed.run && command.action==crate::ControlAction::Resume)
         {
             return self
-                .run_observed(plan.seed.scenario, plan.seed.limits, reserved)
+                .run_bound(
+                    plan.seed.scenario,
+                    plan.seed.limits,
+                    Some(expected),
+                    reserved,
+                )
                 .map(Some);
         }
         Ok(Some(plan))
@@ -1131,6 +1178,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(invoice.snapshot().unwrap(), Some(plan));
+    }
+
+    #[test]
+    fn superseded_local_resume_cannot_reserve_on_behalf_of_its_successor() {
+        let (_temp, invoice, _) = test_fixture().unwrap();
+        let paused = invoice
+            .run_observed(Scenario::Standard, None, |plan| {
+                invoice
+                    .control(Control::new(plan.seed.run, ControlAction::Pause))
+                    .unwrap();
+            })
+            .unwrap();
+        assert!(paused.paused);
+        let run = paused.seed.run;
+        let a = Control::new(run, ControlAction::Resume);
+        invoice.control(a).unwrap();
+        let mut old = invoice.clone();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (release, latch) = std::sync::mpsc::channel();
+        let latch = std::sync::Mutex::new(latch);
+        old.before_reserve = Some(Arc::new(move || {
+            ready.send(()).unwrap();
+            latch
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }));
+        let worker =
+            thread::spawn(move || old.resume_for_observed(a, |_| panic!("obsolete reservation")));
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        invoice
+            .control(Control::new(run, ControlAction::Pause))
+            .unwrap();
+        let b = Control::new(run, ControlAction::Resume);
+        let current = invoice.control(b).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Some(current));
+        assert_eq!(invoice.pending_resume_command().unwrap(), Some(b));
+        assert_eq!(invoice.snapshot().unwrap().unwrap().turns, paused.turns);
+        let mut charges = vec![];
+        let done = invoice
+            .resume_for_observed(b, |p| charges.push(p.turns))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.status, Status::AwaitingApproval);
+        assert!(charges[0] > paused.turns);
+        assert_eq!(invoice.pending_resume_command().unwrap(), None);
     }
 
     #[test]
