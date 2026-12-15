@@ -455,7 +455,7 @@ impl Session {
                     run: id,
                     sha: run.sha,
                     mode: if offline {
-                        WorkMode::Offline
+                        WorkMode::T3
                     } else {
                         WorkMode::Local
                     },

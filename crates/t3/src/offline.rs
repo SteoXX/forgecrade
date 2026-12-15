@@ -36,7 +36,7 @@ use crate::{
 const T3: &str = "/opt/t3/t3";
 const SOCKET: &str = "/control/t3.sock";
 const CONTROL_LIMIT: usize = 36_000;
-const CLI_DEADLINE: Duration = Duration::from_secs(14);
+pub(crate) const CLI_DEADLINE: Duration = Duration::from_secs(14);
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,9 +185,11 @@ impl OfflineT3Session {
             &provider_socket,
             Arc::clone(&socket),
             state.to_owned(),
-            sidecar.to_owned(),
+            crate::broker::ConfinedLauncher::staged(
+                files,
+                crate::broker::LocalEndpoint::SyntheticAppServer,
+            ),
             Arc::clone(&owner),
-            files.ownership(),
             grant,
         )?;
 

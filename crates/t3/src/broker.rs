@@ -30,6 +30,41 @@ const PRIVATE_SOCKET: &str = "/broker/codex.sock";
 const SIDECAR: &str = "/runtime/forgecrade-t3-sidecar";
 const MAX_PEERS: usize = 6;
 
+/// The executable and local destination are selected together by the trusted
+/// launcher. No checkout, request or environment variable can supply a path.
+#[derive(Clone)]
+pub(crate) struct ConfinedLauncher {
+    executable: PathBuf,
+    _prepared: Arc<tempfile::TempDir>,
+    endpoint: LocalEndpoint,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LocalEndpoint {
+    SyntheticAppServer,
+}
+
+impl LocalEndpoint {
+    fn open(self) -> Result<(UnixStream, UnixStream), ProviderError> {
+        match self {
+            Self::SyntheticAppServer => UnixStream::pair().map_err(|_| ProviderError::Transport),
+        }
+    }
+}
+
+impl ConfinedLauncher {
+    pub(crate) fn staged(files: &crate::bundle::PreparedFiles, endpoint: LocalEndpoint) -> Self {
+        Self {
+            executable: files.sidecar_path(),
+            _prepared: files.ownership(),
+            endpoint,
+        }
+    }
+    fn launch(&self, checkout: &Path, profile: Launch<'_>) -> Result<Child, ProviderError> {
+        worker(&self.executable, checkout, profile)
+    }
+}
+
 pub(crate) struct Broker {
     stop: CancellationToken,
     task: Option<JoinHandle<Result<(), ProviderError>>>,
@@ -40,16 +75,15 @@ impl Broker {
         path: &Path,
         socket_area: Arc<tempfile::TempDir>,
         state: PathBuf,
-        executable: PathBuf,
+        launcher: ConfinedLauncher,
         owner: Arc<crate::offline::RuntimeLock>,
-        prepared: Arc<tempfile::TempDir>,
         grant: Option<Grant>,
     ) -> Result<Self, ProviderError> {
         let listener = UnixListener::bind(path).map_err(|_| ProviderError::Transport)?;
         let stop = CancellationToken::new();
         let run = stop.clone();
         let task = tokio::spawn(async move {
-            let _lifetime = (socket_area, prepared);
+            let _lifetime = socket_area;
             let budget = Arc::new(Semaphore::new(MAX_PEERS));
             let mut workers = JoinSet::new();
             let mut confirmed = true;
@@ -64,12 +98,12 @@ impl Broker {
                         let Ok((stream, _)) = result else { break; };
                         if let Ok(permit) = Arc::clone(&budget).try_acquire_owned() {
                             let state = state.clone();
-                            let executable = executable.clone();
+                            let launcher = launcher.clone();
                             let cancel = run.clone();
                             let grant=grant.clone();
                             workers.spawn(async move {
                                 let _permit = permit;
-                                match exchange(stream, &state, &executable, &cancel,grant).await {
+                                match exchange(stream, &state, &launcher, &cancel,grant).await {
                                     Err(ExchangeError::Unreaped) => Err(ProviderError::Transport),
                                     // A rejected peer has no outstanding process.
                                     Ok(()) | Err(ExchangeError::Peer) => Ok(()),
@@ -179,7 +213,7 @@ impl From<ProviderError> for ExchangeError {
 async fn exchange(
     stream: UnixStream,
     state: &Path,
-    executable: &Path,
+    launcher: &ConfinedLauncher,
     cancel: &CancellationToken,
     grant: Option<Grant>,
 ) -> Result<(), ExchangeError> {
@@ -221,7 +255,7 @@ async fn exchange(
         None => Launch::Fixture { state, writable },
     };
     let deadline = relay.as_ref().map(Relay::remaining).transpose()?;
-    let mut child = worker(executable, &checkout, profile)?;
+    let mut child = launcher.launch(&checkout, profile)?;
     let expiry = async move {
         if let Some(duration) = deadline {
             tokio::time::sleep(duration).await;
@@ -232,7 +266,7 @@ async fn exchange(
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
         () = expiry => Err(ProviderError::Expired),
-        result = frames(&mut child, &mut incoming, &mut outgoing, first,relay) => result,
+        result = frames(&mut child, &mut incoming, &mut outgoing, first,relay,launcher.endpoint, cancel.clone()) => result,
     };
     // Finish reaping before releasing the runtime ownership held by the broker.
     if child
@@ -251,24 +285,30 @@ async fn frames(
     output: &mut (impl AsyncWrite + Unpin),
     first: Vec<u8>,
     relay: Option<Relay>,
+    endpoint: LocalEndpoint,
+    cancel: CancellationToken,
 ) -> Result<(), ProviderError> {
     let mut peer_in = child.stdin.take().ok_or(ProviderError::Transport)?;
     let mut peer_out = child.stdout.take().ok_or(ProviderError::Transport)?;
-    let Some(binding) = relay.as_ref() else {
-        return forward(input, output, first, relay, peer_in, peer_out).await;
-    };
+    use crate::local_relay::Window;
+    let window = relay.as_ref().map_or_else(
+        || Window::Transport(crate::offline::CLI_DEADLINE),
+        |binding| Window::Role(binding.lease),
+    );
     // The pinned substitute is the only destination. Both ends are private
     // socket pairs, with neither a network listener nor a hostname resolver.
-    let lease = binding.lease;
     let (mut client, incoming) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
-    let (peer, server) = UnixStream::pair().map_err(|_| ProviderError::Transport)?;
-    let (mut request, mut response) = server.into_split();
-    let tunnel = crate::relay_local(
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let tunnel = crate::local_relay::relay_to(
         incoming,
         crate::bridge::EgressHost::ChatGpt,
-        peer,
-        lease,
-        CancellationToken::new(),
+        move || {
+            let (peer, server) = endpoint.open()?;
+            sender.send(server).map_err(|_| ProviderError::Transport)?;
+            Ok(peer)
+        },
+        window,
+        cancel,
     );
     let channel = async {
         write(&mut client, b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n").await?;
@@ -283,26 +323,30 @@ async fn frames(
         let (reader, writer) = client.into_split();
         forward(input, output, first, relay, writer, reader).await
     };
-    let to_child = async {
-        tokio::io::copy(&mut request, &mut peer_in)
-            .await
-            .map_err(|_| ProviderError::Transport)?;
-        peer_in
-            .shutdown()
-            .await
-            .map_err(|_| ProviderError::Transport)
+    let pipes = async {
+        let server = receiver.await.map_err(|_| ProviderError::Transport)?;
+        let (mut request, mut response) = server.into_split();
+        let to_child = async {
+            tokio::io::copy(&mut request, &mut peer_in)
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            peer_in
+                .shutdown()
+                .await
+                .map_err(|_| ProviderError::Transport)
+        };
+        let from_child = async {
+            tokio::io::copy(&mut peer_out, &mut response)
+                .await
+                .map_err(|_| ProviderError::Transport)?;
+            response
+                .shutdown()
+                .await
+                .map_err(|_| ProviderError::Transport)
+        };
+        // A half-close must drain the terminal response before the supervisor reaps.
+        tokio::try_join!(to_child, from_child).map(|_| ())
     };
-    let from_child = async {
-        tokio::io::copy(&mut peer_out, &mut response)
-            .await
-            .map_err(|_| ProviderError::Transport)?;
-        response
-            .shutdown()
-            .await
-            .map_err(|_| ProviderError::Transport)
-    };
-    // A half-close must drain the terminal response before the supervisor reaps.
-    let pipes = async { tokio::try_join!(to_child, from_child).map(|_| ()) };
     tokio::select! {
         result=channel=>result,
         result=tunnel=>result,
@@ -486,9 +530,12 @@ mod tests {
             &addr,
             Arc::clone(&socket),
             state,
-            not_executable,
+            ConfinedLauncher {
+                executable: not_executable,
+                endpoint: LocalEndpoint::SyntheticAppServer,
+                _prepared: Arc::clone(&socket),
+            },
             lock,
-            Arc::clone(&socket),
             None,
         )
         .unwrap();

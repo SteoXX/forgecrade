@@ -175,15 +175,30 @@ impl TextWorkflow {
         bundle: Option<PathBuf>,
         cancel: CancellationToken,
     ) -> Result<ProjectView> {
-        let offline = matches!(
-            &action,
-            ProjectAction::Launch {
-                mode: WorkMode::Offline,
-                ..
+        let mut action = action;
+        match (&mut action, bundle.as_ref()) {
+            (
+                ProjectAction::Launch {
+                    mode: mode @ (WorkMode::T3 | WorkMode::Offline),
+                    confirmation: Some(_),
+                    ..
+                },
+                Some(_),
+            ) => {
+                // A new T3 request is bound to the confined substitute only. Persist
+                // its native evidence format so a historic live journal can never
+                // be mistaken for this grant. Preparation precedes the append.
+                *mode = WorkMode::Offline;
             }
-        );
-        if offline != bundle.is_some() {
-            return Err(TextError::Unavailable);
+            (
+                ProjectAction::Launch {
+                    mode: WorkMode::T3 | WorkMode::Offline,
+                    ..
+                },
+                _,
+            )
+            | (_, Some(_)) => return Err(TextError::Unavailable),
+            _ => {}
         }
         let run = match &action {
             ProjectAction::Launch { run, .. }
