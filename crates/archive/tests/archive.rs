@@ -193,6 +193,32 @@ fn keeps_native_minutes_ledger_with_its_git_history() -> TestResult {
         }
         fs::remove_dir_all(pending)?;
     }
+    let mut started = info.clone();
+    started["events"][0]["offline"] = true.into();
+    let ledger = minutes.join("rust-journal-v1.json");
+    fs::write(&ledger, serde_json::to_vec(&started)?)?;
+    let pending = minutes.join(format!(
+        "pending-{}",
+        started["events"][0]["implementer"].as_str().unwrap()
+    ));
+    let role = pending.join("role-private");
+    fs::create_dir_all(role.join("repo"))?;
+    let prep = capture(&root, &mut store)?;
+    let copy = restore(&root, prep.digest, None)?;
+    assert_eq!((copy.unresolved, copy.receipts), (1, 0));
+    assert!(
+        !root
+            .join("restored")
+            .join(copy.folder)
+            .join("minutes")
+            .join(pending.file_name().unwrap())
+            .exists()
+    );
+    fs::create_dir(role.join("t3-receipts"))?;
+    fs::write(role.join("t3-receipts/unmatched.receipt"), b"incomplete")?;
+    assert!(capture(&root, &mut store).is_err());
+    fs::remove_dir_all(pending)?;
+    fs::write(ledger, serde_json::to_vec(&info)?)?;
     let snapshot = capture(&root, &mut store)?;
     assert_eq!(snapshot.repositories, 1);
     let restored = restore(&root, snapshot.digest, None)?;

@@ -2375,6 +2375,11 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
     let mut cut = document.clone();
     cut["events"].as_array_mut().unwrap().truncate(1);
     let evaluated = &document["events"][1];
+    let gate_backup = client.archive_capture().await?;
+    assert_eq!(
+        client.archive_restore(gate_backup.digest).await?.receipts,
+        2
+    );
     let proof: forgecrade_t3::RoleProof = serde_json::from_value(roles["author"].clone())?;
     for reviewed in [false, true] {
         cut["checkpoint"] = serde_json::json!({
@@ -2384,6 +2389,24 @@ async fn minutes_offline_reopens_review_and_archives_two_roles()
             "qualified":reviewed,"claimed":reviewed,"review":reviewed.then_some(&roles["review"]),
             "at":evaluated["at"]
         });
+        if reviewed {
+            let mut prep = cut.clone();
+            prep["checkpoint"]["review"] = serde_json::Value::Null;
+            let pending = minutes.join(format!(
+                "pending-{}",
+                cut["events"][0]["reviewer"].as_str().unwrap()
+            ));
+            fs::create_dir_all(pending.join("role-prepare/repo"))?;
+            fs::write(&ledger, serde_json::to_vec(&prep)?)?;
+            let snapshot = client.archive_capture().await?;
+            let restored = client.archive_restore(snapshot.digest).await?;
+            assert_eq!((restored.receipts, restored.unresolved), (1, 1));
+            assert!(matches!(
+                Client::open_at(root.join("restored").join(restored.folder)).await,
+                Err(AppError::HistoricalState)
+            ));
+            fs::remove_dir_all(&pending)?;
+        }
         fs::write(&ledger, serde_json::to_vec(&cut)?)?;
         let backup = client
             .archive_capture()

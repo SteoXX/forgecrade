@@ -592,6 +592,62 @@ pub(crate) fn read_native(root: &Path) -> Result<Option<NativeMinutes>> {
     }))
 }
 
+fn bind_revision(
+    history: &mut History,
+    implementer: uuid::Uuid,
+    base: Sha,
+    sha: Sha,
+    changes: &[forgecrade_domain::Digest],
+) -> Result<()> {
+    if changes.len() != 2 {
+        return Err(ArchiveError::Invalid("Minutes output count"));
+    }
+    history.reference(
+        format!("refs/forgecrade/attempts/{implementer}"),
+        sha,
+        RefEvidence::Exact,
+    );
+    history.git.held.push(forgecrade_git::HeldCommit {
+        commit: sha.to_string(),
+        parent: base.to_string(),
+        subject: "Implement minute formatting and tests".into(),
+    });
+    for (file, digest) in ["format.mjs", "format.test.mjs"].into_iter().zip(changes) {
+        history
+            .git
+            .outputs
+            .insert((sha.to_string(), file.into()), digest.to_string());
+    }
+    Ok(())
+}
+
+// Cancellation can leave the private directory or an isolated source clone
+// before any dispatch metadata exists. Only that exact preparation is inert.
+fn preparation(path: &Path, id: uuid::Uuid) -> Result<bool> {
+    let parent = crate::canonical(&path.join(format!("pending-{id}")))?;
+    let mut entries = std::fs::read_dir(parent)?;
+    let Some(entry) = entries.next().transpose()? else {
+        return Ok(true);
+    };
+    if entries.next().is_some()
+        || !entry.file_type()?.is_dir()
+        || !entry.file_name().as_encoded_bytes().starts_with(b"role-")
+    {
+        return Ok(false);
+    }
+    for child in std::fs::read_dir(entry.path())? {
+        let child = child?;
+        if !child.file_type()?.is_dir()
+            || !(child.file_name() == "repo"
+                || (child.file_name() == "t3-receipts"
+                    && std::fs::read_dir(child.path())?.next().is_none()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl NativeMinutes {
     pub(crate) fn receipts(&self) -> usize {
         if let Some(record) = &self.partial {
@@ -616,6 +672,25 @@ impl NativeMinutes {
         );
         if let Some(candidate) = phase.candidate {
             history.tip(candidate);
+            // Pre-attestation and local records have no provider content digests.
+            // Typed records must prove the same revision at every phase.
+            if let [
+                NativeEvent::Started { implementer, .. },
+                NativeEvent::Evaluated {
+                    roles: Some(roles), ..
+                },
+                ..,
+            ] = self.journal.events.as_slice()
+                && let Some(author) = &roles.author.attestation
+            {
+                bind_revision(
+                    &mut history,
+                    *implementer,
+                    self.journal.project.base,
+                    candidate,
+                    author.changes(),
+                )?;
+            }
         }
         if let Some(partial) = &self.partial {
             partial.verify(&self.journal, &mut history)?;
@@ -692,6 +767,13 @@ impl PartialMinutes {
         if pending.len() != usize::from(has(implementer)) + usize::from(has(reviewer)) {
             return Err(invalid);
         }
+        if has(implementer) && preparation(path, *implementer)? {
+            return if stage.is_none() && revision.is_none() && !has(reviewer) {
+                Ok(None)
+            } else {
+                Err(invalid)
+            };
+        }
         let role = |id, name, sha| {
             forgecrade_minutes::Minutes::open(path)
                 .and_then(|service| service.archived_role(id, name, sha))
@@ -716,7 +798,14 @@ impl PartialMinutes {
                 crate::read_json(&path.join("author-changes-v1.json"), MAX)?,
             )
         };
-        let review = if has(reviewer) {
+        let review = if has(reviewer) && preparation(path, *reviewer)? {
+            if !stage.is_some_and(|s| s.reviewer_reserved() && s.roles().1.is_none())
+                || revision.is_none()
+            {
+                return Err(invalid);
+            }
+            None
+        } else if has(reviewer) {
             let (review, edits) = role(
                 *reviewer,
                 "inspect",
@@ -789,25 +878,7 @@ impl PartialMinutes {
             if stage.is_none() || sha == base {
                 return Err(invalid());
             }
-            history.reference(
-                format!("refs/forgecrade/attempts/{implementer}"),
-                sha,
-                RefEvidence::Exact,
-            );
-            history.git.held.push(forgecrade_git::HeldCommit {
-                commit: sha.to_string(),
-                parent: base.to_string(),
-                subject: "Implement minute formatting and tests".into(),
-            });
-            for (file, digest) in ["format.mjs", "format.test.mjs"]
-                .into_iter()
-                .zip(author.changes())
-            {
-                history
-                    .git
-                    .outputs
-                    .insert((sha.to_string(), file.into()), digest.to_string());
-            }
+            bind_revision(history, *implementer, base, sha, author.changes())?;
         }
         if let Some(review) = &self.review {
             let sha = self.revision.ok_or_else(invalid)?;
@@ -835,4 +906,51 @@ impl PartialMinutes {
         }
         Ok(())
     }
+}
+
+#[test]
+fn minutes_revision_checks_both_files_on_capture_and_restore() -> Result<()> {
+    use forgecrade_git::{Edit, IsolatedRepository, capture_archive_pack, restore_archive_pack};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let repo = IsolatedRepository::create(&root.join("repo"))?;
+    let files = ["format.mjs", "format.test.mjs"];
+    let base = repo.seed(&[(files[0], b"seed"), (files[1], b"seed")], "Minutes")?;
+    let id = uuid::Uuid::new_v4();
+    let tree = repo.checkout(id, &base)?;
+    let before = crate::digest(b"seed")?;
+    let edits = files.map(|path| Edit {
+        path,
+        before: before.as_str(),
+        text: path,
+    });
+    let result = repo.record(&tree, "Implement minute formatting and tests", &edits)?;
+    let mut history = History::new("minutes".into(), base.clone())?;
+    bind_revision(
+        &mut history,
+        id,
+        base.parse().unwrap(),
+        result.sha.parse().unwrap(),
+        &[
+            crate::digest(files[0].as_bytes())?,
+            crate::digest(files[1].as_bytes())?,
+        ],
+    )?;
+    let pack = capture_archive_pack(repo.repository(), &history.git)?;
+    restore_archive_pack(&root.join("correct"), &history.git, &pack)?;
+    for file in files {
+        let digest = history
+            .git
+            .outputs
+            .get_mut(&(result.sha.clone(), file.into()))
+            .unwrap();
+        let original = std::mem::replace(digest, before.to_string());
+        assert!(capture_archive_pack(repo.repository(), &history.git).is_err());
+        assert!(restore_archive_pack(&root.join(file), &history.git, &pack).is_err());
+        history
+            .git
+            .outputs
+            .insert((result.sha.clone(), file.into()), original);
+    }
+    Ok(())
 }
