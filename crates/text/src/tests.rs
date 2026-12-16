@@ -751,3 +751,97 @@ async fn historical_gate_is_inert(
     );
     Ok(())
 }
+
+#[test]
+fn accepted_stop_fences_install_commit_and_attempt_ref() -> Result<()> {
+    use forgecrade_domain::{AttemptId, WorkAttempt, ready_tasks};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // One edit: install, temp index, read-tree, blob, index, tree, commit, ref.
+    for boundary in [1, 7, 8] {
+        let Fixture {
+            _temp,
+            worker,
+            scope,
+            launch,
+            source,
+            sha,
+        } = prepare()?;
+        let _owner = worker.acquire()?;
+        let view = worker.append(scope, &launch)?.into_value();
+        let run = scope.run(&view)?;
+        let area = WorkRepository::create(
+            &worker.workspace()?,
+            forgecrade_git::Repository::inspect(&source)?,
+            run,
+            crate::git::Profile::Flat,
+        )?;
+        let job = ready_tasks(run)?.into_iter().next().unwrap();
+        let attempt = WorkAttempt {
+            id: AttemptId::new(),
+            task: job.task,
+            number: job.number,
+            input: sha,
+            parents: job.parents,
+        };
+        let reserved = worker.append_step(
+            scope,
+            WorkStep::Reserve {
+                attempt: attempt.clone(),
+            },
+        )?;
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let permit = || worker.admit_write(scope, &token, deadline);
+        let tree = area.checkout(&attempt, &permit)?;
+        let name = if attempt.task == WorkTask::Examples {
+            "index.test.mjs"
+        } else {
+            "index.mjs"
+        };
+        let original = fs::read(tree.path().join(name))?;
+        let count = std::cell::Cell::new(0);
+        let guard = || {
+            count.set(count.get() + 1);
+            if count.get() == boundary {
+                let stop = ProjectAction::RequestStop {
+                    scope: CommandScope {
+                        key: OperationId::new(),
+                        project: scope.project,
+                        version: reserved.version,
+                    },
+                    run: scope.run,
+                };
+                let stopped = runtime
+                    .block_on(worker.apply(scope.root, stop, token.clone()))
+                    .unwrap();
+                assert_eq!(
+                    workflow(scope, &stopped).unwrap().reason(),
+                    Some(WorkHold::Stopping)
+                );
+            }
+            permit()
+        };
+        let result = area.record(
+            &tree,
+            &attempt,
+            &original,
+            "// synthetic test edit\n",
+            &guard,
+        );
+        assert!(result.is_err());
+        assert_eq!(count.get(), boundary);
+        assert_eq!(fs::read(tree.path().join(name))? == original, boundary == 1);
+        assert!(
+            forgecrade_git::read_archive_ref(
+                area.owned()?.repository(),
+                &format!("refs/forgecrade/attempts/{}", attempt.id)
+            )?
+            .is_none()
+        );
+        assert!(permit().is_err());
+    }
+    Ok(())
+}

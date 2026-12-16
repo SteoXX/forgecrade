@@ -129,7 +129,8 @@ impl TextWorkflow {
             for job in ready.into_iter().take(parallel) {
                 check_deadline(&token, deadline)?;
                 this.running(scope)?;
-                let input = work.combine(&job.parents)?;
+                let input =
+                    work.combine(&job.parents, &|| this.admit_write(scope, &token, deadline))?;
                 check_deadline(&token, deadline)?;
                 let attempt = WorkAttempt {
                     id: AttemptId::new(),
@@ -322,7 +323,8 @@ impl TextWorkflow {
                 {
                     return Err(TextError::State);
                 }
-                let checkout = work_area.checkout(&attempt)?;
+                let admit = || this.admit_write(scope, &token, deadline);
+                let checkout = work_area.checkout(&attempt, &admit)?;
                 let [module, suite] = work_area.candidate(attempt.input)?;
                 let started = match attempt.task {
                     WorkTask::Qa => Started::Qa { module, suite },
@@ -374,7 +376,9 @@ impl TextWorkflow {
                         } else {
                             &text
                         };
-                        Started::Written(work_area.record(&checkout, &attempt, previous, output)?)
+                        Started::Written(
+                            work_area.record(&checkout, &attempt, previous, output, &admit)?,
+                        )
                     }
                 };
                 Ok((attempt, started))

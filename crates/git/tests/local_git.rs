@@ -404,7 +404,7 @@ fn interruption_before_edit_installation_leaves_checkout_recoverable() -> TestRe
             .find(|f| f.file_name().to_string_lossy().starts_with(".edit-"))
             .unwrap();
         fs::rename(staged.path(), &residue)?;
-        Err(GitError::Unverified)
+        Err::<(), _>(GitError::Unverified)
     });
     assert!(matches!(result, Err(GitError::Unverified)));
     assert_eq!(fs::read(residue)?, b"changed\n");

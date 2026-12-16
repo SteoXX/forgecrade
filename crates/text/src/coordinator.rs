@@ -249,7 +249,10 @@ impl TextWorkflow {
                 }
         ) {
             return self
-                .blocking(move |this| this.append(scope, &action).map(Append::into_value))
+                .blocking(move |this| {
+                    let _permit = this.admission_lock()?;
+                    this.append(scope, &action).map(Append::into_value)
+                })
                 .await;
         }
 
@@ -611,8 +614,31 @@ impl TextWorkflow {
         Ok(directory)
     }
 
-    fn acquire(&self) -> Result<fs::File> {
-        let path = self.workspace()?.join(".text-owner");
+    fn admission_lock(&self) -> Result<fs::File> {
+        let file = self.lock_file(".text-admission")?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    // Stop and each individual mutation share one short critical section.
+    // No database transaction spans the Git command or provider call.
+    pub(crate) fn admit_write(
+        &self,
+        scope: Scope,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> std::result::Result<fs::File, forgecrade_git::GitError> {
+        let permit = self
+            .admission_lock()
+            .map_err(|_| forgecrade_git::GitError::Unverified)?;
+        self.running(scope)
+            .and_then(|_| check_deadline(cancel, deadline))
+            .map_err(|_| forgecrade_git::GitError::Unverified)?;
+        Ok(permit)
+    }
+
+    fn lock_file(&self, name: &str) -> Result<fs::File> {
+        let path = self.workspace()?.join(name);
         let file = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -633,6 +659,11 @@ impl TextWorkflow {
         if !current.file_type().is_file() || !opened.is_file() || !same_file(&opened, &current) {
             return Err(TextError::Source);
         }
+        Ok(file)
+    }
+
+    fn acquire(&self) -> Result<fs::File> {
+        let file = self.lock_file(".text-owner")?;
         // Namespace owners inherit a duplicate. Never unlock while such a child is alive.
         // An unrelated fork briefly inherits close-on-exec descriptors. Bound the
         // grace period on this blocking worker and still require an exclusive lock.

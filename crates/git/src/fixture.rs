@@ -313,11 +313,11 @@ impl IsolatedRepository {
     }
 
     /// Check current authority immediately before worktree creation.
-    pub fn checkout_guarded(
+    pub fn checkout_guarded<Permit>(
         &self,
         id: Uuid,
         sha: &str,
-        guard: &impl Fn() -> Result<(), GitError>,
+        guard: &impl Fn() -> Result<Permit, GitError>,
     ) -> Result<Worktree, GitError> {
         let _owner = self.lock()?;
         self.verify_tree(sha)?;
@@ -330,8 +330,9 @@ impl IsolatedRepository {
             "-q".into(),
         ];
         arguments.extend([command_path(&path), sha.into()]);
-        guard()?;
+        let permit = guard()?;
         self.run(arguments, &[])?;
+        drop(permit);
         let worktree = self.read_worktree(id, sha)?;
         if !run(
             &mut self.worktree_command(&worktree),
@@ -467,12 +468,12 @@ impl IsolatedRepository {
     }
 
     /// Recheck authority before edits, object writes, commits and ref creation.
-    pub fn record_guarded(
+    pub fn record_guarded<Permit>(
         &self,
         worktree: &Worktree,
         node: &str,
         edits: &[Edit<'_>],
-        guard: &impl Fn() -> Result<(), GitError>,
+        guard: &impl Fn() -> Result<Permit, GitError>,
     ) -> Result<GitEvidence, GitError> {
         let _owner = self.lock()?;
         let tree = self.verify_worktree(worktree.id, &worktree.input, &worktree.input)?;
@@ -496,10 +497,10 @@ impl IsolatedRepository {
         self.record_checked(&tree, node, &names.into_iter().collect::<Vec<_>>(), guard)
     }
 
-    fn replace_edit(
+    fn replace_edit<Permit>(
         tree: &Worktree,
         edit: &Edit<'_>,
-        guard: &impl Fn() -> Result<(), GitError>,
+        guard: &impl Fn() -> Result<Permit, GitError>,
     ) -> Result<(), GitError> {
         let path = tree.path.join(edit.path);
         let parent = canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?;
@@ -522,7 +523,7 @@ impl IsolatedRepository {
         if digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before {
             return Err(GitError::Unverified);
         }
-        guard()?;
+        let _permit = guard()?;
         if parent != canonical_dir(path.parent().ok_or(GitError::InvalidInput)?)?
             || digest(&working_file(&tree.path, edit.path, CHANGE_LIMIT)?) != edit.before
         {
@@ -577,6 +578,15 @@ impl IsolatedRepository {
 
     /// Merge verified commits in the declared parent order inside the isolated object store.
     pub fn join(&self, parents: &[&str]) -> Result<String, GitError> {
+        self.join_guarded(parents, &|| Ok(()))
+    }
+
+    /// Hold a fresh authorization permit through each object-producing command.
+    pub fn join_guarded<Permit>(
+        &self,
+        parents: &[&str],
+        guard: &impl Fn() -> Result<Permit, GitError>,
+    ) -> Result<String, GitError> {
         if parents.is_empty() || parents.len() > 4 {
             return Err(GitError::InvalidInput);
         }
@@ -589,24 +599,27 @@ impl IsolatedRepository {
             if current == *other {
                 continue;
             }
+            let permit = guard()?;
             let tree = self
                 .line(["merge-tree", "--write-tree", &current, other])
                 .map_err(|error| match error {
                     GitError::Exit(Some(1)) => GitError::Collision,
                     other => other,
                 })?;
+            drop(permit);
+            let _permit = guard()?;
             current = self.commit_tree(&tree, &[&current, other], "Join verified tasks")?;
         }
         self.verify_tree(&current)?;
         Ok(current)
     }
 
-    fn record_checked(
+    fn record_checked<Permit>(
         &self,
         worktree: &Worktree,
         node: &str,
         paths: &[&str],
-        guard: &impl Fn() -> Result<(), GitError>,
+        guard: &impl Fn() -> Result<Permit, GitError>,
     ) -> Result<GitEvidence, GitError> {
         let worktree = self.read_worktree(worktree.id, &worktree.input)?;
         let expected = self.verify_tree(&worktree.input)?;
@@ -622,15 +635,17 @@ impl IsolatedRepository {
         {
             return Err(GitError::Unverified);
         }
-        guard()?;
+        let permit = guard()?;
         let index = TempDir::new_in(&self.run_root)?;
+        drop(permit);
         let git = || {
             let mut git = self.worktree_command(&worktree);
             git.env("GIT_INDEX_FILE", command_path(&index.path().join("index")));
             git
         };
-        guard()?;
+        let permit = guard()?;
         run(&mut git(), ["read-tree", &worktree.input], &[])?;
+        drop(permit);
         let mut changed = Vec::new();
         for entry in expected {
             if !workspace.contains(&entry.path) {
@@ -644,10 +659,11 @@ impl IsolatedRepository {
             if !allowed.contains(entry.path.as_str()) || bytes.len() as u64 > CHANGE_LIMIT {
                 return Err(GitError::Unverified);
             }
-            guard()?;
+            let permit = guard()?;
             let sha = self.write_object(ObjectKind::Blob, &bytes)?;
+            drop(permit);
             let mode = if entry.executable { "100755" } else { "100644" };
-            guard()?;
+            let _permit = guard()?;
             run(
                 &mut git(),
                 [
@@ -665,10 +681,12 @@ impl IsolatedRepository {
         if changed.len() != allowed.len() {
             return Err(GitError::Unverified);
         }
-        guard()?;
+        let permit = guard()?;
         let tree = line(run(&mut git(), ["write-tree"], &[])?)?;
-        guard()?;
+        drop(permit);
+        let permit = guard()?;
         let commit = self.commit_tree(&tree, &[&worktree.input], node)?;
+        drop(permit);
         let observed = self.repository.changed_paths(&worktree.input, &commit)?;
         if observed.iter().map(String::as_str).collect::<BTreeSet<_>>() != allowed
             || self.repository.parents(&commit)? != [worktree.input.as_str()]
@@ -676,7 +694,7 @@ impl IsolatedRepository {
             return Err(GitError::Unverified);
         }
         self.verify_worktree(worktree.id, &worktree.input, &commit)?;
-        guard()?;
+        let _permit = guard()?;
         self.run(
             [
                 "update-ref",

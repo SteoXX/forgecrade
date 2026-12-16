@@ -216,7 +216,11 @@ impl WorkRepository {
         read_pair(self.isolated.repository(), commit, self.names, self.profile)
     }
 
-    pub(crate) fn combine(&self, parents: &[Sha]) -> Result<Sha> {
+    pub(crate) fn combine(
+        &self,
+        parents: &[Sha],
+        guard: &impl Fn() -> std::result::Result<std::fs::File, forgecrade_git::GitError>,
+    ) -> Result<Sha> {
         match parents {
             [parent] => {
                 self.candidate(*parent)?;
@@ -224,16 +228,22 @@ impl WorkRepository {
             }
             [left, right] => Ok(self
                 .owned()?
-                .join(&[left.as_str(), right.as_str()])?
+                .join_guarded(&[left.as_str(), right.as_str()], guard)?
                 .parse()?),
             _ => Err(TextError::State),
         }
     }
 
-    pub(crate) fn checkout(&self, attempt: &WorkAttempt) -> Result<Worktree> {
-        Ok(self
-            .owned()?
-            .checkout(uuid(attempt.id.as_str())?, attempt.input.as_str())?)
+    pub(crate) fn checkout(
+        &self,
+        attempt: &WorkAttempt,
+        guard: &impl Fn() -> std::result::Result<std::fs::File, forgecrade_git::GitError>,
+    ) -> Result<Worktree> {
+        Ok(self.owned()?.checkout_guarded(
+            uuid(attempt.id.as_str())?,
+            attempt.input.as_str(),
+            guard,
+        )?)
     }
 
     pub(crate) fn record(
@@ -242,6 +252,7 @@ impl WorkRepository {
         attempt: &WorkAttempt,
         previous: &[u8],
         text: &str,
+        guard: &impl Fn() -> std::result::Result<std::fs::File, forgecrade_git::GitError>,
     ) -> Result<Sha> {
         spec::checked_text(text.as_bytes())?;
         let path = spec::output(attempt.task, self.names).ok_or(TextError::State)?;
@@ -257,7 +268,9 @@ impl WorkRepository {
             attempt.number,
             attempt.id
         );
-        let evidence = self.owned()?.record(checkout, &message, &[edit])?;
+        let evidence = self
+            .owned()?
+            .record_guarded(checkout, &message, &[edit], guard)?;
         Ok(evidence.sha.parse()?)
     }
 
