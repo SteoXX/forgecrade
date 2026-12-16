@@ -24,7 +24,7 @@ const IMAGES: [(&str, u64, &str); 2] = [
 ];
 
 /// A distinct executable type. A fixture sidecar cannot implement this contract.
-struct StockCodex(tempfile::TempDir);
+pub struct StockCodex(tempfile::TempDir);
 
 #[derive(Clone, Copy)]
 enum Probe {
@@ -247,19 +247,60 @@ async fn reply(
 /// incompatible replies, cancellation or unconfirmed process termination.
 pub async fn check_stock_codex(bin: PathBuf, cancel: &CancellationToken) -> Result<(), Error> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let stop = cancel.child_token();
-    let guard = stop.clone().drop_guard();
-    let mut staging = tokio::task::spawn_blocking(move || StockCodex::stage(bin, &stop));
-    let image = match timeout_at(deadline, &mut staging).await {
-        Ok(done) => done.map_err(|_| Error::Storage)??,
-        Err(_) => {
-            drop(guard);
-            let _finished = staging.await;
-            return Err(Error::Expired);
+    StockCodex::stage_until(bin, cancel, deadline)
+        .await?
+        .initialize_until(cancel, deadline)
+        .await
+}
+
+impl StockCodex {
+    /// Verify and stage both pinned executables without launching either process.
+    ///
+    /// # Errors
+    /// Rejects unverified artifacts, cancellation and staging failures.
+    pub async fn prepare(bin: PathBuf, cancel: &CancellationToken) -> Result<Self, Error> {
+        Self::stage_until(bin, cancel, Instant::now() + Duration::from_secs(30)).await
+    }
+
+    async fn stage_until(
+        bin: PathBuf,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let stop = cancel.child_token();
+        let guard = stop.clone().drop_guard();
+        let mut staging = tokio::task::spawn_blocking(move || StockCodex::stage(bin, &stop));
+        let image = match timeout_at(deadline, &mut staging).await {
+            Ok(done) => done.map_err(|_| Error::Storage)??,
+            Err(_) => {
+                drop(guard);
+                let _finished = staging.await;
+                return Err(Error::Expired);
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
-    };
-    image.run(Probe::Version, deadline, cancel).await?;
-    image.run(Probe::Stdio, deadline, cancel).await
+        Ok(image)
+    }
+
+    /// Consume this verified image for one isolated zero-turn stdio session.
+    ///
+    /// # Errors
+    /// A failed capability check or an unconfirmed exit never grants authority.
+    pub async fn initialize(self, cancel: &CancellationToken) -> Result<(), Error> {
+        self.initialize_until(cancel, Instant::now() + Duration::from_secs(30))
+            .await
+    }
+
+    async fn initialize_until(
+        self,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        self.run(Probe::Version, deadline, cancel).await?;
+        self.run(Probe::Stdio, deadline, cancel).await
+    }
 }
 
 #[cfg(test)]

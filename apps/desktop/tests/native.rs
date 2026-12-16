@@ -1826,3 +1826,61 @@ fn native_invoice_atlas_activation_and_decision_focus() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires pinned offline stock Codex, Linux sandbox, private Xvfb and native_probe"]
+fn stock_codex_requires_fresh_desktop_consent_and_grants_no_turns() -> TestResult<()> {
+    use forgecrade_persistence::Store;
+    let arena = tempfile::tempdir()?;
+    let root = arena.path();
+    let bin = PathBuf::from(env::var_os("FORGECRADE_TEST_STOCK_CODEX").ok_or("stock bin")?);
+    let display = IsolatedDisplay::start(root)?;
+    for accept in [false, true] {
+        let mut desktop = Desktop::launch(&display, root, Some("stock"))?;
+        let window = mapped(&display, &mut desktop)?;
+        display.click(window, 403, 34)?;
+        for stage in ["stock-tab", "stock-choose"] {
+            observed(&mut desktop, root, stage)?;
+            fs::remove_file(root.join(stage))?;
+            display.focus_and_key(window, "Return")?;
+        }
+        let title = "^Seleziona la cartella bin di Codex";
+        let chooser = wait_for("stock chooser", || {
+            display.visible_window(desktop.child.id(), title)
+        })?;
+        select_directory(&display, chooser, desktop.child.id(), title, &bin)?;
+        observed(&mut desktop, root, "stock-preparing")?;
+        fs::remove_file(root.join("stock-preparing"))?;
+        // Hashing both input and staged copies is governed by the production
+        // staging deadline, independently of the 12s interaction watchdog.
+        let until = Instant::now() + Duration::from_secs(30);
+        while !root.join("stock-consent").is_file() {
+            desktop.running()?;
+            if root.join("stock-error").exists() || Instant::now() >= until {
+                return Err("stock verification failed before consent".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        fs::remove_file(root.join("stock-consent"))?;
+        assert!(!root.join("stock-ready").exists());
+        if !accept {
+            display.focus_and_key(window, "Tab")?;
+        }
+        display.focus_and_key(window, "Return")?;
+        if accept {
+            observed(&mut desktop, root, "stock-ready")?;
+        } else {
+            observed(&mut desktop, root, "stock-discarded")?;
+            assert!(!root.join("stock-ready").exists());
+        }
+        desktop.stop()?;
+        assert!(
+            Store::open(&desktop.state.join("forgecrade.sqlite"))?
+                .projects()?
+                .is_empty()
+        );
+        assert!(!desktop.state.join("workflows").exists());
+    }
+    Ok(())
+}

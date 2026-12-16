@@ -62,6 +62,9 @@ pub(crate) fn RuntimeCheck(client: Signal<Option<Client>>, mut working: Signal<b
                     p { class: "muted", "Il bundle resta sul computer. La verifica usa repository temporanei e un peer locale senza credenziali." }
                 }
                 div { class: "fixture-inspector",
+                    if T3Diagnostic::SUPPORTED {
+                        StockCheck { client, working }
+                    }
                     h2 { "Verifica dei turni e del riavvio" }
                     p { "ForgeCrade controlla il digest del runtime, esegue M2 e Invoice Toy e verifica le ricevute dopo la riapertura di T3." }
                     if !T3Diagnostic::SUPPORTED {
@@ -95,6 +98,78 @@ pub(crate) fn RuntimeCheck(client: Signal<Option<Client>>, mut working: Signal<b
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn StockCheck(client: Signal<Option<Client>>, mut working: Signal<bool>) -> Element {
+    let mut prepared = use_signal(|| None::<forgecrade_application::StockDiagnostic>);
+    let mut job = use_signal(|| None::<T3Diagnostic>);
+    let mut result = use_signal(|| None::<Result<(), OfflineFailure>>);
+    let mut initializing = use_signal(|| false);
+    let mut stopping = use_signal(|| false);
+    rsx! {
+        h2 { "Codex 0.177.1 · verifica offline" }
+        p { "Controlla il binario e il suo helper. L’avvio richiede conferma e usa una home temporanea, senza rete, account o accesso ai progetti." }
+        if prepared.read().is_some() {
+            p { class:"notice", role:"status", "File verificati. Autorizzi una sola inizializzazione stdio a zero turni e il successivo arresto?" }
+            button { class:"btn accent", r#type:"button", onclick: move |_| {
+                let Some(image) = prepared.write().take() else { return; };
+                initializing.set(true);
+                spawn(async move {
+                    result.set(Some(image.initialize().await));
+                    initializing.set(false);
+                    stopping.set(false);
+                    job.set(None);
+                    working.set(false);
+                });
+            }, "Autorizza verifica Codex" }
+        } else if job.read().is_some() {
+            p {role:"status", class:"notice",
+                if stopping() {"Arresto in corso…"} else if initializing() {"Verifica della configurazione e arresto…"} else {"Controllo dei file in corso…"}
+            }
+        } else {
+            button { class:"btn outline", r#type:"button", disabled: working() || client.read().is_none(), onclick: move |_| {
+                if *working.peek() {return;}
+                let Some(handle) = client.peek().clone() else { return; };
+                working.set(true);
+                result.set(None);
+                spawn(async move {
+                    if let Some(bin) = choose_directory("Seleziona la cartella bin di Codex").await {
+                        let check = handle.t3_diagnostic();
+                        job.set(Some(check.clone()));
+                        match check.prepare_stock(bin).await {
+                            Ok(image) => {prepared.set(Some(image)); return;}
+                            Err(error) => result.set(Some(Err(error))),
+                        }
+                    }
+                    stopping.set(false);
+                    job.set(None);
+                    working.set(false);
+                });
+            }, "Prepara Codex" }
+        }
+        if job.read().is_some() {
+            button { class:"btn outline", r#type:"button", disabled:stopping(), onclick: move |_| {
+                if let Some(check) = job.peek().as_ref() {check.cancel();}
+                if prepared.write().take().is_some() {
+                    job.set(None);
+                    working.set(false);
+                    result.set(None);
+                } else {stopping.set(true);}
+            }, "Annulla verifica Codex" }
+        }
+        if let Some(outcome) = result() {
+            match outcome {
+                Ok(()) => rsx! {p {class:"notice positive", role:"status", "Codex verificato e arrestato · 0 turni. Nessun workflow abilitato."}},
+                Err(error) => rsx! {p {class:"notice warning",role:"alert",
+                    if error.code == "cancelled" {"Verifica Codex annullata."}
+                    else if error.stage == OfflineStage::Shutdown {"Arresto di Codex non confermato."}
+                    else {"Verifica Codex non riuscita. Controlla la versione, la cartella bin e il supporto all’isolamento. "}
+                    code {"{error.code}"}
+                }}
             }
         }
     }

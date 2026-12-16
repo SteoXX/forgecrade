@@ -10,6 +10,21 @@ const visible = el => el && el.getClientRects().length > 0
 const button = label => [...document.querySelectorAll('button')].find(el => visible(el) && el.textContent.includes(label))
 const contains = (role, label) => [...document.querySelectorAll('[role="'+role+'"]')].find(el => visible(el) && el.textContent.includes(label))
 setInterval(() => {
+    if (/*stock*/false) {
+        for (const [label,stage] of [['T3 Code','stock-tab'],['Prepara Codex','stock-choose'],['Autorizza verifica Codex','stock-consent']]) {
+            const target = button(label)
+            if (target && !target.disabled && !seen.has(stage)) {
+                target.focus()
+                if (document.activeElement===target) report(stage)
+                return
+            }
+        }
+        if (contains('status','Controllo dei file')) report('stock-preparing')
+        if (contains('alert','Verifica Codex')) report('stock-error')
+        if (seen.has('stock-consent') && button('Prepara Codex') && !contains('status','Codex verificato')) report('stock-discarded')
+        if (contains('status','Codex verificato e arrestato · 0 turni')) report('stock-ready')
+        return
+    }
     if (/*catalog*/false) {
         const ready = (el,stage) => {
             if (el && !el.disabled && !seen.has(stage)) {

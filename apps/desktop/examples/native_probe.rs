@@ -51,8 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))?,
             )
         }
-        "consent" | "invoice" | "inbox" | "history" | "minutes" | "planning" | "restore"
-        | "atlas" => None,
+        "stock" | "consent" | "invoice" | "inbox" | "history" | "minutes" | "planning"
+        | "restore" | "atlas" => None,
         _ => return Err("unsupported scenario".into()),
     };
     window::launch(Probe, initial)?;
@@ -95,11 +95,26 @@ fn Probe() -> Element {
                 "false"
             },
         );
+        let code = code.replace(
+            "/*stock*/false",
+            if std::env::args().nth(1).as_deref() == Some("stock") {
+                "true"
+            } else {
+                "false"
+            },
+        );
         let mut observer = document::eval(&code);
         while let Ok(stage) = observer.recv::<String>().await {
             if matches!(
                 stage.as_str(),
                 "review"
+                    | "stock-preparing"
+                    | "stock-error"
+                    | "stock-discarded"
+                    | "stock-tab"
+                    | "stock-choose"
+                    | "stock-consent"
+                    | "stock-ready"
                     | "register-library"
                     | "save-library"
                     | "start-library"

@@ -17,7 +17,7 @@ mod suggestions;
 mod t3_check;
 mod task;
 
-pub use t3_check::{OfflineFailure, OfflineStage, OfflineSummary, T3Diagnostic};
+pub use t3_check::{OfflineFailure, OfflineStage, OfflineSummary, StockDiagnostic, T3Diagnostic};
 
 pub use forgecrade_archive::{RestoreReport, SnapshotSummary};
 pub use forgecrade_domain::*;

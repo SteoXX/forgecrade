@@ -42,7 +42,7 @@ cargo test -p forgecrade-minutes --test profile --locked -- --ignored
 cargo test -p forgecrade-coda --test differential --locked alternate_node_runs_both_cases_and_rejects_mismatched_pin -- --ignored --exact
 cargo test -p forgecrade-observer --test observed --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
 cargo build -p forgecrade-desktop --example native_probe --locked
-cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_
+cargo test -p forgecrade-desktop --test native --locked -- --ignored --test-threads=1 --skip pinned_ --skip stock_codex
 ```
 
 Verificare il numero di test effettivamente eseguiti. Per Coda il caso con SIGKILL termina un coordinatore creato dal test e controlla che il lock rimanga occupato finché il processo di QA è vivo. Non eseguire manualmente l'helper di crash della preview. Un prerequisito mancante va classificato come mancata qualifica dell'host.
@@ -52,6 +52,8 @@ Per verificare separatamente il server Codex 0.177.1 originale su Linux x86-64, 
 ```sh
 cargo run --locked --release -p forgecrade-t3 --bin forgecrade-t3-check -- --stock-bin "$STOCK_BIN"
 FORGECRADE_TEST_STOCK_CODEX="$STOCK_BIN" cargo test --locked -p forgecrade-t3 --lib bundle::stock -- --include-ignored --test-threads=1
+cargo build --locked -p forgecrade-desktop --example native_probe
+FORGECRADE_TEST_STOCK_CODEX="$STOCK_BIN" cargo test --locked -p forgecrade-desktop --test native stock_codex -- --ignored --test-threads=1
 ```
 
 Per le prove seguenti, `T3_BUNDLE` indica la directory del runtime Linux 0.1.16 già verificato e `LEGACY_CLI` il file `apps/local/dist/cli.js` della copia storica compilata. Evitare ogni credenziale e provider reale. Le prove T3 usano il runtime confinato senza accesso esterno. Servono spazio per i binari verificati in `/var/tmp` e spazio separato per profili e socket in `/tmp`. Eseguire i comandi in sequenza. I peer di quota e frequenza sono esempi esclusi dal pacchetto. Il test nativo li abbina al programma di prova con collegamenti fisici temporanei nella directory di compilazione. La prova Preview legge e scrive lo stesso formato con entrambe le versioni della CLI su dati temporanei.

@@ -67,3 +67,79 @@ impl T3Diagnostic {
         .map_err(|_| failure)
     }
 }
+
+/// A one-shot offline capability check bound to its originating desktop session.
+/// It cannot be used to authorize a project, relay or provider turn.
+pub struct StockDiagnostic {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    image: forgecrade_t3::StockCodex,
+    cancel: CancellationToken,
+}
+
+impl T3Diagnostic {
+    /// Verify a private copy before asking for consent to launch it.
+    ///
+    /// # Errors
+    /// Never falls back to the fixture launcher on an unsupported platform.
+    pub async fn prepare_stock(
+        &self,
+        directory: PathBuf,
+    ) -> Result<StockDiagnostic, OfflineFailure> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let image = forgecrade_t3::StockCodex::prepare(directory, &self.0)
+                .await
+                .map_err(stock_failure)?;
+            Ok(StockDiagnostic {
+                image,
+                cancel: self.0.child_token(),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = directory;
+            Err(OfflineFailure {
+                stage: OfflineStage::Platform,
+                code: "unsupported-platform",
+            })
+        }
+    }
+}
+
+impl StockDiagnostic {
+    /// Initialize, inspect the offline configuration and await shutdown.
+    ///
+    /// # Errors
+    /// Returns only a stable diagnostic category. No credentials or user home are passed.
+    pub async fn initialize(self) -> Result<(), OfflineFailure> {
+        let _guard = self.cancel.clone().drop_guard();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            tokio::spawn(async move { self.image.initialize(&self.cancel).await })
+                .await
+                .map_err(|_| OfflineFailure {
+                    stage: OfflineStage::Shutdown,
+                    code: "worker-unconfirmed",
+                })?
+                .map_err(stock_failure)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err(OfflineFailure {
+            stage: OfflineStage::Platform,
+            code: "unsupported-platform",
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stock_failure(error: forgecrade_t3::ProviderError) -> OfflineFailure {
+    use forgecrade_t3::ProviderError;
+    let (stage, code) = match error {
+        ProviderError::Cancelled => (OfflineStage::Launch, "cancelled"),
+        ProviderError::Transport => (OfflineStage::Shutdown, "unconfirmed"),
+        ProviderError::Expired => (OfflineStage::Launch, "deadline"),
+        ProviderError::Protocol | ProviderError::Scope => (OfflineStage::Evidence, "incompatible"),
+        _ => (OfflineStage::Launch, "unavailable"),
+    };
+    OfflineFailure { stage, code }
+}
