@@ -164,7 +164,7 @@ impl OfflineCheck {
             if crate::RoleProof::unrecorded_minutes(&root, intent.run())? != contract {
                 return Err(crate::ProviderError::Conflict);
             }
-            crate::journal::Journal::open(&root)?.record_receipt(intent, &receipt)
+            crate::journal::Journal::open(&root)?.store_receipt(intent, &receipt, true)
         })
         .await
         .map_err(|_| crate::ProviderError::Storage)?
@@ -182,7 +182,15 @@ impl OfflineCheck {
         }
         Self::verify_role_source(state, intent, cancel).await?;
         let epoch = crate::journal::SessionEpoch::arm(state, intent.clone(), None).await?;
-        let adapter = self.invoice_adapter(state, cancel).await?;
+        let adapter = match self.invoice_adapter(state, cancel).await {
+            Ok(adapter) => adapter,
+            // Launch returns Transport whenever cleanup cannot establish cessation.
+            Err(crate::ProviderError::Transport) => return Err(crate::ProviderError::Transport),
+            Err(error) => {
+                epoch.reaped().await?;
+                return Err(error);
+            }
+        };
         let observed = adapter.inspect_snapshot(intent, cancel).await;
         adapter.into_transport().shutdown().await?;
         epoch.reaped().await?;
@@ -819,19 +827,9 @@ mod linux {
         })
         .await
         .unwrap_or(Err(ProviderError::Expired));
-        // A terminal response can outlive failure of its local receipt write.
-        // Do not turn a completed operation into a cancelled dispatch.
-        if result.is_err()
-            && !(durable.is_some()
-                && matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
-                        adapter.inspect_snapshot(&intent, &cancel)
-                    )
-                    .await,
-                    Ok(Ok(Observation::Completed(_)))
-                ))
-        {
+        // A failed observation or disk write is not a request to revoke a turn.
+        // Session teardown below is mandatory independently of turn cancellation.
+        if result.is_err() && cancel.is_cancelled() {
             // Even a lost interrupt reply is followed by mandatory full session shutdown.
             let _interrupt = tokio::time::timeout(
                 Duration::from_secs(3),

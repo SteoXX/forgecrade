@@ -328,10 +328,10 @@ impl OfflineT3Session {
         match startup {
             Ok(()) => Ok(session),
             Err(error) => {
-                let cleanup = session.shutdown().await;
-                if matches!(cleanup, Err(ProviderError::Transport)) {
-                    return cleanup.and(Err(error));
-                }
+                session
+                    .shutdown()
+                    .await
+                    .map_err(|_| ProviderError::Transport)?;
                 Err(error)
             }
         }

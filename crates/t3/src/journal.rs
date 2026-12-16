@@ -63,13 +63,21 @@ impl Journal {
         {
             return Err(ProviderError::Conflict);
         }
+        if let Some(bytes) = read(&self.directory.join("observer-v1"))? {
+            let observer: Epoch =
+                serde_json::from_slice(&bytes).map_err(|_| ProviderError::Conflict)?;
+            if !observer.stopped || observer.session.is_nil() || observer.contract != epoch.contract
+            {
+                return Err(ProviderError::Conflict);
+            }
+        }
         epoch.contract.validate()?;
         Ok(epoch.contract)
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) struct SessionEpoch(Journal, Epoch);
+pub(crate) struct SessionEpoch(Journal, Epoch, &'static str);
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl SessionEpoch {
@@ -96,12 +104,13 @@ impl SessionEpoch {
                 contract,
                 stopped: false,
             };
+            let name = if replace { "observer-v1" } else { "epoch-v1" };
             if epoch.contract.intent() != &intent
-                || !publish(&journal.directory.join("epoch-v1"), &epoch, replace)?
+                || !publish(&journal.directory.join(name), &epoch, replace)?
             {
                 return Err(ProviderError::Conflict);
             }
-            Ok(Self(journal, epoch))
+            Ok(Self(journal, epoch, name))
         })
         .await
         .map_err(|_| ProviderError::Storage)?
@@ -109,9 +118,9 @@ impl SessionEpoch {
 
     pub(crate) async fn reaped(self) -> Result<(), ProviderError> {
         tokio::task::spawn_blocking(move || {
-            let Self(journal, mut epoch) = self;
+            let Self(journal, mut epoch, name) = self;
             let _guard = journal.lock()?;
-            let path = journal.directory.join("epoch-v1");
+            let path = journal.directory.join(name);
             if !journal.equal_file(&path, &epoch)? {
                 return Err(ProviderError::Conflict);
             }
@@ -153,6 +162,14 @@ impl crate::RoleProof {
         };
         let intent = contract.intent();
         journal.verify_dispatch(intent)?;
+        // The snapshot proves the turn, not the original bytes of writable files.
+        let digest =
+            read(&journal.path(intent, "result-digest"))?.ok_or(ProviderError::Conflict)?;
+        let digest: Request =
+            serde_json::from_slice(&digest).map_err(|_| ProviderError::Conflict)?;
+        if digest.sha256.len() != 64 || !digest.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProviderError::Conflict);
+        }
         for suffix in ["answer", "receipt", "attestation"] {
             if read(&journal.path(intent, suffix))?.is_some() {
                 return Err(ProviderError::Conflict);
@@ -545,6 +562,7 @@ impl Journal {
         &self,
         intent: &TurnIntent,
         receipt: &TurnReceipt,
+        restoring: bool,
     ) -> Result<(), ProviderError> {
         let Some(bytes) = read(&self.path(intent, "contract"))? else {
             return Ok(());
@@ -590,13 +608,17 @@ impl Journal {
             attestation: Some(request.attest(receipt, &edits)?),
         };
         let bytes = serde_json::to_vec(&proof).map_err(|_| ProviderError::Protocol)?;
-        self.ensure_file(
-            &self.path(intent, "result-digest"),
-            &Request {
-                sha256: forgecrade_domain::Digest::from_bytes(Sha256::digest(bytes).into())
-                    .to_string(),
-            },
-        )?;
+        let digest = Request {
+            sha256: forgecrade_domain::Digest::from_bytes(Sha256::digest(bytes).into()).to_string(),
+        };
+        let path = self.path(intent, "result-digest");
+        if restoring {
+            if !self.equal_file(&path, &digest)? {
+                return Err(ProviderError::Conflict);
+            }
+        } else {
+            self.ensure_file(&path, &digest)?;
+        }
         self.ensure_file(&self.path(intent, "answer"), &proof)
     }
 
@@ -605,13 +627,22 @@ impl Journal {
         intent: &TurnIntent,
         receipt: &TurnReceipt,
     ) -> Result<(), ProviderError> {
+        self.store_receipt(intent, receipt, false)
+    }
+
+    pub(crate) fn store_receipt(
+        &self,
+        intent: &TurnIntent,
+        receipt: &TurnReceipt,
+        restoring: bool,
+    ) -> Result<(), ProviderError> {
         receipt.validate(intent)?;
         let _lock = self.lock()?;
         if !self.intent(intent)? {
             return Err(ProviderError::Conflict);
         }
         if matches!(intent.role(), "minutes" | "inspect") {
-            self.stage_minutes(intent, receipt)?;
+            self.stage_minutes(intent, receipt, restoring)?;
         }
         let path = self.path(intent, "receipt");
         match read(&path)? {
@@ -893,9 +924,15 @@ async fn coordinator_exit_does_not_certify_cessation() -> Result<(), Box<dyn std
     .await?;
     epoch.reaped().await?;
     assert_eq!(RoleProof::stopped_minutes(normal.path(), id)?, request);
+    let original = fs::read(normal.path().join("t3-receipts/epoch-v1"))?;
     let observing = SessionEpoch::arm(normal.path(), intent, None).await?;
     assert!(RoleProof::stopped_minutes(normal.path(), id).is_err());
     observing.reaped().await?;
+    assert_eq!(
+        original,
+        fs::read(normal.path().join("t3-receipts/epoch-v1"))?
+    );
+    assert_eq!(RoleProof::stopped_minutes(normal.path(), id)?, request);
     assert!(RoleProof::stopped_minutes(normal.path(), Uuid::new_v4()).is_err());
     Ok(())
 }

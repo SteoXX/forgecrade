@@ -1729,7 +1729,53 @@ mod tests {
                     );
                     assert!(!file.with_extension("answer").is_file());
                     original.push(fs::read(file.with_extension("result-digest"))?);
-                    fs::remove_dir(file)?;
+                    fs::remove_dir(&file)?;
+                    let digest = file.with_extension("result-digest");
+                    let state = service.pending_root(id)?;
+                    let directory = file.parent().unwrap();
+                    let epoch = fs::read(directory.join("epoch-v1"))?;
+                    let dispatch = fs::read(file.with_extension("intent"))?;
+                    // Without the original digest even a completed snapshot cannot
+                    // establish the first binding between the request and its edits.
+                    fs::remove_file(&digest)?;
+                    assert!(!Minutes::open(&root)?.view().offline_recovery);
+                    assert!(forgecrade_t3::RoleProof::unrecorded_minutes(&state, id).is_err());
+                    assert!(!digest.exists() && !file.exists());
+                    fs::write(&digest, original.last().unwrap())?;
+                    assert!(Minutes::open(&root)?.view().offline_recovery);
+
+                    let contract = forgecrade_t3::RoleProof::unrecorded_minutes(&state, id).unwrap();
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    assert!(rt.block_on(peer.restore_minutes(&state, contract.clone(), &cancelled)).is_err());
+                    assert!(!directory.join("observer-v1").exists());
+
+                    // Cancel a live observer as soon as its runtime owns the lock.
+                    let cancel = CancellationToken::new();
+                    let result = rt.block_on(async {
+                        let cancel_observer = async {
+                            let file = File::options().read(true).write(true)
+                                .open(state.join("t3-runtime/forgecrade.lock")).unwrap();
+                            loop {
+                                if directory.join("observer-v1").is_file() {
+                                    if file.try_lock().is_err() {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    file.unlock().unwrap();
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                            }
+                        };
+                        tokio::select! {
+                            result = peer.restore_minutes(&state, contract, &cancel) => result,
+                            () = async {cancel_observer.await; std::future::pending::<()>().await;} => unreachable!(),
+                        }
+                    });
+                    assert!(result.is_err() && cancel.is_cancelled());
+                    assert_eq!(epoch, fs::read(directory.join("epoch-v1"))?);
+                    assert_eq!(dispatch, fs::read(file.with_extension("intent"))?);
+                    assert!(!file.with_extension("cancelled").exists());
                     assert!(Minutes::open(&root)?.view().offline_recovery);
                 }
                 let view = Minutes::open(&root)?.execute(
