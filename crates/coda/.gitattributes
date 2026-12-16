@@ -1,0 +1,4 @@
+# The Coda base commit authenticates the exact bytes of these synthetic Git blobs.
+/assets/base/*.mjs.txt text eol=lf
+# Check receipts digest the original oracle source bytes.
+/src/oracle.rs text eol=lf

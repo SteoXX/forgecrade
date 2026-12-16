@@ -1,0 +1,102 @@
+{
+  "brief": {
+    "baseSha": "4cdd925db90822d92c7e1d12800a21e671c6b4d6",
+    "branch": "main",
+    "caseId": "q2",
+    "constraints": [
+      "Input stdin: array JSON di lavori validi con id stringa univoca, owner stringa, status open o done, minutes intero non negativo e somme sicure. Successo: exit 0 e stderr vuoto."
+    ],
+    "criteria": [
+      {
+        "id": "legacy",
+        "text": "Senza argomenti stampa gli ID, uno per riga in ordine di ingresso. [] non stampa byte."
+      },
+      {
+        "id": "usage",
+        "text": "Flag sconosciuto, valore vuoto o mancante, argomenti extra e stato invalido: exit 2, stdout vuoto e stderr \"usage\" seguito da newline."
+      },
+      {
+        "id": "owner",
+        "text": "--owner NAME confronta esattamente, distinguendo maiuscole e minuscole, e restituisce JSON con sole chiavi open e done e i rispettivi conteggi."
+      },
+      {
+        "id": "empty",
+        "text": "Input vuoto o senza match restituisce entrambi i conteggi a zero."
+      }
+    ],
+    "objective": "Aggiungi il filtro per proprietario alla CLI dalla stessa base, indipendentemente da Q1.",
+    "project": "Coda-q2",
+    "revision": 1,
+    "runId": "offline-q2",
+    "version": 1
+  },
+  "manifest": {
+    "caseId": "q2",
+    "checks": [
+      {
+        "argv": [
+          "node",
+          "--test",
+          "test/select.test.mjs",
+          "test/summary.test.mjs"
+        ],
+        "id": "unit",
+        "timeoutMs": 15000
+      },
+      {
+        "argv": [
+          "node",
+          "--test",
+          "test/cli.test.mjs"
+        ],
+        "id": "cli",
+        "timeoutMs": 15000
+      }
+    ],
+    "environmentDigest": "afa78262d2f6183e94ad4225e02146f8e237eea0ddc88ef61cb250f1b83b0411",
+    "files": [
+      {
+        "path": "cli.mjs",
+        "writable": true
+      },
+      {
+        "path": "src/select.mjs",
+        "writable": true
+      },
+      {
+        "path": "src/summary.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/cli.test.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/select.test.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/summary.test.mjs",
+        "writable": true
+      }
+    ],
+    "limits": {
+      "executionMs": 720000,
+      "maxAttempts": 9,
+      "maxAuthors": 2,
+      "maxCorrections": 2,
+      "maxNodes": 3,
+      "planningMs": 180000
+    },
+    "profile": "m17-preview-v1",
+    "source": {
+      "briefDigest": "d33bf2d6bf96d6928a1e38a2cfc89f4c82978b630e997d330f8402845b89a341",
+      "suiteDigest": "8f7214a4f5d2f936dd848ec7c2441ad75eab9a3e616a102e486dae3467a36233"
+    },
+    "suites": {
+      "sealedDigest": "7f83302a7dacee3fb35d57b907446ebd697e8a7b7c6c77447d97886133867819",
+      "visibleDigest": "f7ac2303a5da8b18e085c832aaeb43917772d6b185645bc54999506478e08f57"
+    },
+    "version": 1
+  }
+}

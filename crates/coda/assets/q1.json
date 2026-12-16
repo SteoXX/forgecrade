@@ -1,0 +1,104 @@
+{
+  "brief": {
+    "baseSha": "4cdd925db90822d92c7e1d12800a21e671c6b4d6",
+    "branch": "main",
+    "caseId": "q1",
+    "constraints": [
+      "Input stdin: array JSON di lavori validi con id stringa univoca, owner stringa, status open o done, minutes intero non negativo e somme sicure. Successo: exit 0 e stderr vuoto.",
+      "select(jobs, status) restituisce i lavori filtrati in ordine di ingresso. Senza status restituisce tutti i lavori.",
+      "summarize(jobs) restituisce {ids,minutes} sui lavori già filtrati. ids(jobs) conserva il comportamento legacy."
+    ],
+    "criteria": [
+      {
+        "id": "legacy",
+        "text": "Senza argomenti stampa gli ID, uno per riga in ordine di ingresso. [] non stampa byte."
+      },
+      {
+        "id": "usage",
+        "text": "Flag sconosciuto, valore vuoto o mancante, argomenti extra e stato invalido: exit 2, stdout vuoto e stderr \"usage\" seguito da newline."
+      },
+      {
+        "id": "status",
+        "text": "--status open|done restituisce JSON con sole chiavi ids (ordine di ingresso) e minutes (somma filtrata)."
+      },
+      {
+        "id": "empty",
+        "text": "Input vuoto o senza match restituisce ids vuoto e minutes zero."
+      }
+    ],
+    "objective": "Aggiungi il filtro per stato a node cli.mjs.",
+    "project": "Coda-q1",
+    "revision": 1,
+    "runId": "offline-q1",
+    "version": 1
+  },
+  "manifest": {
+    "caseId": "q1",
+    "checks": [
+      {
+        "argv": [
+          "node",
+          "--test",
+          "test/select.test.mjs",
+          "test/summary.test.mjs"
+        ],
+        "id": "unit",
+        "timeoutMs": 15000
+      },
+      {
+        "argv": [
+          "node",
+          "--test",
+          "test/cli.test.mjs"
+        ],
+        "id": "cli",
+        "timeoutMs": 15000
+      }
+    ],
+    "environmentDigest": "afa78262d2f6183e94ad4225e02146f8e237eea0ddc88ef61cb250f1b83b0411",
+    "files": [
+      {
+        "path": "cli.mjs",
+        "writable": true
+      },
+      {
+        "path": "src/select.mjs",
+        "writable": true
+      },
+      {
+        "path": "src/summary.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/cli.test.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/select.test.mjs",
+        "writable": true
+      },
+      {
+        "path": "test/summary.test.mjs",
+        "writable": true
+      }
+    ],
+    "limits": {
+      "executionMs": 720000,
+      "maxAttempts": 9,
+      "maxAuthors": 2,
+      "maxCorrections": 2,
+      "maxNodes": 3,
+      "planningMs": 180000
+    },
+    "profile": "m17-preview-v1",
+    "source": {
+      "briefDigest": "ebdf6353efbe5f899d534a040b46822cdd2fdb7980ffff2b567b32cfdc25b741",
+      "suiteDigest": "a5c245e60332bb8adf460e1e922eb5e408e0afbeb3e1fe6a7cfec567f92445ad"
+    },
+    "suites": {
+      "sealedDigest": "3c75972a53e25e11509b1c5aa06d2c2eacba70771f236acae19bac982ee4be89",
+      "visibleDigest": "f7ac2303a5da8b18e085c832aaeb43917772d6b185645bc54999506478e08f57"
+    },
+    "version": 1
+  }
+}

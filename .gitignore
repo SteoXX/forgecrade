@@ -12,3 +12,11 @@ docs/evidence/
 .forgecrade/
 *.sqlite
 *.sqlite-*
+
+/target/
+*.profraw
+*.profdata
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*

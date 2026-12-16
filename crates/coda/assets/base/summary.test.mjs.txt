@@ -1,0 +1,8 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { ids } from '../src/summary.mjs'
+
+test('ID projection preserves order', () => {
+  const jobs = [{ id: 'b' }, { id: 'a' }]
+  assert.deepEqual(ids(jobs), ['b', 'a'])
+})

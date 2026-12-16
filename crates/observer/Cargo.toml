@@ -1,0 +1,24 @@
+[package]
+name = "forgecrade-observer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forgecrade-domain.workspace = true
+serde.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+forgecrade-git.workspace = true
+forgecrade-persistence.workspace = true
+forgecrade-t3.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

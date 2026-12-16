@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import test from 'node:test'
+
+function cli(jobs) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, ['cli.mjs'], {
+    input: JSON.stringify(jobs), encoding: 'utf8',
+  })
+  assert.equal(status, 0)
+  assert.equal(stderr, '')
+  return stdout
+}
+
+test('IDs in input order', () => {
+  assert.equal(cli([
+    { id: 'b', owner: 'Gio', status: 'open', minutes: 0 },
+    { id: 'a', owner: 'Gio', status: 'done', minutes: 3 },
+  ]), 'b\na\n')
+})
+
+test('no output for empty input', () => assert.equal(cli([]), ''))

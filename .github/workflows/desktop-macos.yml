@@ -1,0 +1,74 @@
+name: Desktop macOS
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check deployment version parsing
+        run: bash packaging/macos/test-minimum-os.sh
+      - name: Build and test native target
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          rustc --version --verbose | grep -Fx "host: $NATIVE_TARGET"
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked --no-fail-fast
+          cargo build --workspace --release --locked
+      - name: Exercise concurrent registration on Intel
+        if: matrix.arch == 'x86_64' && !cancelled()
+        run: cargo test --locked -p forgecrade-application --test desktop_flow -- --test-threads=4
+      - name: Build and verify app bundle and disk image
+        id: package
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked |
+            jq -er '.packages[] | select(.name == "forgecrade-desktop") | .version')
+          bash packaging/macos/package.sh target/release/forgecrade "$version" "$PACKAGE_ARCH" target/packages
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Launch the packaged app and verify its live SQLite registry
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: bash packaging/macos/smoke.sh "target/packages/forgecrade-${PACKAGE_VERSION}-macos-${PACKAGE_ARCH}.app.zip"
+      - name: Upload app archive and disk image
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: forgecrade-${{ steps.package.outputs.version }}-macos-${{ matrix.arch }}
+          path: target/packages/forgecrade-*-macos-${{ matrix.arch }}.*
+          if-no-files-found: error
+          retention-days: 14

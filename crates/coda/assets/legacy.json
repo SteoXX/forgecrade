@@ -1,0 +1,57 @@
+[
+  {
+    "criterion": "legacy",
+    "args": [],
+    "input": [
+      {
+        "id": "z7",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 3
+      },
+      {
+        "id": "b2",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 5
+      },
+      {
+        "id": "g4",
+        "owner": "Teo",
+        "status": "open",
+        "minutes": 0
+      },
+      {
+        "id": "a1",
+        "owner": "lia",
+        "status": "open",
+        "minutes": 8
+      },
+      {
+        "id": "m9",
+        "owner": "Lia",
+        "status": "done",
+        "minutes": 0
+      },
+      {
+        "id": "k8",
+        "owner": "Lia",
+        "status": "open",
+        "minutes": 0
+      }
+    ],
+    "expected": {
+      "exitCode": 0,
+      "stdout": "z7\nb2\ng4\na1\nm9\nk8\n"
+    }
+  },
+  {
+    "criterion": "legacy",
+    "args": [],
+    "input": [],
+    "expected": {
+      "exitCode": 0,
+      "stdout": ""
+    }
+  }
+]

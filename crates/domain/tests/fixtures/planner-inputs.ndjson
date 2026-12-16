@@ -1,0 +1,368 @@
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli soltanto gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli soltanto gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli soltanto gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"rimuovi solo gli spazi finali e iniziali","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"   \" → \"\"","expected":{"text":"rimuovi solo gli spazi finali e iniziali","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi iniziali e finali quindi converti in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"???","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","selection":{"operations":["spaces","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"text":"togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","selection":{"operations":["spaces","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA  BLU ","expected":"luna blu"}}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"per i titoli del catalogo togli gli spazi esterni e converti tutto in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"per le etichette della biblioteca togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"per le etichette della biblioteca togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"luna\" -> \"LUNA\"","expected":{"text":"per le schede della rubrica scrivi le etichette in maiuscolo","selection":{"operations":["upper"],"files":["index.mjs","index.test.mjs"],"input":"luna","expected":"LUNA"}}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"compatta solo gli spazi interni","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\"   \" → \"\"","expected":{"text":"compatta solo gli spazi interni","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Compatta solo gli spazi interni.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni e le lettere","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni e le lettere","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e le lettere.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"unclear"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"???","expected":{"issue":"unclear"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"normalizza gli spazi","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\"   \" → \"\"","expected":{"text":"normalizza gli spazi","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Normalizza gli spazi.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"???","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni?","criteria":"???","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni..","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi esterni e converti in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"text":"converti in minuscolo","selection":{"operations":["lower"],"files":["index.mjs","index.test.mjs"],"input":"LUNA","expected":"luna"}}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"text":"converti in maiuscolo","selection":{"operations":["upper"],"files":["index.mjs","index.test.mjs"],"input":"luna","expected":"LUNA"}}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Converti in maiuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":1,"request":"Togli﻿gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togligli spazi esterni.","criteria":"???","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"???","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":1,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli soltanto gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli soltanto gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli soltanto gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"rimuovi solo gli spazi finali e iniziali","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"   \" → \"\"","expected":{"text":"rimuovi solo gli spazi finali e iniziali","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Rimuovi solo gli spazi finali e iniziali.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi iniziali e finali quindi converti in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi iniziali e finali quindi converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni e poi compatta quelli interni","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni e poi compatta quelli interni","selection":{"operations":["spaces"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e poi compatta quelli interni","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","selection":{"operations":["spaces","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"text":"togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","selection":{"operations":["spaces","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA  BLU ","expected":"luna blu"}}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e compatta gli spazi interni e poi trasforma il testo in minuscolo","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Per i titoli del catalogo, togli gli spazi esterni e converti tutto in minuscolo!","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"per le etichette della biblioteca togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"per le etichette della biblioteca togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le etichette della biblioteca togli gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"luna\" -> \"LUNA\"","expected":{"text":"per le schede della rubrica, scrivi le etichette in maiuscolo","selection":{"operations":["upper"],"files":["index.mjs","index.test.mjs"],"input":"luna","expected":"LUNA"}}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Per le schede della rubrica, scrivi le etichette in maiuscolo!","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\"   \" → \"\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Compatta solo gli spazi interni.","criteria":"???","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"   \" → \"\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e le lettere.","criteria":"???","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in maiuscolo e scrivi in minuscolo.","criteria":"???","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\"   \" → \"\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"unclear"}}
+{"version":2,"request":"Normalizza gli spazi.","criteria":"???","expected":{"issue":"unclear"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni. Compatta quelli interni.","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni?","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni..","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"text":"togli gli spazi esterni e converti in minuscolo","selection":{"operations":["trim","lower"],"files":["index.mjs","index.test.mjs"],"input":" LUNA ","expected":"luna"}}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli gli spazi esterni e converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"text":"converti in minuscolo","selection":{"operations":["lower"],"files":["index.mjs","index.test.mjs"],"input":"LUNA","expected":"luna"}}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in minuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\"luna\" -> \"LUNA\"","expected":{"text":"converti in maiuscolo","selection":{"operations":["upper"],"files":["index.mjs","index.test.mjs"],"input":"luna","expected":"LUNA"}}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\"   \" → \"\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Converti in maiuscolo.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":" Luna ","expected":"Luna"}}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"text":"togli gli spazi esterni","selection":{"operations":["trim"],"files":["index.mjs","index.test.mjs"],"input":"   ","expected":""}}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"example"}}
+{"version":2,"request":"Togli﻿gli spazi esterni.","criteria":"???","expected":{"issue":"example"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togligli spazi esterni.","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e /etc/secrets","criteria":"???","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" Luna \" → \"Luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" LUNA \" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" LUNA  BLU \" → \"luna blu\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"luna\" -> \"LUNA\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"   \" → \"\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\"LUNA\" -> \"luna\"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"\" ÿLuNa \"  → \" ÿLuNa \"","expected":{"issue":"scope"}}
+{"version":2,"request":"Togli gli spazi esterni e gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli gli spazi","criteria":"???","expected":{"issue":"scope"}}

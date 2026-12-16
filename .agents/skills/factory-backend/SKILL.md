@@ -1,19 +1,17 @@
 ---
 name: factory-backend
-description: Progetta, implementa, testa o rivedi il backend Node.js e TypeScript della factory. Usa per Fastify, contratti API ed eventi, adapter T3 Code e Git, persistenza, approvazioni, idempotenza e recupero dopo crash o riavvio.
+description: Progetta e verifica il motore Rust della factory, le API in-process, Git e T3 Code, i journal SQLite, le approvazioni e il recupero.
 ---
 
-# Backend della factory
+# Motore della factory
 
-Segui la [specifica](../../../docs/SPECIFICATION.md) §§2–4, 6–8 e 10. Consulta le [revisioni documentali Fastify e T3 Code](../../../docs/SKILL-SOURCES.md) prima di assumere una capability. Verifica la release effettiva del progetto. Le convenzioni di persistenza e approvazione qui sotto sono requisiti locali.
+Verifica [architettura](../../../docs/ARCHITECTURE.md), [ADR 003](../../../docs/ADR-003.md) e il profilo nella matrice. Se disponibile consulta la specifica privata v1.1, sezioni 2–4, 6–8 e 10, per i requisiti funzionali.
 
 ## Definisci i confini
 
-- Usa TypeScript `strict`, ESM e `NodeNext` per Node. Applica le opzioni del §4, in particolare `noUncheckedIndexedAccess` ed `exactOptionalPropertyTypes`. Modella stati ed errori con union discriminate ed esaurisci i casi. Parti da `unknown` ai confini ed evita cast che aggirano la validazione.
-- Mantieni il dominio indipendente da Fastify, DB e SDK. Separa DTO, entità e record persistiti. Inietta porte per runtime agente, Git, processi, persistenza e orologio. Implementa un adapter T3 e un fake deterministico. Per i processi usa argomenti separati, root canonica autorizzata, timeout e `AbortSignal`.
-- Se usi Fastify, separa la factory dell'istanza da `listen()`. Registra route e plugin per ambito. Valida a runtime parametri, query, header rilevanti e body con schemi versionati del progetto. Controlla coercizioni e campi extra. Non compilare schemi forniti da utenti o repository.
-- Dopo la validazione esegui controlli asincroni di accesso e policy, ad esempio in `preHandler`. Per le mutazioni verifica autenticazione, origine e protezione CSRF secondo il meccanismo usato. Limita l'ascolto al loopback per impostazione predefinita.
-- Valida anche configurazione, payload persistiti, risposte CLI/MCP, eventi e DTO in uscita. Gli schemi di risposta Fastify delimitano i campi serializzati. Controlla separatamente gli invarianti di dominio. Blocca transizioni su dati sconosciuti o incompatibili. Restituisci errori stabili e redigi log, audit e SSE.
+- Mantieni il dominio indipendente da UI, SQLite e runtime. Distingui newtype di dominio, DTO e record persistiti. Usa enum esaustivi e Result con errori tipizzati. Valida byte e campi sconosciuti, varianti storiche, risposte CLI, digest e sequenze prima di proiettare i dati.
+- Chiama le API Rust da Dioxus. Controlla in applicazione l'identità di progetto, la versione vista, la policy e la capacità del runner. Usa watch per invalidare uno snapshot, rileggi dal journal e rifiuta risposte tardive. Non demandare l'autorità al rendering.
+- Separa il lavoro bloccante dal runtime asincrono. Passa argomenti distinti ai processi, limita ambiente, durata e output, propaga CancellationToken e attendi la terminazione dei figli. Mantieni i lock solo per la durata dell'operazione che proteggono. Distingui audit, eventi e tracing redatto.
 
 ## Mantieni un solo responsabile per run
 
@@ -34,11 +32,11 @@ Ricontrolla i vincoli al momento dell'esecuzione. Rifiuta decisioni scadute, rev
 3. **Alla conferma** salva ID esterno, risultato, transizione ed evento in una transazione locale. Un timeout tra effetto e conferma lascia l'esito incerto. Una transazione locale da sola non rende atomica una chiamata esterna.
 4. **Al riavvio** riconcilia intenzioni aperte con snapshot T3, processi, thread, worktree, commit e destinazione effettiva. Riaggancia i task attivi, registra gli effetti già avvenuti e verifica le evidenze prima di dichiarare successo. Una lease scaduta non dimostra che il lavoro sia cessato.
 5. **Se l'esito è incerto**, sospendi e chiedi riconciliazione. Ritenta solo se l'assenza dell'effetto è verificata o il destinatario garantisce deduplicazione per la stessa chiave, sempre con permessi validi. Limita tentativi e backoff agli errori transitori. Su errori di autenticazione, quota o policy metti in pausa.
-6. **Per gli eventi** deduplica per origine e ID, salva proiezione e cursore insieme e recupera uno snapshot in caso di lacune. Il buffer MCP ha retention limitata. Servi il replay SSE da eventi locali durevoli con `Last-Event-ID` e verifica l'accesso al run.
+6. **Per gli eventi** deduplica per origine e ID, salva proiezione e cursore insieme e recupera uno snapshot in caso di lacune. Il buffer MCP ha retention limitata. Verifica accesso e cursore prima di ripetere una proiezione dal journal locale.
 
 ## Prova gli invarianti
 
-- Usa `await fastify.inject({ method, url, headers, payload })` sull'istanza con le dipendenze di test, senza aprire porte. Chiudi con `await fastify.close()` nel teardown. Verifica status, corpo, campi esclusi, eventi e chiamate all'adapter.
+- Esercita il client Rust e i comandi con lo stesso confine del desktop. Verifica proiezione, eventi, rifiuti e conteggio degli effetti.
 - Copri input malformato, accesso tra progetti, approvazione assente, scaduta o invalidata e stessa chiave con payload diverso. Per ogni rifiuto verifica zero effetti esterni.
 - Con DB temporaneo reale e fake che conserva gli effetti tra riavvii, invia due richieste concorrenti equivalenti. Simula crash prima dell'invio, dopo l'effetto ma prima della conferma e dopo il commit locale. Ricrea l'istanza sullo stesso DB. Verifica un solo task, una sola scrittura effettiva e un solo evento per transizione, oppure pausa senza reinvio se l'esito resta ignoto.
 - Prova anche replay duplicato, cursore perso, worker obsoleto e cancellazione durante un comando. Per Git usa un repository temporaneo. Mantieni i test nella repo e separa gli smoke test reali, che richiedono autorizzazione.

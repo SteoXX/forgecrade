@@ -1,6 +1,6 @@
 # Preview locale M17
 
-Usa un repository Git SHA-1 sintetico senza remoti e una directory privata per brief, manifest, risposta del peer e journal. La root dei progetti contiene il repository in una sottodirectory con `.git` locale. Lo stato della preview va fuori dalla root dei progetti. Per compilare la CLI segui i [prerequisiti locali](../README.md) ed esegui `pnpm compile:node`.
+Usa un repository Git SHA-1 sintetico senza remoti e una directory privata per brief, manifest, risposta del peer e journal. La root dei progetti contiene il repository in una sottodirectory con `.git` locale. Lo stato della preview va fuori dalla root dei progetti. Per compilare la CLI segui i [prerequisiti locali](https://github.com/SteoXX/forgecrade/blob/204c451cc65299db1721692c6fab1f063d06cfd9/README.md) ed esegui `pnpm compile:node`.
 
 ## Dati di ingresso
 
@@ -16,7 +16,7 @@ Usa SHA Git completi a 40 cifre e digest SHA-256 esadecimali minuscoli. `briefDi
 
 Un PlanV1 riprende `version`, `runId`, `revision`, `case` e `policyDigest` del contesto, più `limits` e `nodes`. Ogni nodo ha `id`, `needs`, `reads`, `writes`, `criteria` e `checkIds`. `limits` può restringere i tetti del contesto. Il profilo ammette fino a 3 nodi, 2 autori, 9 tentativi, 2 correzioni, 180.000 ms di pianificazione e 720.000 ms di esecuzione. Il piano riserva almeno un tentativo per nodo, uno per il planner e uno per la review. La somma dei timeout dei controlli elencati dai nodi deve rientrare nel budget di esecuzione. Un accesso concorrente allo stesso file deve essere ordinato mediante dipendenze se almeno uno dei nodi scrive il file.
 
-Gli oggetti v1 generati usano JSON compatto, chiavi ASCII in ordine lessicografico ricorsivo, ordine dichiarato degli array, interi sicuri e nessun newline finale nel calcolo del digest. I contratti applicativi sono in [preview.ts](../packages/contracts/src/preview.ts).
+Gli oggetti v1 generati usano JSON compatto, chiavi ASCII in ordine lessicografico ricorsivo, ordine dichiarato degli array, interi sicuri e nessun newline finale nel calcolo del digest. I contratti applicativi sono in [preview.ts](https://github.com/SteoXX/forgecrade/blob/204c451cc65299db1721692c6fab1f063d06cfd9/packages/contracts/src/preview.ts).
 
 ## Comandi
 

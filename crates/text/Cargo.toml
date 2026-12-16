@@ -1,0 +1,27 @@
+[package]
+name = "forgecrade-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Local Text profile execution and verified private delivery for ForgeCrade"
+
+[lints]
+workspace = true
+
+[dependencies]
+forgecrade-platform.workspace = true
+forgecrade-domain.workspace = true
+forgecrade-git.workspace = true
+forgecrade-persistence.workspace = true
+forgecrade-runtime.workspace = true
+forgecrade-t3.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

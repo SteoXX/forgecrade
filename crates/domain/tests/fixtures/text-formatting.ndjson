@@ -1,0 +1,48 @@
+{"operations":["trim"],"input":"  PiAnO   BLU ","expected":"PiAnO   BLU"}
+{"operations":["trim"],"input":"   ","expected":""}
+{"operations":["trim"],"input":"","expected":""}
+{"operations":["trim"],"input":"ÿ Straße ΟΣ İ","expected":"ÿ Straße ΟΣ İ"}
+{"operations":["trim"],"input":"\tLuNa \n Blu ","expected":"LuNa \n Blu"}
+{"operations":["trim"],"input":" AB ","expected":"AB"}
+{"operations":["trim"],"input":"﻿Á  B﻿","expected":"Á  B"}
+{"operations":["trim"],"input":" É ß ","expected":"É ß"}
+{"operations":["spaces"],"input":"  PiAnO   BLU ","expected":"PiAnO BLU"}
+{"operations":["spaces"],"input":"   ","expected":""}
+{"operations":["spaces"],"input":"","expected":""}
+{"operations":["spaces"],"input":"ÿ Straße ΟΣ İ","expected":"ÿ Straße ΟΣ İ"}
+{"operations":["spaces"],"input":"\tLuNa \n Blu ","expected":"LuNa Blu"}
+{"operations":["spaces"],"input":" AB ","expected":"AB"}
+{"operations":["spaces"],"input":"﻿Á  B﻿","expected":"Á B"}
+{"operations":["spaces"],"input":" É ß ","expected":"É ß"}
+{"operations":["lower"],"input":"  PiAnO   BLU ","expected":"  piano   blu "}
+{"operations":["lower"],"input":"   ","expected":"   "}
+{"operations":["lower"],"input":"","expected":""}
+{"operations":["lower"],"input":"ÿ Straße ΟΣ İ","expected":"ÿ straße ος i̇"}
+{"operations":["lower"],"input":"\tLuNa \n Blu ","expected":"\tluna \n blu "}
+{"operations":["lower"],"input":" AB ","expected":" ab "}
+{"operations":["lower"],"input":"﻿Á  B﻿","expected":"﻿á  b﻿"}
+{"operations":["lower"],"input":" É ß ","expected":" é ß "}
+{"operations":["upper"],"input":"  PiAnO   BLU ","expected":"  PIANO   BLU "}
+{"operations":["upper"],"input":"   ","expected":"   "}
+{"operations":["upper"],"input":"","expected":""}
+{"operations":["upper"],"input":"ÿ Straße ΟΣ İ","expected":"Ÿ STRASSE ΟΣ İ"}
+{"operations":["upper"],"input":"\tLuNa \n Blu ","expected":"\tLUNA \n BLU "}
+{"operations":["upper"],"input":" AB ","expected":" AB "}
+{"operations":["upper"],"input":"﻿Á  B﻿","expected":"﻿Á  B﻿"}
+{"operations":["upper"],"input":" É ß ","expected":" É SS "}
+{"operations":["spaces","upper"],"input":"  PiAnO   BLU ","expected":"PIANO BLU"}
+{"operations":["spaces","upper"],"input":"   ","expected":""}
+{"operations":["spaces","upper"],"input":"","expected":""}
+{"operations":["spaces","upper"],"input":"ÿ Straße ΟΣ İ","expected":"Ÿ STRASSE ΟΣ İ"}
+{"operations":["spaces","upper"],"input":"\tLuNa \n Blu ","expected":"LUNA BLU"}
+{"operations":["spaces","upper"],"input":" AB ","expected":"AB"}
+{"operations":["spaces","upper"],"input":"﻿Á  B﻿","expected":"Á B"}
+{"operations":["spaces","upper"],"input":" É ß ","expected":"É SS"}
+{"operations":["trim","lower"],"input":"  PiAnO   BLU ","expected":"piano   blu"}
+{"operations":["trim","lower"],"input":"   ","expected":""}
+{"operations":["trim","lower"],"input":"","expected":""}
+{"operations":["trim","lower"],"input":"ÿ Straße ΟΣ İ","expected":"ÿ straße ος i̇"}
+{"operations":["trim","lower"],"input":"\tLuNa \n Blu ","expected":"luna \n blu"}
+{"operations":["trim","lower"],"input":" AB ","expected":"ab"}
+{"operations":["trim","lower"],"input":"﻿Á  B﻿","expected":"á  b"}
+{"operations":["trim","lower"],"input":" É ß ","expected":"é ß"}

@@ -1,0 +1,55 @@
+[
+  {
+    "checkIds": [
+      "unit"
+    ],
+    "criteria": [
+      "status"
+    ],
+    "id": "select",
+    "needs": [],
+    "reads": [],
+    "writes": [
+      "src/select.mjs",
+      "test/select.test.mjs"
+    ]
+  },
+  {
+    "checkIds": [
+      "unit"
+    ],
+    "criteria": [
+      "empty"
+    ],
+    "id": "sum",
+    "needs": [],
+    "reads": [],
+    "writes": [
+      "src/summary.mjs",
+      "test/summary.test.mjs"
+    ]
+  },
+  {
+    "checkIds": [
+      "cli"
+    ],
+    "criteria": [
+      "legacy",
+      "usage",
+      "status"
+    ],
+    "id": "wire",
+    "needs": [
+      "select",
+      "sum"
+    ],
+    "reads": [
+      "src/select.mjs",
+      "src/summary.mjs"
+    ],
+    "writes": [
+      "cli.mjs",
+      "test/cli.test.mjs"
+    ]
+  }
+]

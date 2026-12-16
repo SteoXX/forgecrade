@@ -1,0 +1,173 @@
+name: Desktop Linux
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sandbox_tests:
+        description: Run positive Bubblewrap tests on a host with user namespaces
+        type: boolean
+        default: false
+  schedule:
+    - cron: '25 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  format:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+
+  verify:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install native build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap nodejs git xvfb xauth xdotool
+      - name: Install cargo-nextest 0.9.154
+        run: |
+          bash packaging/linux/install-ci-tool.sh cargo-nextest "$RUNNER_TEMP/forgecrade-tools"
+          printf '%s\n' "$RUNNER_TEMP/forgecrade-tools" >> "$GITHUB_PATH"
+      - name: Check types
+        run: cargo check --workspace --all-targets --all-features --locked
+      - name: Check lint rules
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --all-features --locked
+      - name: Exercise Atlas approval in a private native Xvfb session
+        run: cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_approval -- --ignored --exact
+      - name: Verify planner recovery, history and gate expiry without a provider
+        run: |
+          cargo build -p forgecrade-desktop --example native_probe --all-features --locked
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_planner_recovery -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_inert_restore -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_atlas_expiry_preserves_keyboard_position -- --ignored --exact
+          cargo test -p forgecrade-desktop --test native --all-features --locked native_invoice_ -- --ignored --test-threads=1
+      - name: Test documentation examples
+        run: cargo test --workspace --doc --all-features --locked
+      - name: Test workspace with Nextest
+        run: cargo nextest run --workspace --all-features --locked
+      - name: Run positive Linux sandbox tests
+        if: github.event_name == 'workflow_dispatch' && inputs.sandbox_tests
+        run: |
+          overlay_source=$(mktemp -d)
+          trap 'rmdir "$overlay_source"' EXIT
+          if ! /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+              --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+              --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
+              --overlay-src "$overlay_source" --tmp-overlay /probe \
+              -- /usr/bin/prlimit --cpu=10 -- /usr/bin/node --version; then
+            printf '%s\n' 'Runner unavailable for this qualification. Unprivileged Bubblewrap with --tmp-overlay, prlimit and system Node are required.' >&2
+            exit 1
+          fi
+          cargo build -p forgecrade-desktop --example native_probe --all-features --locked
+          cargo test -p forgecrade-desktop --test native --all-features --locked sandbox_ -- --ignored --test-threads=1
+          # T3 role tests require a separately provisioned, pinned runtime.
+          cargo test -p forgecrade-runtime -p forgecrade-pilot --tests --all-features --locked -- --ignored
+          cargo test -p forgecrade-minutes --test profile --all-features --locked -- --ignored
+          cargo test -p forgecrade-observer --test observed --all-features --locked recovers_missing_receipt_through_native_read_only_overlay -- --ignored --exact
+          FORGECRADE_REQUIRE_CODA_SANDBOX=1 FORGECRADE_REQUIRE_TEXT_SANDBOX=1 cargo test -p forgecrade-coda -p forgecrade-text --all-features --locked
+      - name: Build Rust documentation
+        run: cargo doc --workspace --no-deps --all-features --locked
+
+  dependency-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny 0.22.3
+        run: |
+          bash packaging/linux/install-ci-tool.sh cargo-deny "$RUNNER_TEMP/forgecrade-tools"
+          printf '%s\n' "$RUNNER_TEMP/forgecrade-tools" >> "$GITHUB_PATH"
+      - run: cargo deny check
+
+  package:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install native build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev dpkg-dev desktop-file-utils xvfb xauth xdotool
+      - name: Build x86_64-unknown-linux-gnu release
+        run: |
+          rustc --version --verbose | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          cargo build --workspace --release --all-features --locked
+      - name: Create and verify Debian package
+        id: package
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked |
+            jq -er '.packages[] | select(.name == "forgecrade-desktop") | .version')
+          bash packaging/linux/package.sh target/release/forgecrade "$version" target/packages
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Launch the packaged desktop in Xvfb
+        env:
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: xvfb-run -a bash packaging/linux/smoke.sh "target/packages/forgecrade-${PACKAGE_VERSION}-linux-x86_64.deb"
+      - name: Upload unsigned Debian package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: forgecrade-${{ steps.package.outputs.version }}-linux-x86_64
+          path: target/packages/forgecrade-*-linux-x86_64.deb*
+          if-no-files-found: error
+          retention-days: 14
+
+  coverage:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install native build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap nodejs
+      - run: rustup component add llvm-tools-preview
+      - name: Install cargo-llvm-cov 0.9.4
+        run: |
+          bash packaging/linux/install-ci-tool.sh cargo-llvm-cov "$RUNNER_TEMP/forgecrade-tools"
+          printf '%s\n' "$RUNNER_TEMP/forgecrade-tools" >> "$GITHUB_PATH"
+      - name: Collect coverage
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov --workspace --all-features --locked --lcov --output-path target/coverage/lcov.info
+          cargo llvm-cov report --summary-only > target/coverage/summary.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: forgecrade-linux-coverage
+          path: target/coverage/
+          if-no-files-found: error
+          retention-days: 14

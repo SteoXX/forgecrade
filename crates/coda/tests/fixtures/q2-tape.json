@@ -1,0 +1,67 @@
+{
+  "nodes": [
+    {
+      "edits": [
+        {
+          "before": "44f8b4af5367e9421d5b94701312bddccee950735eeb98ce760bdeaea66377bd",
+          "path": "src/select.mjs",
+          "text": "export function select(jobs, owner) {\n  return owner === undefined ? jobs : jobs.filter(job => job.owner === owner)\n}\n"
+        },
+        {
+          "before": "a5a030f4605bc9683d0f9ce7466c3710b87eea1b60f37fec832faddb70d35bbf",
+          "path": "test/select.test.mjs",
+          "text": "import assert from 'node:assert/strict'\nimport test from 'node:test'\nimport { select } from '../src/select.mjs'\n\ntest('selection defaults to all jobs', () => {\n  const jobs = [{ id: 'a', owner: 'Gio', status: 'open', minutes: 3 }]\n  assert.deepEqual(select(jobs), jobs)\n})\n\ntest('filter preserves input order', () => {\n  const jobs = [{ id: 'b', status: 'done', owner: 'Teo' }, { id: 'a', status: 'open', owner: 'Lia' }]\n  assert.deepEqual(select(jobs, 'Lia'), [jobs[1]])\n})\n"
+        }
+      ],
+      "nodeId": "by-owner",
+      "reads": []
+    },
+    {
+      "edits": [
+        {
+          "before": "25ccc29da9d826043437dde4d542e3e4a9a739db42ce1a1fa6e0b441b740bcfc",
+          "path": "src/summary.mjs",
+          "text": "export function ids(jobs) {\n  return jobs.map(({ id }) => id)\n}\n\nexport function tally(jobs) {\n  const counts = { open: 0, done: 0 }\n  for (const { status } of jobs) counts[status]++\n  return counts\n}\n"
+        },
+        {
+          "before": "80369d613ec0dbd0211352493ee2feaa6df56eb5c8035d57145d4c9a57dfd037",
+          "path": "test/summary.test.mjs",
+          "text": "import assert from 'node:assert/strict'\nimport test from 'node:test'\nimport { ids } from '../src/summary.mjs'\n\ntest('ID projection preserves order', () => {\n  const jobs = [{ id: 'b' }, { id: 'a' }]\n  assert.deepEqual(ids(jobs), ['b', 'a'])\n})\n\ntest('empty result', async () => {\n  const module = await import('../src/summary.mjs')\n  assert.deepEqual(module.tally([]), { open: 0, done: 0 })\n})\n"
+        }
+      ],
+      "nodeId": "count",
+      "reads": [
+        {
+          "digest": "e5ec922c23293b9a04f3535f3d3eb9c59032c84586bea6d7a799457bad65bce5",
+          "path": "src/select.mjs"
+        }
+      ]
+    },
+    {
+      "edits": [
+        {
+          "before": "07c544acd31008a36b3ab6c6d96e51bf12565a72419f305b0e98d0184d485832",
+          "path": "cli.mjs",
+          "text": "import { readFileSync } from 'node:fs'\nimport { select } from './src/select.mjs'\nimport { ids, tally } from './src/summary.mjs'\n\nconst jobs = JSON.parse(readFileSync(0, 'utf8'))\nconst args = process.argv.slice(2)\nconst [flag, value] = args\nif (args.length === 0) {\n  for (const id of ids(select(jobs))) console.log(id)\n} else if (args.length !== 2 || flag !== '--owner' || !value) {\n  process.stderr.write('usage\\n')\n  process.exitCode = 2\n} else {\n  console.log(JSON.stringify(tally(select(jobs, value))))\n}\n"
+        },
+        {
+          "before": "770bcdc126a6b1f3187e73163917c03c6666f1e10b80591c0a8169b11b9dc35b",
+          "path": "test/cli.test.mjs",
+          "text": "import assert from 'node:assert/strict'\nimport { spawnSync } from 'node:child_process'\nimport test from 'node:test'\n\nfunction cli(jobs) {\n  const { status, stdout, stderr } = spawnSync(process.execPath, ['cli.mjs'], {\n    input: JSON.stringify(jobs), encoding: 'utf8',\n  })\n  assert.equal(status, 0)\n  assert.equal(stderr, '')\n  return stdout\n}\n\ntest('IDs in input order', () => {\n  assert.equal(cli([\n    { id: 'b', owner: 'Gio', status: 'open', minutes: 0 },\n    { id: 'a', owner: 'Gio', status: 'done', minutes: 3 },\n  ]), 'b\\na\\n')\n})\n\ntest('no output for empty input', () => assert.equal(cli([]), ''))\n\ntest('filtered empty output', () => {\n  const { status, stdout, stderr } = spawnSync(process.execPath, [\n    'cli.mjs', '--owner', 'Lia',\n  ], { input: '[]', encoding: 'utf8' })\n  assert.equal(status, 0)\n  assert.equal(stderr, '')\n  assert.deepEqual(JSON.parse(stdout), { open: 0, done: 0 })\n})\n"
+        }
+      ],
+      "nodeId": "owner-cli",
+      "reads": [
+        {
+          "digest": "e5ec922c23293b9a04f3535f3d3eb9c59032c84586bea6d7a799457bad65bce5",
+          "path": "src/select.mjs"
+        },
+        {
+          "digest": "d6c6aa18b444a75ba1970d134b18022dbee7ba55e76ef2fdf8afebac9a01d3be",
+          "path": "src/summary.mjs"
+        }
+      ]
+    }
+  ],
+  "version": 1
+}
