@@ -215,7 +215,9 @@ impl Evidence<'_> {
         persistent_branch: bool,
         output_ok: impl FnOnce(&str) -> bool,
     ) -> Result<String> {
-        if let Some(root) = self.source {
+        if let Some(root) = self.source
+            && self.records.receipts.len() == self.next_receipt
+        {
             let base = root.join(&history.area).join("t3-receipts");
             let intent = read_json(&base.join(format!("{key}.intent")), 4_096)?;
             let receipt = read_json(&base.join(format!("{key}.receipt")), 4_096)?;
@@ -287,7 +289,25 @@ impl Evidence<'_> {
         let mut found = false;
         for role in ["module", "examples", "audit"] {
             let key = format!("{}-{role}", slot.id);
-            let turn = if let Some(root) = self.source {
+            let pending = if let Some(root) = self.source
+                && expected == Some(role)
+            {
+                let request = forgecrade_t3::RoleRequest::text(flow, slot)
+                    .map_err(|_| ArchiveError::Invalid("partial Text contract"))?;
+                forgecrade_t3::RoleProof::pending_text(&root.join(&history.area), &request)
+                    .map_err(|_| ArchiveError::Invalid("pending Text evidence"))?
+            } else {
+                None
+            };
+            let turn = if let Some(proof) = pending {
+                let turn = proof.receipt.turn().clone();
+                self.records.receipts.push(Receipt {
+                    intent: proof.intent,
+                    receipt: proof.receipt,
+                    attestation: proof.attestation,
+                });
+                turn
+            } else if let Some(root) = self.source {
                 let base = root.join(&history.area).join("t3-receipts");
                 let path = base.join(format!("{key}.receipt"));
                 if !crate::present(&path)? {

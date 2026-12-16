@@ -197,10 +197,17 @@ impl TextWorkflow {
             .blocking(move |this| {
                 let _owner = owner;
                 let at = check(&this)?;
-                let state = tempfile::Builder::new()
-                    .prefix("forgecrade-text-")
-                    .tempdir_in("/tmp")
-                    .map_err(|_| TextError::Unavailable)?;
+                let root = this.workspace()?.join(scope.run.as_str());
+                let pending = root.join(format!("pending-{id}"));
+                forgecrade_platform::private_directory().create(&pending)?;
+                let mut state = tempfile::Builder::new()
+                    .prefix("role-")
+                    .tempdir_in(&pending)?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700))?;
+                state.disable_cleanup(true);
+                std::fs::File::open(&pending)?.sync_all()?;
+                std::fs::File::open(&root)?.sync_all()?;
                 forgecrade_git::IsolatedRepository::create(&state.path().join("repo"))?
                     .reproduce_flat(
                         area.owned()?.repository(),
@@ -265,9 +272,12 @@ impl TextWorkflow {
         let owner = Arc::clone(&control.owner);
         self.blocking(move |this| {
             let _owner = owner;
-            proof
-                .retain(&this.workspace()?.join(scope.run.as_str()))
-                .map_err(|_| TextError::State)
+            let root = this.workspace()?.join(scope.run.as_str());
+            let saved = RoleProof::pending_text(&root, &request).map_err(|_| TextError::State)?;
+            if saved.as_ref() != Some(&proof) {
+                return Err(TextError::State);
+            }
+            checkpoint_text(&root, &proof)
         })
         .await?;
         Ok((Some(evidence), edits, veto))
@@ -538,5 +548,46 @@ impl TextWorkflow {
             return result;
         }
         Err(TextError::Journal(StoreError::Busy))
+    }
+}
+
+fn checkpoint_text(root: &std::path::Path, proof: &forgecrade_t3::RoleProof) -> Result<()> {
+    proof.retain(root).map_err(|_| TextError::State)?;
+    if forgecrade_t3::RoleProof::retained(root, proof.intent.clone())
+        .as_ref()
+        .ok()
+        != Some(proof)
+    {
+        return Err(TextError::State);
+    }
+    let id = proof.intent.run();
+    let retired = root.join(format!("retired-{id}"));
+    std::fs::rename(root.join(format!("pending-{id}")), &retired)?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    std::fs::remove_dir_all(retired)?;
+    Ok(())
+}
+
+impl TextWorkflow {
+    pub(crate) fn reconcile_text_evidence(
+        &self,
+        scope: crate::coordinator::Scope,
+        flow: &forgecrade_domain::Workflow,
+    ) -> Result<()> {
+        let root = self.workspace()?.join(scope.run.as_str());
+        for slot in &flow.attempts {
+            if slot.outcome.is_some() || slot.task == WorkTask::Qa {
+                continue;
+            }
+            let request =
+                forgecrade_t3::RoleRequest::text(flow, slot).map_err(|_| TextError::State)?;
+            // Ambiguous sessions remain private. Recover each independently so a
+            // missing parallel result cannot hide a verified sibling.
+            if let Ok(Some(proof)) = forgecrade_t3::RoleProof::pending_text(&root, &request) {
+                checkpoint_text(&root, &proof)?;
+            }
+        }
+        Ok(())
     }
 }

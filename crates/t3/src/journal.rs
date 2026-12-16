@@ -58,7 +58,10 @@ impl Journal {
         if !epoch.stopped
             || epoch.session.is_nil()
             || intent.run() != id
-            || !matches!(intent.role(), "minutes" | "inspect")
+            || !matches!(
+                intent.role(),
+                "minutes" | "inspect" | "module" | "examples" | "audit"
+            )
             || !self.equal_file(&self.path(intent, "contract"), &epoch.contract)?
         {
             return Err(ProviderError::Conflict);
@@ -147,7 +150,86 @@ impl crate::RoleProof {
             intervals: root.join("intervals"),
         };
         check_directory(&journal.directory)?;
-        journal.stopped(id)
+        let contract = journal.stopped(id)?;
+        if !matches!(contract.intent().role(), "minutes" | "inspect") {
+            return Err(ProviderError::Scope);
+        }
+        Ok(contract)
+    }
+
+    /// Read a stopped Text role before its three workflow records have all landed.
+    /// No missing workflow record can grant permission to execute a turn.
+    ///
+    /// # Errors
+    /// Refuses unconfirmed cessation, different attempts and conflicting fragments.
+    pub fn pending_text(
+        root: &Path,
+        request: &crate::RoleRequest,
+    ) -> Result<Option<Self>, ProviderError> {
+        let intent = request.intent();
+        if !matches!(intent.role(), "module" | "examples" | "audit") {
+            return Err(ProviderError::Scope);
+        }
+        let parent = root.join(format!("pending-{}", intent.run()));
+        if !parent.try_exists().map_err(|_| ProviderError::Storage)? {
+            return Ok(None);
+        }
+        check_directory(&parent)?;
+        let mut entries = fs::read_dir(&parent).map_err(|_| ProviderError::Storage)?;
+        let state = entries
+            .next()
+            .ok_or(ProviderError::Conflict)?
+            .map_err(|_| ProviderError::Storage)?
+            .path();
+        if entries.next().is_some() {
+            return Err(ProviderError::Conflict);
+        }
+        check_directory(&state)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let _fence = crate::OfflineT3Session::fence_idle(&state, false)?;
+        let private = Journal {
+            directory: state.join("t3-receipts"),
+            intervals: state.join("intervals"),
+        };
+        check_directory(&private.directory)?;
+        if &private.stopped(intent.run())? != request {
+            return Err(ProviderError::Conflict);
+        }
+        let mut edits = Vec::new();
+        if intent.role() != "audit" {
+            let outputs = state.join("role-output");
+            check_directory(&outputs)?;
+            let name = if intent.role() == "module" {
+                "index.mjs"
+            } else {
+                "index.test.mjs"
+            };
+            let path = outputs.join(name);
+            let meta = fs::symlink_metadata(&path).map_err(|_| ProviderError::Storage)?;
+            if !meta.is_file() || meta.len() > 65536 {
+                return Err(ProviderError::Conflict);
+            }
+            edits.push(fs::read_to_string(path).map_err(|_| ProviderError::Storage)?);
+        }
+        let (proof, _) = Self::pending_role(&state, intent.clone(), &edits)?;
+        let target = Journal {
+            directory: root.join("t3-receipts"),
+            intervals: root.join("intervals"),
+        };
+        if target
+            .directory
+            .try_exists()
+            .map_err(|_| ProviderError::Storage)?
+        {
+            check_directory(&target.directory)?;
+            target.equal_file(&target.path(intent, "intent"), intent)?;
+            target.equal_file(&target.path(intent, "receipt"), &proof.receipt)?;
+            target.equal_file(
+                &target.path(intent, "attestation"),
+                proof.attestation.as_ref().ok_or(ProviderError::Conflict)?,
+            )?;
+        }
+        Ok(Some(proof))
     }
 
     /// Locate an original dispatch whose local response could not be published.
@@ -225,6 +307,14 @@ impl crate::RoleProof {
         if !matches!(intent.role(), "minutes" | "inspect") {
             return Err(ProviderError::Scope);
         }
+        Self::pending_role(root, intent, edits)
+    }
+
+    fn pending_role(
+        root: &Path,
+        intent: TurnIntent,
+        edits: &[String],
+    ) -> Result<(Self, bool), ProviderError> {
         check_directory(root)?;
         let journal = Journal {
             directory: root.join("t3-receipts"),
@@ -558,7 +648,7 @@ impl Journal {
 
     // Snapshot the exact response and the output digests before making the
     // standalone receipt visible. This record never grants another send.
-    fn stage_minutes(
+    fn stage_role(
         &self,
         intent: &TurnIntent,
         receipt: &TurnReceipt,
@@ -641,8 +731,11 @@ impl Journal {
         if !self.intent(intent)? {
             return Err(ProviderError::Conflict);
         }
-        if matches!(intent.role(), "minutes" | "inspect") {
-            self.stage_minutes(intent, receipt, restoring)?;
+        if matches!(
+            intent.role(),
+            "minutes" | "inspect" | "module" | "examples" | "audit"
+        ) {
+            self.stage_role(intent, receipt, restoring)?;
         }
         let path = self.path(intent, "receipt");
         match read(&path)? {

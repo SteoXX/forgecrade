@@ -1454,11 +1454,99 @@ async fn networkless_proposal_path(offline: bool, combined: bool) {
                     ..
                 } = ev.data
                     && outcome.turn.is_some()
-                    && cuts != 1
                 {
+                    let area = root.join("workflows").join(id.as_str());
+                    let record = records
+                        .iter()
+                        .find(|p| {
+                            p.file_stem()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(outcome.id.as_str())
+                        })
+                        .unwrap();
+                    let intent =
+                        serde_json::from_slice(&fs::read(record.with_extension("intent")).unwrap())
+                            .unwrap();
+                    let proof = forgecrade_t3::RoleProof::retained(&area, intent).unwrap();
+                    let request = proof.attestation.as_ref().unwrap().request();
+                    let files = ["intent", "attestation", "receipt"]
+                        .map(|suffix| record.with_extension(suffix));
+                    for checkpoint in [0, 2, 3] {
+                        // Model each retained prefix using the real confined response,
+                        // original role output and reservation, never another dispatch.
+                        let pending = area
+                            .join(format!("pending-{}", outcome.id))
+                            .join("role-test");
+                        let private = pending.join("t3-receipts");
+                        fs::create_dir_all(&private).unwrap();
+                        fs::create_dir(pending.join("t3-runtime")).unwrap();
+                        fs::write(pending.join("t3-runtime/forgecrade.lock"), []).unwrap();
+                        for (i, file) in files.iter().enumerate() {
+                            fs::copy(file, private.join(file.file_name().unwrap())).unwrap();
+                            if i >= checkpoint {
+                                fs::remove_file(file).unwrap();
+                            }
+                        }
+                        let write = |name: &str, value: serde_json::Value| {
+                            fs::write(private.join(name), serde_json::to_vec(&value).unwrap())
+                                .unwrap();
+                        };
+                        write(
+                            "epoch-v1",
+                            serde_json::json!({"session": outcome.id, "contract": request, "stopped": true}),
+                        );
+                        let key = proof.intent.key();
+                        write(&format!("{key}.contract"), serde_json::json!(request));
+                        let mut preflight = serde_json::json!(proof.intent);
+                        preflight["branch"] = proof.intent.branch().into();
+                        write(&format!("{key}.preflight"), preflight);
+                        write(&format!("{key}.answer"), serde_json::json!(proof));
+                        use sha2::Digest as _;
+                        let digest = sha2::Sha256::digest(serde_json::to_vec(&proof).unwrap());
+                        write(
+                            &format!("{key}.result-digest"),
+                            serde_json::json!({"sha256":forgecrade_domain::Digest::from_bytes(digest.into()).to_string()}),
+                        );
+                        if proof.intent.role() != "audit" {
+                            let name = if proof.intent.role() == "module" {
+                                "index.mjs"
+                            } else {
+                                "index.test.mjs"
+                            };
+                            let data = forgecrade_git::Repository::inspect(&area.join("repo"))
+                                .unwrap()
+                                .read_blob(outcome.commit.as_str(), name)
+                                .unwrap();
+                            fs::create_dir(pending.join("role-output")).unwrap();
+                            fs::write(pending.join("role-output").join(name), data).unwrap();
+                        }
+                        let archive = forgecrade_archive::capture(&root, &mut store).unwrap();
+                        let inert =
+                            forgecrade_archive::restore(&root, archive.digest, None).unwrap();
+                        assert_eq!(inert.receipts, if cuts < 2 { 3 } else { 4 });
+                        assert!(matches!(
+                            Client::open_at(root.join("restored").join(&inert.folder)).await,
+                            Err(AppError::HistoricalState)
+                        ));
+                        fs::remove_dir_all(root.join("restored").join(inert.folder)).unwrap();
+                        let interrupted = store.backup().unwrap().restore_in(dir.path()).unwrap();
+                        let worker = forgecrade_text::TextWorkflow::new(
+                            interrupted.path().to_owned(),
+                            root.clone(),
+                        );
+                        worker.reconcile(scope, view.id, id).await.unwrap();
+                        worker.reconcile(scope, view.id, id).await.unwrap();
+                        assert!(!pending.exists());
+                        assert_eq!(
+                            forgecrade_t3::RoleProof::retained(&area, proof.intent.clone())
+                                .unwrap(),
+                            proof
+                        );
+                    }
                     let backup = forgecrade_archive::capture(&root, &mut store).unwrap();
                     let copy = forgecrade_archive::restore(&root, backup.digest, None).unwrap();
-                    assert_eq!(copy.receipts, if cuts == 0 { 3 } else { 4 });
+                    assert_eq!(copy.receipts, if cuts < 2 { 3 } else { 4 });
                     assert_eq!(copy.unresolved, 1);
                     assert!(matches!(
                         Client::open_at(root.join("restored").join(copy.folder)).await,

@@ -425,6 +425,12 @@ impl Client {
                 .iter()
                 .filter(|r| {
                     r.workflow.as_ref().is_some_and(|flow| {
+                        if flow.mode == WorkMode::Offline
+                            && matches!(flow.phase, ApprovalPhase::Paused { .. })
+                            && flow.attempts.iter().any(|a| a.outcome.is_none())
+                        {
+                            return true;
+                        }
                         flow.mode != WorkMode::T3
                             && (!snapshot.branches.is_empty()
                                 || matches!(

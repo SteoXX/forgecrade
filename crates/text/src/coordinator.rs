@@ -382,6 +382,9 @@ impl TextWorkflow {
             if flow.mode == WorkMode::T3 {
                 return Ok(view);
             }
+            if flow.mode == WorkMode::Offline {
+                this.reconcile_text_evidence(scope, flow)?;
+            }
             match flow.phase {
                 ApprovalPhase::Paused {
                     reason: WorkHold::Stopping,

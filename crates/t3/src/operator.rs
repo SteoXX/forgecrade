@@ -772,11 +772,7 @@ mod linux {
             crate::roles::Input::Task(_) => "Execute the authorized synthetic role only.".into(),
         };
         let durable = match &input {
-            crate::roles::Input::Task(request)
-                if matches!(intent.role(), "minutes" | "inspect") =>
-            {
-                Some(request.clone())
-            }
+            crate::roles::Input::Task(request) => Some(request.clone()),
             _ => None,
         };
         let grant = crate::broker::Grant::new(
